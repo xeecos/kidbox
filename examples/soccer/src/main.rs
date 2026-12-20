@@ -3524,4 +3524,87 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn camera_keeps_near_touchline_visible_when_play_moves_near_it() {
+        use crate::math::world_to_screen;
+        use crate::sim::CameraMode;
+        const W: f32 = 1600.0;
+        const H: f32 = 900.0;
+        let aspect = W / H;
+        let mut sim = MatchSim::new(MatchConfig::default(), 1201);
+        sim.phase = MatchPhase::Playing;
+        sim.title_demo = false;
+
+        for mode in [CameraMode::WeWide, CameraMode::Normal, CameraMode::Broadcast] {
+            sim.camera.mode = mode;
+            sim.camera.eye = Vec3::new(0.0, 20.0, 40.0);
+            sim.camera.target = Vec3::ZERO;
+
+            // 球在近侧边线 (z=+34)：近边线必须入镜并位于画面下半部，球也不能被裁掉
+            sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 34.0);
+            sim.ball.vel = Vec3::ZERO;
+            for _ in 0..300 {
+                sim.update_camera(FIXED_DT);
+            }
+            let vp = sim.view_proj(aspect);
+            let line = world_to_screen(vp, Vec3::new(0.0, 0.0, 34.0), W, H);
+            let (_, ly, _) =
+                line.unwrap_or_else(|| panic!("{mode:?}: 球在近边线时近侧边线应进入视野"));
+            assert!(
+                (0.0..H).contains(&ly),
+                "{mode:?}: 近边线应在画面内 y={ly:.1}"
+            );
+            assert!(
+                ly > H * 0.45,
+                "{mode:?}: 近边线应位于画面下半部 y={ly:.1}"
+            );
+            let ball = world_to_screen(vp, sim.ball.pos, W, H)
+                .unwrap_or_else(|| panic!("{mode:?}: 边线附近的球不应被裁出画面"));
+            assert!(
+                (H * 0.08..H * 0.9).contains(&ball.1),
+                "{mode:?}: 边线附近球应在画面安全区内 y={:.1}",
+                ball.1
+            );
+
+            // 纵向全场扫一遍：球始终在画面安全区；球进近侧较深位置后近边线持续可见
+            for fz in [-34.0f32, -20.0, -8.0, 0.0, 12.0, 22.0, 28.0, 34.0] {
+                sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, fz);
+                sim.ball.vel = Vec3::ZERO;
+                for _ in 0..300 {
+                    sim.update_camera(FIXED_DT);
+                }
+                let vp = sim.view_proj(aspect);
+                let b = world_to_screen(vp, sim.ball.pos, W, H)
+                    .unwrap_or_else(|| panic!("{mode:?} fz={fz}: 球不应跑出画面"));
+                assert!(
+                    b.1 > 60.0 && b.1 < H - 60.0,
+                    "{mode:?} fz={fz}: 球应保持在画面安全区, y={:.1}",
+                    b.1
+                );
+                if fz >= 28.0 {
+                    let n = world_to_screen(vp, Vec3::new(0.0, 0.0, 34.0), W, H);
+                    assert!(
+                        n.is_some_and(|(_, sy, _)| (0.0..=H).contains(&sy)),
+                        "{mode:?} fz={fz}: 球在近侧时近边线应入镜, line={n:?}"
+                    );
+                }
+            }
+
+            // 最宽视角：球进近侧 1/3（z>=20）时近边线就应入镜
+            if mode == CameraMode::WeWide {
+                sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 20.0);
+                sim.ball.vel = Vec3::ZERO;
+                for _ in 0..300 {
+                    sim.update_camera(FIXED_DT);
+                }
+                let vp = sim.view_proj(aspect);
+                let n = world_to_screen(vp, Vec3::new(0.0, 0.0, 34.0), W, H);
+                assert!(
+                    n.is_some_and(|(_, sy, _)| (0.0..=H).contains(&sy)),
+                    "WeWide 在球 fz=20 时近边线应入镜, line={n:?}"
+                );
+            }
+        }
+    }
 }
