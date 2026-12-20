@@ -703,9 +703,9 @@ pub struct CameraState {
 impl Default for CameraState {
     fn default() -> Self {
         Self {
-            eye: Vec3::new(0.0, 22.0, 42.0),
+            eye: Vec3::new(0.0, 26.0, 46.0),
             target: Vec3::ZERO,
-            fov_deg: 44.0,
+            fov_deg: 42.0,
             mode: CameraMode::WeWide,
             orbit_angle: 0.0,
         }
@@ -5493,29 +5493,30 @@ impl MatchSim {
                 let lift = ((bp.y + self.ball.vel.y.max(0.0) * 0.30 - 4.2).max(0.0)) * 0.55;
                 match self.camera.mode {
                     CameraMode::WeWide => {
-                        // 球靠近近侧（+Z）边线时相机同步后撤拉远、视线中心前移：屏幕下方
-                        // 始终能看到近侧边线（球进近侧约 1/3 区域边线即入镜），球仍在画面中部。
-                        let ez = (34.5 + if fz > 0.0 { fz * 0.8 } else { fz * 0.24 }).min(51.5);
+                        // 高机位远拉广角：球场在画面中更开阔（横向可见约 72m，旧版仅 ~54m），
+                        // 球员比例更接近实况转播的全局感。球靠近近侧（+Z）边线时相机同步后撤
+                        // 拉远、视线中心前移：屏幕下方始终能看到近侧边线，球仍在画面中部。
+                        let ez = (46.0 + if fz > 0.0 { fz * 0.90 } else { fz * 0.24 }).min(54.0);
                         (
-                            Vec3::new(focus.x.clamp(-36.0, 36.0) * 0.88, 19.5, ez),
+                            Vec3::new(focus.x.clamp(-36.0, 36.0) * 0.88, 26.0, ez),
                             Vec3::new(focus.x.clamp(-42.0, 42.0), lift, fz * 0.85),
                             42.0,
                         )
                     }
                     CameraMode::Normal => {
-                        let ez = (26.5 + if fz > 0.0 { fz * 0.8 } else { fz * 0.30 }).min(48.0);
+                        let ez = (38.0 + if fz > 0.0 { fz * 0.90 } else { fz * 0.30 }).min(52.0);
                         (
-                            Vec3::new(focus.x.clamp(-38.0, 38.0) * 0.92, 15.2, ez),
-                            Vec3::new(focus.x.clamp(-44.0, 44.0), 0.4 + lift, fz * 0.87),
-                            44.0,
+                            Vec3::new(focus.x.clamp(-38.0, 38.0) * 0.92, 21.0, ez),
+                            Vec3::new(focus.x.clamp(-44.0, 44.0), 0.4 + lift, fz * 0.85),
+                            42.0,
                         )
                     }
                     CameraMode::Broadcast => {
-                        let ez = (42.0 + fz.max(0.0) * 0.6).min(51.5);
+                        let ez = (46.0 + fz.max(0.0) * 0.80).min(54.0);
                         (
-                            Vec3::new(focus.x.clamp(-24.0, 24.0) * 0.65, 22.0, ez),
-                            Vec3::new(focus.x.clamp(-46.0, 46.0), lift, fz * 0.87),
-                            34.0,
+                            Vec3::new(focus.x.clamp(-24.0, 24.0) * 0.65, 25.0, ez),
+                            Vec3::new(focus.x.clamp(-46.0, 46.0), lift, fz * 0.85),
+                            38.0,
                         )
                     }
                     CameraMode::Vertical => (

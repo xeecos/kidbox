@@ -43,7 +43,7 @@ impl TeamBlock {
         let depth_t = ((home_anchor.0 - self.min_ax) / (self.max_ax - self.min_ax).max(0.1))
             .clamp(0.0, 1.0);
         let mut u = self.def_line_u + depth_t * self.block_len;
-        let mut width_scale = if self.has_team_ball { 0.92 } else { 0.76 };
+        let mut width_scale = if self.has_team_ball { 0.96 } else { 0.84 };
 
         // 边后卫攻守切换：进攻同侧套上助攻，防守弱侧内收保护后点
         if role == PlayerRole::Def && home_anchor.1.abs() > 0.45 {
@@ -51,7 +51,7 @@ impl TeamBlock {
             if self.has_team_ball && flank_prod > 0.0 {
                 u += 8.0;
             } else if !self.has_team_ball && flank_prod < -4.0 {
-                width_scale *= 0.78;
+                width_scale *= 0.84;
             }
         }
 
@@ -59,7 +59,7 @@ impl TeamBlock {
             u = u.min((self.opp_offside_u - 1.0).max(0.0));
         }
         let tx = (u * self.atk).clamp(-PITCH_HALF_X + 4.5, PITCH_HALF_X - 4.5);
-        let tz = (home_anchor.1 * self.atk * PITCH_HALF_Z * width_scale + bp.z * 0.34)
+        let tz = (home_anchor.1 * self.atk * PITCH_HALF_Z * width_scale + bp.z * 0.28)
             .clamp(-PITCH_HALF_Z + 2.5, PITCH_HALF_Z - 2.5);
         Vec3::new(tx, 0.0, tz)
     }
@@ -167,7 +167,7 @@ fn build_team_block(sim: &MatchSim, team: usize, has_team_ball: bool) -> TeamBlo
     }
 
     let def_line_u = compute_defensive_line_u(ball_u, has_team_ball, ment, deepest_opp_u);
-    let block_len = if has_team_ball { 41.0 } else { 27.5 };
+    let block_len = if has_team_ball { 44.0 } else { 31.0 };
     let opp_offside_u = compute_offside_line_u(sim, team);
 
     TeamBlock {
@@ -527,7 +527,7 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
     let mut blocks = [TeamBlock {
         atk: 1.0,
         def_line_u: -20.0,
-        block_len: 27.5,
+        block_len: 31.0,
         min_ax: -0.7,
         max_ax: 0.3,
         has_team_ball: false,

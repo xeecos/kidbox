@@ -3860,4 +3860,39 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn wide_camera_shows_broader_pitch_with_smaller_players() {
+        use crate::math::world_to_screen;
+        use crate::sim::CameraMode;
+        const W: f32 = 1600.0;
+        const H: f32 = 900.0;
+        let mut sim = MatchSim::new(MatchConfig::default(), 1210);
+        sim.phase = MatchPhase::Playing;
+        sim.title_demo = false;
+        sim.camera.mode = CameraMode::WeWide;
+        sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+        for _ in 0..360 {
+            sim.update_camera(FIXED_DT);
+        }
+        let vp = sim.view_proj(W / H);
+        // 中场时横向至少完整看到 [-30, +30]m（旧视角仅 ~±27m），球场更开阔
+        for x in [-30.0f32, 30.0] {
+            let (sx, sy, _) = world_to_screen(vp, Vec3::new(x, 0.0, 0.0), W, H)
+                .unwrap_or_else(|| panic!("x={x}: 中场应能看到横向 ±30m 的草皮"));
+            assert!(
+                sx > 0.0 && sx < W && sy > 0.0 && sy < H,
+                "x={x}: 应在画面内 sx={sx:.0} sy={sy:.0}"
+            );
+        }
+        // 球员投影高度明显小于旧广角（旧版 ~55px），画面不再拥挤
+        let feet = world_to_screen(vp, Vec3::new(0.0, 0.0, 0.0), W, H).unwrap();
+        let head = world_to_screen(vp, Vec3::new(0.0, 1.84, 0.0), W, H).unwrap();
+        let h_px = (feet.1 - head.1).abs();
+        assert!(
+            (28.0..48.0).contains(&h_px),
+            "广角下球员投影身高应约 40px（旧版约 55px），实际 {h_px:.1}px"
+        );
+    }
 }
