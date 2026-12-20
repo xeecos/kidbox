@@ -3674,7 +3674,7 @@ mod tests {
     fn lofted_long_pass_arc_height_and_landing_range() {
         use crate::math::Vec2;
         use crate::sim::PassMode;
-        for p in [0.2f32, 0.5, 0.85] {
+        for p in [0.2f32, 0.5, 0.85, 1.0] {
             let mut cfg = MatchConfig::default();
             cfg.pass_mode = PassMode::Manual;
             let mut sim = MatchSim::new(cfg, 1301 + (p * 100.0) as u32);
@@ -3703,11 +3703,18 @@ mod tests {
                     land_x = Some(sim.ball.pos.x);
                 }
             }
-            let min_apex = 3.2 + p * 2.8;
+            // 真实长传仰角约 32°~37°：18m≈3.3m、36m≈7.7m、49m≈11.8m、54m≈14m
+            let min_apex = 2.8 + p * 9.0;
             assert!(
                 apex >= min_apex,
-                "高球长传弧线应明显抬高: p={p:.2} apex={apex:.2}m (< {min_apex:.2}m)"
+                "高球长传弧线应随距离明显抬高: p={p:.2} apex={apex:.2}m (< {min_apex:.2}m)"
             );
+            if p >= 0.85 {
+                assert!(
+                    apex >= 10.5,
+                    "远距离长传弧顶应达到真实高球高度(>=10.5m): p={p:.2} apex={apex:.2}m"
+                );
+            }
             let target = 18.0 + 36.0 * p;
             let lx = land_x.expect("高球长传应有落地时刻");
             let landed = lx - start_x;
@@ -3785,5 +3792,72 @@ mod tests {
             far_v0 > 40.0 && far_v0 > near_v0 * 3.0,
             "远距离直传应显著加力（旧上限 27.5）：near={near_v0:.1}, far={far_v0:.1}"
         );
+    }
+
+    #[test]
+    fn lofted_long_pass_high_arc_stays_in_frame_on_all_views() {
+        use crate::math::{world_to_screen, Vec2};
+        use crate::sim::{CameraMode, PassMode};
+        const W: f32 = 1600.0;
+        const H: f32 = 900.0;
+        let aspect = W / H;
+        let mut seed = 1450u32;
+        for mode in [CameraMode::WeWide, CameraMode::Normal, CameraMode::Broadcast] {
+            for p in [0.5f32, 0.85, 1.0] {
+                seed += 1;
+                let mut cfg = MatchConfig::default();
+                cfg.pass_mode = PassMode::Manual;
+                cfg.ai_home = false;
+                cfg.offside_enabled = false;
+                let mut sim = MatchSim::new(cfg, seed);
+                sim.phase = MatchPhase::Playing;
+                sim.title_demo = false;
+                sim.camera.mode = mode;
+                for i in 0..22 {
+                    sim.players[i].red_card = i != 10;
+                    sim.players[i].vel = Vec3::ZERO;
+                }
+                sim.players[10].pos = Vec3::new(-20.5, 0.0, 0.0);
+                sim.players[10].facing = 0.0;
+                sim.ball.owner = Some(10);
+                sim.ball.pos = Vec3::new(-20.0, BALL_RADIUS, 0.0);
+                sim.ball.vel = Vec3::ZERO;
+                // 让相机先稳定在出球点
+                for _ in 0..360 {
+                    sim.update_camera(FIXED_DT);
+                }
+                sim.perform_long_pass(10, Vec2::new(1.0, 0.0), p, true);
+                let mut apex = 0.0f32;
+                let mut min_y = f32::MAX;
+                let mut max_y = f32::MIN;
+                let mut was_air = false;
+                for _ in 0..260 {
+                    sim.step_ball_physics(FIXED_DT, true);
+                    sim.update_camera(FIXED_DT);
+                    apex = apex.max(sim.ball.pos.y);
+                    if sim.ball.pos.y > BALL_RADIUS + 0.02 {
+                        was_air = true;
+                    } else if was_air {
+                        break; // 已落地，只检查滞空阶段
+                    }
+                    let vp = sim.view_proj(aspect);
+                    let y = world_to_screen(vp, sim.ball.pos, W, H)
+                        .unwrap_or_else(|| {
+                            panic!("{mode:?} p={p}: 高弧线长传飞行中球不应飞出画面")
+                        })
+                        .1;
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                assert!(
+                    apex >= 2.8 + 9.0 * p,
+                    "{mode:?} p={p}: 弧顶高度不足 apex={apex:.2}m"
+                );
+                assert!(
+                    min_y >= 15.0 && max_y <= H - 15.0,
+                    "{mode:?} p={p}: 高弧线长传全程球应留在画面内: y=[{min_y:.0},{max_y:.0}] (apex={apex:.2}m)"
+                );
+            }
+        }
     }
 }

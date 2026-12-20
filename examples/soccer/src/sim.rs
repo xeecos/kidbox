@@ -3334,12 +3334,13 @@ impl MatchSim {
             raw_dir
         };
 
-        // 高球长传：抬高弧线（顶点约 3.5~9m）并按蓄力预期落点反推带空气阻力的水平初速，
-        // 落点与半自动目标距离一致；低平长传保持原力度。
+        // 高球长传：按真实出球仰角（约 32°~37°）反推带空气阻力的初速，弧顶随距离自然抬高
+        // （18m≈3.3m、36m≈7.7m、49m≈11.8m、54m≈14m），落点与蓄力预期距离一致；
+        // 低平长传保持原力度。
         let desired_long = 18.0 + power * 36.0;
         let (speed, vy) = if lofted {
-            let vy = 9.8 + power * 5.6;
-            (air_pass_vh_for(desired_long, vy), vy)
+            let angle_deg = 32.0 + power * 5.0;
+            lofted_pass_velocity_for(desired_long, angle_deg)
         } else {
             (25.5 + power * 13.5, 1.8 + power * 1.6)
         };
@@ -3530,7 +3531,7 @@ impl MatchSim {
         let mut best_gap = f32::MAX;
         let spd = player_speed.max(4.5);
 
-        for k in 1..=48 {
+        for k in 1..=64 {
             let t = k as f32 * step_dt;
             let sp = v.len();
             let drag = (-0.016 * sp * step_dt).max(-0.45);
@@ -5487,6 +5488,9 @@ impl MatchSim {
                 let focus = bp.add(lead);
                 // 相机纵向参考限制在靠近边线范围内，避免出界/练习模式时视角飞出场外
                 let fz = focus.z.clamp(-34.0, 36.0);
+                // 高球（长传/挑传）升空时视线中心适当抬高，球在弧顶仍留在画面上部而不出框；
+                // 地滚球（y≈0.22）与低平球 lift=0，不改变原有地面构图。
+                let lift = ((bp.y + self.ball.vel.y.max(0.0) * 0.30 - 4.2).max(0.0)) * 0.55;
                 match self.camera.mode {
                     CameraMode::WeWide => {
                         // 球靠近近侧（+Z）边线时相机同步后撤拉远、视线中心前移：屏幕下方
@@ -5494,7 +5498,7 @@ impl MatchSim {
                         let ez = (34.5 + if fz > 0.0 { fz * 0.8 } else { fz * 0.24 }).min(51.5);
                         (
                             Vec3::new(focus.x.clamp(-36.0, 36.0) * 0.88, 19.5, ez),
-                            Vec3::new(focus.x.clamp(-42.0, 42.0), 0.0, fz * 0.85),
+                            Vec3::new(focus.x.clamp(-42.0, 42.0), lift, fz * 0.85),
                             42.0,
                         )
                     }
@@ -5502,7 +5506,7 @@ impl MatchSim {
                         let ez = (26.5 + if fz > 0.0 { fz * 0.8 } else { fz * 0.30 }).min(48.0);
                         (
                             Vec3::new(focus.x.clamp(-38.0, 38.0) * 0.92, 15.2, ez),
-                            Vec3::new(focus.x.clamp(-44.0, 44.0), 0.4, fz * 0.87),
+                            Vec3::new(focus.x.clamp(-44.0, 44.0), 0.4 + lift, fz * 0.87),
                             44.0,
                         )
                     }
@@ -5510,13 +5514,13 @@ impl MatchSim {
                         let ez = (42.0 + fz.max(0.0) * 0.6).min(51.5);
                         (
                             Vec3::new(focus.x.clamp(-24.0, 24.0) * 0.65, 22.0, ez),
-                            Vec3::new(focus.x.clamp(-46.0, 46.0), 0.0, fz * 0.87),
+                            Vec3::new(focus.x.clamp(-46.0, 46.0), lift, fz * 0.87),
                             34.0,
                         )
                     }
                     CameraMode::Vertical => (
                         Vec3::new(focus.x - self.home_attack_dir * 26.0, 17.0, fz * 0.55),
-                        Vec3::new(focus.x + self.home_attack_dir * 14.0, 0.2, fz * 0.72),
+                        Vec3::new(focus.x + self.home_attack_dir * 14.0, 0.2 + lift, fz * 0.72),
                         48.0,
                     ),
                 }
@@ -5561,6 +5565,44 @@ impl MatchSim {
 
 /// 3D 点到线段 [a, b] 的最近点。
 #[inline]
+/// 按给定出球仰角反推高球长传的初速，返回 (水平初速, 竖直初速)。
+/// 采用与 `step_ball_physics` 一致的逐帧空气阻力模型二分求解，使球在目标水平距离处落地。
+pub(crate) fn lofted_pass_velocity_for(dist: f32, angle_deg: f32) -> (f32, f32) {
+    let step = 1.0 / 60.0;
+    let th = angle_deg.to_radians();
+    let (sin_t, cos_t) = (th.sin(), th.cos());
+    let land_x = |v: f32| -> f32 {
+        let mut x = 0.0f32;
+        let mut y = BALL_RADIUS;
+        let mut vx = v * cos_t;
+        let mut vy = v * sin_t;
+        for _ in 0..480 {
+            let spd = (vx * vx + vy * vy).sqrt();
+            let drag = (-0.016 * spd * step).max(-0.45);
+            vx += vx * drag;
+            vy += vy * drag;
+            vy -= GRAVITY * step;
+            x += vx * step;
+            y += vy * step;
+            if y <= BALL_RADIUS && vy < 0.0 {
+                return x;
+            }
+        }
+        x
+    };
+    let (mut lo, mut hi) = (6.0f32, 64.0f32);
+    for _ in 0..20 {
+        let mid = 0.5 * (lo + hi);
+        if land_x(mid) >= dist {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let v = 0.5 * (lo + hi);
+    (v * cos_t, v * sin_t)
+}
+
 /// 反推带空气阻力的高球水平初速：给定落点水平距离与竖直初速，二分求解使球在该距离附近落地。
 pub(crate) fn air_pass_vh_for(dist: f32, vy0: f32) -> f32 {
     let step = 1.0 / 60.0;
