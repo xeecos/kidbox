@@ -2638,9 +2638,10 @@ impl MatchSim {
             && self.pending_shot.is_none();
         let is_trapping = self.players[idx].action == PlayerAction::Trapping;
         let is_kicking = self.players[idx].action == PlayerAction::Kicking;
-        if is_trapping && mv_len > 0.12 && self.ball.pos.y < 0.75 && !self.players[idx].trap_high {
+        if is_trapping && mv_len > 0.12 && self.ball.pos.y < 0.62 {
             // 停球缓冲中已给出转向/带球方向，且球不在该方向身前：提前收脚进入盘带，
             // 让「接球后立即转身加速」不会先拖完整个停球动画、球被落在身后。
+            // 高球/长传只要已卸到腰部以下同样可提前落地转入盘带。
             let mv_dir = Vec3::new(mv.x, 0.0, mv.y).normalize_or_zero();
             let rel = self.ball.pos.sub(self.players[idx].pos);
             if rel.x * mv_dir.x + rel.z * mv_dir.z < 0.05 {
@@ -4654,7 +4655,7 @@ impl MatchSim {
                             if d_ahead < 0.16 && d_lat.abs() < 0.28 {
                                 let side = if d_lat >= 0.0 { 1.0 } else { -1.0 };
                                 // 球在正后方且刚转身：给一点体侧偏移绕开身体碰撞半径，不再被顶在身后
-                                let side_off = if low_speed_turn { 0.75 } else { 0.22 };
+                                let side_off = if low_speed_turn { 0.90 } else { 0.22 };
                                 future_pt.x += right_dir.x * side * side_off;
                                 future_pt.z += right_dir.z * side * side_off;
                             }
@@ -4672,7 +4673,7 @@ impl MatchSim {
                             }
                             let spd = kv.xz_len();
                             let min_s = if low_speed_turn {
-                                4.0
+                                5.0
                             } else if turn_align < 0.50 {
                                 2.8
                             } else if p_spd < 4.0 {
@@ -4681,7 +4682,7 @@ impl MatchSim {
                                 5.4
                             };
                             let max_s = if low_speed_turn {
-                                8.6
+                                9.6
                             } else if turn_align < 0.25 {
                                 5.6
                             } else if p_spd < 4.0 {
