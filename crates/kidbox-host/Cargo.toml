@@ -1,0 +1,32 @@
+[package]
+name = "kidbox-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KidBox 主机端：应用管理、进程守护、硬件热键与局域网通信服务（RK3528 / 桌面调试均可运行）"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+flate2 = "1"
+futures-util = "0.3"
+gilrs = "0.11"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+mdns-sd = "0.23"
+serde = { version = "1", features = ["derive"] }
+sha1 = "0.10"
+serde_json = "1"
+sysinfo = "0.40"
+tar = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "net", "sync", "fs", "io-util", "signal"] }
+toml = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.13"

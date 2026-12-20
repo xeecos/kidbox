@@ -1,0 +1,8 @@
+id = "soccer"
+name = "实况足球 3D"
+version = "1.0.0"
+description = "WE2002 风格原生 3D 11v11 实况足球（OpenGL ES 2.0 / 60fps / 国际杯 / 点球大战）"
+author = "KidBox"
+runtime = "native"
+entry = "bin/soccer"
+icon = "icon.png"

@@ -1,0 +1,7 @@
+id = "hello-py"
+name = "你好，KidBox"
+version = "0.1.0"
+description = "KidBox 开箱即用 Python 测试小应用（输出实时日志并模拟一次退出测试）"
+author = "KidBox"
+runtime = "python"
+entry = "main.py"

@@ -1,0 +1,39 @@
+# ============================================================================
+# KidBox Cargo Runner 配置模板
+# ----------------------------------------------------------------------------
+# 复制本文件到你的 Rust 游戏项目根目录下，命名为：
+#     <你的项目>/.cargo/config.toml
+#
+# 之后在项目里执行：
+#     cargo run --release
+# Cargo 会用 boxctl run-bin 作为 ARM64 runner：
+#   1) 读取刚编出的 aarch64 二进制路径 + 当前 Cargo.toml 的 package.name / version
+#   2) 在内存生成合法的 manifest.toml（runtime = "native", entry = "bin/app"）并打包 .tar.gz
+#   3) POST /api/deploy?auto_launch=true 一键推送并启动
+#   4) 自动连接 WS /api/logs，实时彩色打印电视棒上的 stdout / stderr
+#   5) Ctrl+C 退出日志监听；加 --stop-on-exit 时顺便 POST /api/apps/stop
+# ============================================================================
+
+[build]
+# 始终交叉编译到 RK3528 / W132D（ARM64 Linux）
+target = "aarch64-unknown-linux-gnu"
+
+[target.aarch64-unknown-linux-gnu]
+# ---- 方式 A：boxctl 已在 PATH，且电视棒能被 mDNS 自动发现 ----
+runner = "boxctl run-bin"
+
+# ---- 方式 B：固定电视棒地址（WSL2 等 mDNS 不通的环境推荐） ----
+# 数组形式 = 程序 + 参数；把 IP 换成你电视棒的实际局域网地址
+# runner = ["boxctl", "run-bin", "--host", "192.168.31.164:8765"]
+
+# ---- 方式 C：boxctl 不在 PATH 时用绝对路径，并在 Ctrl+C 时顺便停掉电视棒应用 ----
+# Windows 示例（注意用正斜杠或双反斜杠）：
+# runner = ["C:/Users/you/.cargo/bin/boxctl.exe", "run-bin", "--host", "192.168.31.164:8765", "--stop-on-exit"]
+# macOS / Linux 示例：
+# runner = ["/Users/you/.cargo/bin/boxctl", "run-bin", "--host", "192.168.31.164:8765", "--stop-on-exit"]
+
+# 说明：
+# - 若 rustup 还没装目标架构：rustup target add aarch64-unknown-linux-gnu
+# - 若想让 cargo run 只部署不监听日志：在数组里追加 "--no-logs"
+# - cargo run 之后传给程序的额外参数（如 `cargo run -- --level 3`）当前会被
+#   boxctl run-bin 忽略并打印警告；应用 manifest 暂不支持 args 字段

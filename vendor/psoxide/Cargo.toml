@@ -1,0 +1,49 @@
+# Vendored subset of PSoXide emulator core (https://github.com/EBonura/PSoXide-emulator)
+# License: GPL-2.0-or-later (see LICENSE in this directory).
+# Only the headless core crates are kept; the original wgpu/egui frontend is replaced by
+# KidBox's lightweight eframe/glow (OpenGL ES 2.0) frontend in examples/ps1.
+[workspace]
+resolver = "2"
+members = [
+    "crates/psx-hw",
+    "crates/psx-iso",
+    "crates/psx-trace",
+    "sdk/crates/psx-gte-core",
+    "sdk/crates/psx-math",
+    "sdk/crates/psx-telemetry",
+    "emu/crates/emulator-core",
+    "emu/crates/psoxide-jit",
+    "emu/crates/psoxide-settings",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.87"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/EBonura/PSoXide-emulator"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "allow"
+too_many_arguments = "allow"
+
+[workspace.dependencies]
+psx-hw = { path = "crates/psx-hw" }
+psx-iso = { path = "crates/psx-iso" }
+psx-trace = { path = "crates/psx-trace" }
+psx-gte-core = { path = "sdk/crates/psx-gte-core" }
+psx-math = { path = "sdk/crates/psx-math" }
+psx-telemetry = { path = "sdk/crates/psx-telemetry" }
+emulator-core = { path = "emu/crates/emulator-core" }
+
+bitflags = { version = "2.6", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+serde_bytes = "0.11"
+ron = "0.8"
+postcard = { version = "1.0", features = ["alloc"] }
+directories = "5.0"

@@ -1,0 +1,9 @@
+[package]
+name = "planet3d"
+version = "0.1.0"
+edition = "2021"
+description = "KidBox 3D 星球：鼠标拖拽旋转、滚轮缩放（egui + glow / OpenGL ES 2.0）"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+

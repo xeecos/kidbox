@@ -1,0 +1,3239 @@
+//! KidBox 实况足球 3D（WE2002 风格原生 11v11）。
+//!
+//! 命令行：
+//!   soccer [--font <字体.ttf>] [--stats]
+//!   soccer --headless <帧数> [--demo] [--shot <输出.ppm>]
+
+mod ai;
+mod audio;
+mod hud;
+mod input;
+mod math;
+mod renderer;
+mod sim;
+mod teams;
+
+use audio::{AudioOut, Sfx};
+use eframe::egui;
+use eframe::egui_glow::CallbackFn;
+use hud::{CupState, ScreenState};
+use input::{FrameInput, InputHub};
+use renderer::{RenderSnapshot, SoccerGl};
+use sim::{Difficulty, MatchConfig, MatchPhase, MatchSim, TimeOfDay, PITCH_HALF_X, PITCH_HALF_Z};
+use std::ffi::OsStr;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use teams::TEAMS;
+
+const FIXED_DT: f32 = 1.0 / 60.0;
+
+#[derive(Default)]
+struct Cli {
+    font: Option<PathBuf>,
+    headless: Option<u32>,
+    demo: bool,
+    shot: Option<PathBuf>,
+    stats: bool,
+}
+
+fn parse_cli() -> Result<Cli, String> {
+    let mut cli = Cli::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--font" => cli.font = Some(PathBuf::from(args.next().ok_or("--font 需要路径")?)),
+            "--headless" => {
+                let n: u32 = args
+                    .next()
+                    .ok_or("--headless 需要帧数")?
+                    .parse()
+                    .map_err(|_| "--headless 帧数无效")?;
+                cli.headless = Some(n);
+            }
+            "--demo" => cli.demo = true,
+            "--stats" => cli.stats = true,
+            "--shot" => cli.shot = Some(PathBuf::from(args.next().ok_or("--shot 需要路径")?)),
+            "-h" | "--help" => {
+                println!("KidBox 实况足球 3D\n用法: soccer [--font <字体>] [--stats] [--headless <帧数> --demo --shot <输出.ppm>]");
+                std::process::exit(0);
+            }
+            other => return Err(format!("未知参数: {other}")),
+        }
+    }
+    Ok(cli)
+}
+
+fn install_fonts(ctx: &egui::Context, cli_font: Option<&Path>) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = cli_font {
+        candidates.push(p.to_path_buf());
+    }
+    if let Ok(p) = std::env::var("KIDBOX_SOCCER_FONT") {
+        candidates.push(PathBuf::from(p));
+    }
+    candidates.push(PathBuf::from("/home/indream/kidbox_data/font.ttf"));
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join("kidbox_data/font.ttf"));
+    }
+    candidates.push(PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"));
+    candidates.push(PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"));
+    candidates.push(PathBuf::from("C:/Windows/Fonts/msyh.ttc"));
+    candidates.push(PathBuf::from("C:/Windows/Fonts/simhei.ttf"));
+
+    for path in candidates {
+        let ext_ok = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
+            .unwrap_or(false);
+        if !ext_ok || !path.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("cjk".to_string(), Arc::new(egui::FontData::from_owned(bytes)));
+        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().insert(0, "cjk".to_string());
+        }
+        ctx.set_fonts(fonts);
+        eprintln!("[soccer] 已加载中文字体: {}", path.display());
+        return;
+    }
+    eprintln!("[soccer] 未找到中文字体，将使用默认字体");
+}
+
+struct SoccerApp {
+    gl: Option<Arc<SoccerGl>>,
+    gl_error: Option<String>,
+    input: InputHub,
+    audio: AudioOut,
+    sim: MatchSim,
+    screen: ScreenState,
+    cursor: usize,
+    setup_cfg: MatchConfig,
+    cup: Option<CupState>,
+    in_cup_match: bool,
+    penalty_mode: bool,
+    accum: f32,
+    show_stats: bool,
+    fps_started: Instant,
+    fps_frames: u32,
+    fps: f32,
+    seed: u32,
+}
+
+impl SoccerApp {
+    fn new(cc: &eframe::CreationContext<'_>, show_stats: bool) -> Self {
+        let mut gl = None;
+        let mut gl_error = None;
+        match cc.gl.as_ref() {
+            Some(ctx) => match SoccerGl::new(ctx) {
+                Ok(g) => gl = Some(Arc::new(g)),
+                Err(e) => {
+                    eprintln!("[soccer] GL 初始化失败: {e}");
+                    gl_error = Some(e);
+                }
+            },
+            None => gl_error = Some("当前后端没有可用的 OpenGL 上下文".to_string()),
+        }
+        let mut demo_cfg = MatchConfig::default();
+        demo_cfg.home_team = 0;
+        demo_cfg.away_team = 1;
+        demo_cfg.ai_home = true;
+        demo_cfg.time_of_day = TimeOfDay::Night;
+        let mut sim = MatchSim::new(demo_cfg, 200206);
+        sim.title_demo = true;
+        Self {
+            gl,
+            gl_error,
+            input: InputHub::new(),
+            audio: AudioOut::new(),
+            sim,
+            screen: ScreenState::Title,
+            cursor: 0,
+            setup_cfg: MatchConfig::default(),
+            cup: None,
+            in_cup_match: false,
+            penalty_mode: false,
+            accum: 0.0,
+            show_stats,
+            fps_started: Instant::now(),
+            fps_frames: 0,
+            fps: 60.0,
+            seed: 20020630,
+        }
+    }
+
+    fn next_seed(&mut self) -> u32 {
+        self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        self.seed
+    }
+
+    fn start_title_demo(&mut self) {
+        let mut cfg = MatchConfig::default();
+        cfg.home_team = 0;
+        cfg.away_team = 1;
+        cfg.ai_home = true;
+        let seed = self.next_seed();
+        self.sim = MatchSim::new(cfg, seed);
+        self.sim.title_demo = true;
+        self.screen = ScreenState::Title;
+        self.cursor = 0;
+        self.in_cup_match = false;
+    }
+
+    fn launch_match(&mut self, mut cfg: MatchConfig) {
+        cfg.ai_home = false;
+        cfg.practice_mode = false;
+        let seed = self.next_seed();
+        self.sim = MatchSim::new(cfg, seed);
+        self.sim.title_demo = false;
+        self.screen = ScreenState::InMatch;
+        self.cursor = 0;
+        self.audio.play(Sfx::WhistleShort);
+    }
+
+    fn launch_practice(&mut self) {
+        let mut cfg = self.setup_cfg;
+        cfg.ai_home = false;
+        cfg.practice_mode = true;
+        cfg.penalty_shootout_only = false;
+        cfg.offside_enabled = false;
+        let seed = self.next_seed();
+        self.sim = MatchSim::new(cfg, seed);
+        self.sim.title_demo = false;
+        self.in_cup_match = false;
+        self.screen = ScreenState::InMatch;
+        self.cursor = 0;
+        self.audio.play(Sfx::MenuConfirm);
+    }
+
+    fn handle_menus(&mut self, inp: &FrameInput, ctx: &egui::Context) {
+        let (dx, dy) = inp.menu_dir;
+        let confirm = inp.pass.pressed || inp.start.pressed;
+        let back = inp.long_pass.pressed;
+
+        match self.screen {
+            ScreenState::Title => {
+                if dy != 0 {
+                    self.cursor = (self.cursor as i32 + dy as i32).rem_euclid(6) as usize;
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if confirm {
+                    self.audio.play(Sfx::MenuConfirm);
+                    match self.cursor {
+                        0 => {
+                            self.penalty_mode = false;
+                            self.setup_cfg.penalty_shootout_only = false;
+                            self.screen = ScreenState::ExhibitionSetup;
+                            self.cursor = 0;
+                        }
+                        1 => {
+                            self.screen = ScreenState::CupSelect;
+                            self.cursor = 11; // 默认高亮中国队
+                        }
+                        2 => {
+                            self.penalty_mode = true;
+                            self.setup_cfg.penalty_shootout_only = true;
+                            self.screen = ScreenState::PenaltySetup;
+                            self.cursor = 0;
+                        }
+                        3 => self.launch_practice(),
+                        4 => self.screen = ScreenState::ControlsHelp,
+                        _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    }
+                }
+                if inp.exit {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            ScreenState::ExhibitionSetup | ScreenState::PenaltySetup => {
+                let row_count = if self.penalty_mode { 5 } else { 9 };
+                if dy != 0 {
+                    self.cursor = (self.cursor as i32 + dy as i32).rem_euclid(row_count as i32) as usize;
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if dx != 0 {
+                    self.audio.play(Sfx::MenuMove);
+                    if self.penalty_mode {
+                        match self.cursor {
+                            0 => {
+                                self.setup_cfg.home_team = (self.setup_cfg.home_team as i32 + dx as i32).rem_euclid(TEAMS.len() as i32) as usize;
+                                self.setup_cfg.home_formation = TEAMS[self.setup_cfg.home_team].default_formation;
+                            }
+                            1 => {
+                                self.setup_cfg.away_team = (self.setup_cfg.away_team as i32 + dx as i32).rem_euclid(TEAMS.len() as i32) as usize;
+                                self.setup_cfg.away_formation = TEAMS[self.setup_cfg.away_team].default_formation;
+                            }
+                            2 => self.setup_cfg.difficulty = self.setup_cfg.difficulty.next(),
+                            3 => self.setup_cfg.time_of_day = self.setup_cfg.time_of_day.next(),
+                            _ => {}
+                        }
+                    } else {
+                        match self.cursor {
+                            0 => {
+                                self.setup_cfg.home_team = (self.setup_cfg.home_team as i32 + dx as i32).rem_euclid(TEAMS.len() as i32) as usize;
+                                self.setup_cfg.home_formation = TEAMS[self.setup_cfg.home_team].default_formation;
+                            }
+                            1 => {
+                                self.setup_cfg.away_team = (self.setup_cfg.away_team as i32 + dx as i32).rem_euclid(TEAMS.len() as i32) as usize;
+                                self.setup_cfg.away_formation = TEAMS[self.setup_cfg.away_team].default_formation;
+                            }
+                            2 => self.setup_cfg.home_formation = self.setup_cfg.home_formation.next(),
+                            3 => {
+                                self.setup_cfg.pass_mode = if dx > 0 {
+                                    self.setup_cfg.pass_mode.next()
+                                } else {
+                                    self.setup_cfg.pass_mode.prev()
+                                };
+                            }
+                            4 => self.setup_cfg.difficulty = self.setup_cfg.difficulty.next(),
+                            5 => {
+                                let opts = [3.0f32, 4.0, 6.0, 10.0];
+                                let cur = opts.iter().position(|&v| (v - self.setup_cfg.match_mins_real).abs() < 0.1).unwrap_or(1);
+                                let next = (cur as i32 + dx as i32).rem_euclid(opts.len() as i32) as usize;
+                                self.setup_cfg.match_mins_real = opts[next];
+                            }
+                            6 => self.setup_cfg.time_of_day = self.setup_cfg.time_of_day.next(),
+                            7 => self.setup_cfg.offside_enabled = !self.setup_cfg.offside_enabled,
+                            _ => {}
+                        }
+                    }
+                }
+                if confirm {
+                    self.audio.play(Sfx::MenuConfirm);
+                    self.in_cup_match = false;
+                    self.launch_match(self.setup_cfg);
+                }
+                if back || inp.exit {
+                    self.audio.play(Sfx::MenuBack);
+                    self.screen = ScreenState::Title;
+                    self.cursor = 0;
+                }
+            }
+            ScreenState::CupSelect => {
+                let n = TEAMS.len() as i32;
+                if dx != 0 {
+                    self.cursor = (self.cursor as i32 + dx as i32).rem_euclid(n) as usize;
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if dy != 0 {
+                    self.cursor = (self.cursor as i32 + dy as i32 * 4).rem_euclid(n) as usize;
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if confirm {
+                    self.audio.play(Sfx::MenuConfirm);
+                    let seed = self.next_seed();
+                    self.cup = Some(CupState::new(self.cursor, seed));
+                    self.screen = ScreenState::CupBracket;
+                }
+                if back || inp.exit {
+                    self.audio.play(Sfx::MenuBack);
+                    self.screen = ScreenState::Title;
+                    self.cursor = 1;
+                }
+            }
+            ScreenState::CupBracket => {
+                if confirm {
+                    if let Some(cup) = &self.cup {
+                        if let Some(opp) = cup.next_player_opponent() {
+                            let mut cfg = self.setup_cfg;
+                            cfg.home_team = cup.player_team;
+                            cfg.away_team = opp;
+                            cfg.home_formation = TEAMS[cfg.home_team].default_formation;
+                            cfg.away_formation = TEAMS[cfg.away_team].default_formation;
+                            cfg.extra_time_enabled = true;
+                            cfg.penalties_enabled = true;
+                            cfg.penalty_shootout_only = false;
+                            self.in_cup_match = true;
+                            self.audio.play(Sfx::MenuConfirm);
+                            self.launch_match(cfg);
+                        } else {
+                            self.cup = None;
+                            self.screen = ScreenState::Title;
+                        }
+                    }
+                }
+                if back || inp.exit {
+                    self.audio.play(Sfx::MenuBack);
+                    self.cup = None;
+                    self.screen = ScreenState::Title;
+                }
+            }
+            ScreenState::ControlsHelp => {
+                if confirm || back || inp.exit {
+                    self.audio.play(Sfx::MenuBack);
+                    self.screen = ScreenState::Title;
+                }
+            }
+            ScreenState::PauseOverlay => {
+                let is_practice = self.sim.cfg.practice_mode;
+                let row_count = if is_practice { 6 } else { 8 };
+                if dy != 0 {
+                    self.cursor = (self.cursor as i32 + dy as i32).rem_euclid(row_count) as usize;
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if confirm {
+                    self.audio.play(Sfx::MenuConfirm);
+                    if is_practice {
+                        match self.cursor {
+                            0 => self.screen = ScreenState::InMatch,
+                            1 => {
+                                let nd = self.sim.practice_drill.next();
+                                self.sim.setup_practice_drill(nd);
+                            }
+                            2 => {
+                                let np = self.sim.cfg.pass_mode.next();
+                                self.sim.cfg.pass_mode = np;
+                                self.setup_cfg.pass_mode = np;
+                            }
+                            3 => {
+                                self.sim.setup_practice_drill(self.sim.practice_drill);
+                                self.screen = ScreenState::InMatch;
+                            }
+                            4 => self.sim.camera.mode = self.sim.camera.mode.next(),
+                            _ => self.start_title_demo(),
+                        }
+                    } else {
+                        match self.cursor {
+                            0 => self.screen = ScreenState::InMatch,
+                            1 => {
+                                let np = self.sim.cfg.pass_mode.next();
+                                self.sim.cfg.pass_mode = np;
+                                self.setup_cfg.pass_mode = np;
+                            }
+                            2 => {
+                                let nf = self.sim.cfg.home_formation.next();
+                                self.sim.apply_formation(0, nf);
+                            }
+                            3 => self.sim.home_mentality = self.sim.home_mentality.cycle(),
+                            4 => self.sim.camera.mode = self.sim.camera.mode.next(),
+                            5 => self.screen = ScreenState::MatchStatsOverlay,
+                            6 => self.launch_match(self.sim.cfg),
+                            _ => self.start_title_demo(),
+                        }
+                    }
+                }
+                if back || inp.exit {
+                    self.screen = ScreenState::InMatch;
+                }
+            }
+            ScreenState::MatchStatsOverlay => {
+                if confirm || back || inp.exit {
+                    self.screen = if self.sim.phase == MatchPhase::FullTime {
+                        if self.in_cup_match {
+                            ScreenState::CupBracket
+                        } else {
+                            ScreenState::Title
+                        }
+                    } else {
+                        ScreenState::PauseOverlay
+                    };
+                    if self.sim.phase == MatchPhase::FullTime && !self.in_cup_match {
+                        self.start_title_demo();
+                    }
+                }
+            }
+            ScreenState::InMatch => {}
+        }
+    }
+}
+
+impl eframe::App for SoccerApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let raw_dt = ctx.input(|i| i.stable_dt.clamp(0.001, 0.05));
+        self.fps_frames += 1;
+        let el = self.fps_started.elapsed().as_secs_f32();
+        if el >= 0.8 {
+            self.fps = self.fps_frames as f32 / el;
+            self.fps_frames = 0;
+            self.fps_started = Instant::now();
+        }
+
+        let inp = self.input.poll(&ctx, raw_dt);
+        if inp.toggle_stats {
+            self.show_stats = !self.show_stats;
+        }
+
+        if self.screen == ScreenState::InMatch {
+            if inp.exit {
+                self.start_title_demo();
+            } else if inp.start.pressed && !matches!(self.sim.phase, MatchPhase::Replay | MatchPhase::GoalScored | MatchPhase::HalfTime | MatchPhase::FullTime) {
+                self.screen = ScreenState::PauseOverlay;
+                self.cursor = 0;
+                self.audio.play(Sfx::MenuConfirm);
+            } else {
+                self.accum = (self.accum + raw_dt).min(0.06);
+                while self.accum >= FIXED_DT {
+                    self.sim.step(FIXED_DT, &inp);
+                    self.accum -= FIXED_DT;
+                }
+                for sfx in self.sim.take_sfx() {
+                    self.audio.play(sfx);
+                }
+                self.audio.set_excitement(self.sim.crowd_excitement);
+
+                // 终场结算（若在国际杯中自动更新对阵表）
+                if self.sim.phase == MatchPhase::FullTime && (inp.pass.pressed || inp.start.pressed) {
+                    if self.in_cup_match {
+                        let hs = self.sim.score[0];
+                        let as_ = self.sim.score[1];
+                        let won = self.sim.winner.map(|w| w == 0).unwrap_or(hs >= as_);
+                        let seed = self.next_seed();
+                        if let Some(cup) = &mut self.cup {
+                            cup.record_player_result(hs, as_, won, seed);
+                        }
+                        self.in_cup_match = false;
+                        self.screen = ScreenState::CupBracket;
+                    } else {
+                        self.screen = ScreenState::MatchStatsOverlay;
+                    }
+                }
+            }
+        } else {
+            // 主菜单背景运行实时 AI vs AI 演示赛
+            if self.screen == ScreenState::Title {
+                self.accum = (self.accum + raw_dt).min(0.05);
+                let empty = FrameInput::default();
+                while self.accum >= FIXED_DT {
+                    self.sim.step(FIXED_DT, &empty);
+                    self.accum -= FIXED_DT;
+                }
+                let _ = self.sim.take_sfx();
+                self.audio.set_excitement(0.12);
+            }
+            self.handle_menus(&inp, &ctx);
+        }
+
+        // 连续 60Hz 刷新
+        ctx.request_repaint();
+
+        let full = ui.max_rect();
+        let aspect = (full.width() / full.height().max(1.0)).max(0.1);
+        let vp = self.sim.view_proj(aspect);
+
+        if let Some(gl_state) = &self.gl {
+            let snap = Arc::new(RenderSnapshot::from_sim(&self.sim, aspect));
+            let state = Arc::clone(gl_state);
+            let cb = CallbackFn::new(move |info, painter| {
+                state.paint(painter.gl(), &info, &snap);
+            });
+            ui.painter().add(egui::PaintCallback {
+                rect: full,
+                callback: Arc::new(cb),
+            });
+        } else {
+            ui.painter().rect_filled(full, egui::CornerRadius::ZERO, egui::Color32::from_rgb(16, 48, 24));
+            if let Some(err) = &self.gl_error {
+                ui.painter().text(
+                    full.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("OpenGL 初始化失败: {err}"),
+                    egui::FontId::proportional(24.0),
+                    egui::Color32::from_rgb(255, 190, 140),
+                );
+            }
+        }
+
+        // 覆盖对应屏幕的 UI
+        match self.screen {
+            ScreenState::Title => hud::draw_title_screen(ui, full, self.cursor),
+            ScreenState::ExhibitionSetup => hud::draw_exhibition_setup(
+                ui,
+                full,
+                self.cursor,
+                self.setup_cfg.home_team,
+                self.setup_cfg.away_team,
+                self.setup_cfg.difficulty.label_zh(),
+                self.setup_cfg.match_mins_real,
+                self.setup_cfg.time_of_day.label_zh(),
+                self.setup_cfg.home_formation.label(),
+                self.setup_cfg.pass_mode.label_zh(),
+                self.setup_cfg.offside_enabled,
+                false,
+            ),
+            ScreenState::PenaltySetup => hud::draw_exhibition_setup(
+                ui,
+                full,
+                self.cursor,
+                self.setup_cfg.home_team,
+                self.setup_cfg.away_team,
+                self.setup_cfg.difficulty.label_zh(),
+                self.setup_cfg.match_mins_real,
+                self.setup_cfg.time_of_day.label_zh(),
+                self.setup_cfg.home_formation.label(),
+                self.setup_cfg.pass_mode.label_zh(),
+                self.setup_cfg.offside_enabled,
+                true,
+            ),
+            ScreenState::CupSelect => hud::draw_cup_select(ui, full, self.cursor),
+            ScreenState::CupBracket => {
+                if let Some(cup) = &self.cup {
+                    hud::draw_cup_bracket(ui, full, cup);
+                }
+            }
+            ScreenState::ControlsHelp => hud::draw_controls_help(ui, full),
+            ScreenState::InMatch => {
+                hud::draw_match_hud(ui, full, &self.sim, vp, self.show_stats, self.fps);
+                if self.sim.phase == MatchPhase::FullTime {
+                    hud::draw_match_stats(
+                        ui,
+                        full,
+                        &self.sim,
+                        "全场结束 FULL TIME",
+                        "× / Start 继续",
+                    );
+                }
+            }
+            ScreenState::PauseOverlay => {
+                hud::draw_match_hud(ui, full, &self.sim, vp, self.show_stats, self.fps);
+                hud::draw_pause_overlay(ui, full, self.cursor, &self.sim);
+            }
+            ScreenState::MatchStatsOverlay => {
+                hud::draw_match_stats(ui, full, &self.sim, "技术统计 MATCH STATS", "× / ○ / Enter 返回");
+            }
+        }
+    }
+}
+
+fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
+    let mut cfg = MatchConfig::default();
+    cfg.ai_home = cli.demo;
+    cfg.difficulty = Difficulty::Professional;
+    let mut sim = MatchSim::new(cfg, 20020630);
+    let empty = FrameInput::default();
+    let t0 = Instant::now();
+    for _ in 0..frames {
+        sim.step(FIXED_DT, &empty);
+        if !sim.ball.pos.is_finite() || !sim.ball.vel.is_finite() {
+            return Err("球物理出现 NaN/Inf".to_string());
+        }
+        for p in &sim.players {
+            if !p.pos.is_finite() || !p.vel.is_finite() {
+                return Err(format!("球员 {} 位置/速度出现 NaN/Inf", p.name));
+            }
+        }
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[soccer] headless {frames} 帧完成 ({ms:.1} ms, {:.0} fps) | 比分 {}-{} | 射门 {}-{} | 传球 {}-{} | 时钟 {}",
+        frames as f64 / (ms / 1000.0).max(1e-6),
+        sim.score[0],
+        sim.score[1],
+        sim.stats[0].shots,
+        sim.stats[1].shots,
+        sim.stats[0].passes,
+        sim.stats[1].passes,
+        sim.formatted_clock()
+    );
+
+    if let Some(shot_path) = &cli.shot {
+        write_tactical_ppm(shot_path, &sim).map_err(|e| format!("写出 PPM 失败: {e}"))?;
+        println!("[soccer] 已写出战术俯视图: {}", shot_path.display());
+    }
+    Ok(())
+}
+
+fn write_tactical_ppm(path: &Path, sim: &MatchSim) -> std::io::Result<()> {
+    let w = 640usize;
+    let h = 420usize;
+    let mut buf = vec![0u8; w * h * 3];
+    for y in 0..h {
+        let wz = (y as f32 / h as f32 * 2.0 - 1.0) * (PITCH_HALF_Z + 3.0);
+        for x in 0..w {
+            let wx = (x as f32 / w as f32 * 2.0 - 1.0) * (PITCH_HALF_X + 4.0);
+            let stripe = (((wx + 60.0) / 5.25).floor() as i32) % 2 == 0;
+            let mut c = if stripe { [28u8, 122, 42] } else { [22u8, 102, 34] };
+            if ((wx.abs() - PITCH_HALF_X).abs() < 0.35 && wz.abs() < PITCH_HALF_Z + 0.35)
+                || ((wz.abs() - PITCH_HALF_Z).abs() < 0.35 && wx.abs() < PITCH_HALF_X + 0.35)
+                || (wx.abs() < 0.3 && wz.abs() < PITCH_HALF_Z)
+            {
+                c = [240, 245, 240];
+            }
+            let i = (y * w + x) * 3;
+            buf[i..i + 3].copy_from_slice(&c);
+        }
+    }
+    let paint_dot = |b: &mut [u8], wx: f32, wz: f32, rad: i32, col: [u8; 3]| {
+        let cx = (((wx / (PITCH_HALF_X + 4.0)) * 0.5 + 0.5) * w as f32) as i32;
+        let cy = (((wz / (PITCH_HALF_Z + 3.0)) * 0.5 + 0.5) * h as f32) as i32;
+        for dy in -rad..=rad {
+            for dx in -rad..=rad {
+                if dx * dx + dy * dy <= rad * rad {
+                    let px = cx + dx;
+                    let py = cy + dy;
+                    if px >= 0 && py >= 0 && px < w as i32 && py < h as i32 {
+                        let idx = (py as usize * w + px as usize) * 3;
+                        b[idx..idx + 3].copy_from_slice(&col);
+                    }
+                }
+            }
+        }
+    };
+    for p in &sim.players {
+        let col = if p.team == 0 { [248, 212, 32] } else { [36, 98, 232] };
+        paint_dot(&mut buf, p.pos.x, p.pos.z, 5, col);
+    }
+    paint_dot(&mut buf, sim.ball.pos.x, sim.ball.pos.z, 4, [255, 255, 255]);
+    let mut f = std::fs::File::create(path)?;
+    write!(f, "P6\n{w} {h}\n255\n")?;
+    f.write_all(&buf)?;
+    Ok(())
+}
+
+fn main() {
+    let cli = match parse_cli() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[soccer] {e}");
+            std::process::exit(2);
+        }
+    };
+    if let Some(frames) = cli.headless {
+        if let Err(e) = run_headless(&cli, frames) {
+            eprintln!("[soccer] headless 错误: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let on_tv = cfg!(target_arch = "aarch64")
+        || std::env::var("WAYLAND_DISPLAY")
+            .map(|v| v.contains("wayland-kb"))
+            .unwrap_or(false)
+        || std::env::var("KIDBOX_GLES2").is_ok();
+
+    let viewport = if on_tv {
+        egui::ViewportBuilder::default()
+            .with_title("实况足球 3D")
+            .with_decorations(false)
+            .with_fullscreen(true)
+    } else {
+        egui::ViewportBuilder::default()
+            .with_title("实况足球 3D — KidBox")
+            .with_inner_size([1280.0, 720.0])
+    };
+
+    let glow_options = eframe::egui_glow::GlowConfiguration {
+        shader_version: if on_tv {
+            Some(eframe::egui_glow::ShaderVersion::Es100)
+        } else {
+            None
+        },
+        ..Default::default()
+    };
+
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        depth_buffer: 24,
+        dithering: false,
+        glow_options,
+        ..Default::default()
+    };
+
+    let font_cli = cli.font.clone();
+    let show_stats = cli.stats;
+    if let Err(e) = eframe::run_native(
+        "实况足球 3D",
+        options,
+        Box::new(move |cc| {
+            install_fonts(&cc.egui_ctx, font_cli.as_deref());
+            Ok(Box::new(SoccerApp::new(cc, show_stats)))
+        }),
+    ) {
+        eprintln!("[soccer] 启动失败: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Vec3;
+    use crate::sim::{compute_offside_mask, PlayerAction, BALL_RADIUS, GOAL_HEIGHT, PITCH_HALF_X};
+    use crate::teams::resolve_away_kit;
+
+    #[test]
+    fn ball_gravity_bounce_and_magnus_spin() {
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 42);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = None;
+        sim.ball.pos = Vec3::new(0.0, 4.0, 0.0);
+        sim.ball.vel = Vec3::new(22.0, 2.0, 0.0);
+        sim.ball.spin = Vec3::new(0.0, 10.0, 0.0);
+        for _ in 0..80 {
+            sim.step_ball_physics(FIXED_DT, true);
+        }
+        assert!(sim.ball.pos.z.abs() > 0.5, "马格努斯香蕉球必须产生明显横向弧线偏移, z={}", sim.ball.pos.z);
+        assert!(sim.ball.pos.y >= BALL_RADIUS, "足球不能穿透草皮, y={}", sim.ball.pos.y);
+    }
+
+    #[test]
+    fn goal_line_and_post_collision_work() {
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 7);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = None;
+        sim.ball.pos = Vec3::new(PITCH_HALF_X - 1.0, 1.1, 0.0);
+        sim.ball.vel = Vec3::new(18.0, 0.0, 0.0);
+        for _ in 0..20 {
+            sim.step_ball_physics(FIXED_DT, false);
+            if sim.phase == MatchPhase::GoalScored {
+                break;
+            }
+        }
+        assert_eq!(sim.score[0], 1, "足球穿过球门线应判定主队进球");
+        assert!(sim.ball.pos.y < GOAL_HEIGHT);
+    }
+
+    #[test]
+    fn teams_integrity_and_kit_clash_resolution() {
+        assert_eq!(TEAMS.len(), 16);
+        for t in &TEAMS {
+            assert_eq!(t.players.len(), 11);
+        }
+        // 法国主场蓝与意大利主场蓝相近时应切换客场白衣
+        let fra = &TEAMS[1];
+        let ita = &TEAMS[3];
+        let resolved = resolve_away_kit(fra, ita);
+        assert!(resolved.primary[0] > 0.8 && resolved.primary[1] > 0.8, "撞色时应切换客队白色球衣");
+    }
+
+    #[test]
+    fn offside_detection_respects_halfway_and_defender() {
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 99);
+        // 把主队 10 号放到对方半场且越过所有后卫（仅剩门将）
+        sim.players[10].pos = Vec3::new(45.0, 0.0, 0.0);
+        sim.players[9].pos = Vec3::new(10.0, 0.0, 0.0);
+        let mask = compute_offside_mask(&sim.players, 0, 9, 10.0, 1.0);
+        assert_ne!(mask & (1u32 << 10), 0, "越过倒数第二名防守球员应判越位");
+
+        // 己方半场不越位
+        sim.players[10].pos = Vec3::new(-5.0, 0.0, 0.0);
+        let mask_own = compute_offside_mask(&sim.players, 0, 9, -10.0, 1.0);
+        assert_eq!(mask_own & (1u32 << 10), 0, "己方半场不应判越位");
+    }
+
+    #[test]
+    fn set_piece_and_halftime_swap_sides() {
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 12);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = None;
+        sim.ball.last_touch_team = 1;
+        sim.ball.pos = Vec3::new(5.0, 0.5, 35.0);
+        sim.step_ball_physics(FIXED_DT, false);
+        assert_eq!(sim.phase, MatchPhase::ThrowIn, "边线出界应触发界外球");
+        assert_eq!(sim.set_piece_team, 0);
+
+        let before = sim.home_attack_dir;
+        sim.half = 1;
+        sim.match_clock_secs = 48.0 * 60.0;
+        sim.phase = MatchPhase::HalfTime;
+        let mut inp = FrameInput::default();
+        inp.pass.pressed = true;
+        sim.step(FIXED_DT, &inp);
+        assert_eq!(sim.half, 2);
+        assert_eq!(sim.home_attack_dir, -before, "下半场应交换攻防半场");
+    }
+
+    #[test]
+    fn cup_bracket_progresses_to_champion() {
+        let mut cup = CupState::new(11, 1234); // 中国队
+        assert_eq!(cup.round, 0);
+        cup.record_player_result(2, 1, true, 101);
+        assert_eq!(cup.round, 1);
+        cup.record_player_result(1, 0, true, 102);
+        assert_eq!(cup.round, 2);
+        cup.record_player_result(3, 2, true, 103);
+        assert_eq!(cup.round, 3);
+        assert_eq!(cup.champion, Some(11));
+    }
+
+    #[test]
+    fn full_600_frame_ai_simulation_is_stable() {
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        let mut sim = MatchSim::new(cfg, 2002);
+        let empty = FrameInput::default();
+        for _ in 0..600 {
+            sim.step(FIXED_DT, &empty);
+            assert!(sim.ball.pos.is_finite());
+            for p in &sim.players {
+                assert!(p.pos.is_finite());
+                assert!(p.pos.x.abs() <= PITCH_HALF_X + 5.0);
+                assert!(p.pos.z.abs() <= PITCH_HALF_Z + 5.0);
+            }
+        }
+    }
+
+    #[test]
+    fn shot_and_long_pass_power_are_punchy() {
+        use crate::math::Vec2;
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 101);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = Some(10);
+        sim.ball.pos = Vec3::new(PITCH_HALF_X - 25.0, BALL_RADIUS, 0.0);
+        sim.players[10].pos = Vec3::new(PITCH_HALF_X - 25.6, 0.0, 0.0);
+        sim.perform_shot(10, Vec2::new(1.0, 0.0), 0.72, false, false, false);
+        let mut crossed_at = None;
+        for f in 1..=90 {
+            sim.step_ball_physics(FIXED_DT, true);
+            if sim.ball.pos.x >= PITCH_HALF_X {
+                crossed_at = Some(f as f32 * FIXED_DT);
+                break;
+            }
+        }
+        assert!(
+            crossed_at.map(|t| t < 1.1).unwrap_or(false),
+            "25m 蓄力射门应在 1.1s 内到达门线，实际: {crossed_at:?}, ball_x={}",
+            sim.ball.pos.x
+        );
+
+        let mut sim2 = MatchSim::new(cfg, 102);
+        sim2.phase = MatchPhase::Playing;
+        sim2.ball.owner = Some(10);
+        sim2.ball.pos = Vec3::new(-20.0, BALL_RADIUS, 0.0);
+        sim2.players[10].pos = Vec3::new(-20.5, 0.0, 0.0);
+        sim2.players[10].facing = 0.0;
+        sim2.cfg.pass_mode = crate::sim::PassMode::Manual;
+        sim2.perform_long_pass(10, Vec2::new(1.0, 0.0), 0.75, true);
+        for _ in 0..180 {
+            sim2.step_ball_physics(FIXED_DT, true);
+        }
+        let travel = sim2.ball.pos.x - (-20.0);
+        assert!(travel > 30.0, "蓄力长传飞行+滚动距离应 > 30m，实际: {travel:.1}m");
+    }
+
+    #[test]
+    fn semi_auto_and_manual_pass_modes_behave_properly() {
+        use crate::math::Vec2;
+        use crate::sim::PassMode;
+        let mut cfg = MatchConfig::default();
+        cfg.pass_mode = PassMode::SemiAuto;
+        let mut sim = MatchSim::new(cfg, 202);
+        sim.phase = MatchPhase::Playing;
+        sim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[10].facing = 0.0;
+        sim.ball.pos = Vec3::new(0.5, BALL_RADIUS, 0.0);
+        sim.ball.owner = Some(10);
+
+        // 在正前方摆一名近距队友(12m)和一名远距队友(32m)，并把其余队友移出前向锥体
+        for slot in 0..10 {
+            sim.players[slot].pos = Vec3::new(-30.0, 0.0, (slot as f32 - 5.0) * 5.0);
+        }
+        sim.players[8].pos = Vec3::new(12.0, 0.0, 1.5);
+        sim.players[9].pos = Vec3::new(32.0, 0.0, 1.5);
+
+        let near_tgt = sim.find_pass_target_with_mode(10, Vec2::new(1.0, 0.0), 0.15, false, false, PassMode::SemiAuto);
+        let far_tgt = sim.find_pass_target_with_mode(10, Vec2::new(1.0, 0.0), 0.85, false, false, PassMode::SemiAuto);
+        assert_eq!(near_tgt, Some(8), "半自动轻点短传应选中近距队友");
+        assert_eq!(far_tgt, Some(9), "半自动重蓄力短传应选中远距队友");
+
+        // 朝无人的 +Z 方向传球时，半自动不强行锁到后方/侧方队友
+        let none_tgt = sim.find_pass_target_with_mode(10, Vec2::new(0.0, 1.0), 0.5, false, false, PassMode::SemiAuto);
+        assert_eq!(none_tgt, None, "方向锥内无队友时半自动应自由传向空当");
+
+        // 手动模式永远返回 None 并严格按输入方向出球
+        assert_eq!(sim.find_pass_target_with_mode(10, Vec2::new(1.0, 0.0), 0.5, false, false, PassMode::Manual), None);
+        sim.cfg.pass_mode = PassMode::Manual;
+        sim.players[10].pass = 1.0;
+        sim.perform_pass(10, Vec2::new(0.0, 1.0), 0.5, false, false);
+        assert!(sim.ball.vel.z > 20.0 && sim.ball.vel.x.abs() < 4.0, "手动模式应严格沿输入方向传球: {:?}", sim.ball.vel);
+    }
+
+    #[test]
+    fn articulated_skeleton_stays_within_u16_budget() {
+        let cfg = MatchConfig::default();
+        let sim = MatchSim::new(cfg, 303);
+        let snap = RenderSnapshot::from_sim(&sim, 16.0 / 9.0);
+        let verts = snap.players_verts.len();
+        assert!(verts > 5_000 && verts < 16_000, "16 段骨骼合批顶点数应在合理范围且远小于 u16 上限，实际: {verts}");
+        for v in &snap.players_verts {
+            assert!(v.pos[0].is_finite() && v.pos[1].is_finite() && v.pos[2].is_finite());
+        }
+    }
+
+    #[test]
+    fn pass_receiver_automatically_runs_to_intercept_pass() {
+        use crate::math::Vec2;
+        let mut cfg = MatchConfig::default();
+        cfg.offside_enabled = false;
+        let mut sim = MatchSim::new(cfg, 404);
+        sim.phase = MatchPhase::Playing;
+        // 清空周围防守干扰，让 10 号向空当直塞给 9 号
+        for i in 11..22 {
+            sim.players[i].pos = Vec3::new(-40.0, 0.0, (i as f32 - 16.0) * 4.0);
+        }
+        sim.players[10].pos = Vec3::new(-5.0, 0.0, 0.0);
+        sim.players[10].facing = 0.0;
+        sim.players[9].pos = Vec3::new(10.0, 0.0, 1.5);
+        sim.ball.pos = Vec3::new(-4.5, BALL_RADIUS, 0.0);
+        sim.ball.owner = Some(10);
+        sim.active_home = 10;
+
+        sim.perform_pass(10, Vec2::new(1.0, 0.05), 0.45, true, false);
+        assert_eq!(sim.pass_receiver, Some(9), "直塞后应自动指定 9 号为接球人");
+        assert_eq!(sim.active_home, 9, "主队光标应平滑切换至接球人 9 号");
+
+        let start_pos = sim.players[9].pos;
+        let mut max_disp = 0.0f32;
+        let empty = FrameInput::default();
+        let mut caught = false;
+        for _ in 0..150 {
+            sim.step(FIXED_DT, &empty);
+            max_disp = max_disp.max(sim.players[9].pos.dist_xz(start_pos));
+            if sim.ball.owner == Some(9) {
+                caught = true;
+                break;
+            }
+        }
+        assert!(max_disp > 1.5, "接球人应在无摇杆输入下自动前插/跑位，实际位移: {max_disp:.2}m");
+        assert!(caught, "接球人 9 号应自动跑位成功接到直塞球");
+    }
+
+    #[test]
+    fn lofted_long_pass_receiver_runs_to_landing_spot() {
+        use crate::math::Vec2;
+        let mut cfg = MatchConfig::default();
+        cfg.offside_enabled = false;
+        let mut sim = MatchSim::new(cfg, 405);
+        sim.phase = MatchPhase::Playing;
+        for i in 11..22 {
+            sim.players[i].pos = Vec3::new(-42.0, 0.0, (i as f32 - 16.0) * 4.0);
+        }
+        for i in 1..9 {
+            sim.players[i].pos = Vec3::new(-32.0, 0.0, (i as f32 - 5.0) * 5.0);
+        }
+        sim.players[10].pos = Vec3::new(-22.0, 0.0, 0.0);
+        sim.players[10].facing = 0.0;
+        sim.players[9].pos = Vec3::new(6.0, 0.0, 2.0);
+        sim.ball.pos = Vec3::new(-21.5, BALL_RADIUS, 0.0);
+        sim.ball.owner = Some(10);
+        sim.active_home = 10;
+
+        sim.perform_long_pass(10, Vec2::new(1.0, 0.0), 0.55, true);
+        let rc = sim.pass_receiver.expect("高球长传应指定接球人");
+        assert_eq!(rc, 9);
+        let start_pos = sim.players[rc].pos;
+        let empty = FrameInput::default();
+        for _ in 0..45 {
+            sim.step(FIXED_DT, &empty);
+        }
+        let disp = sim.players[rc].pos.dist_xz(start_pos);
+        assert!(disp > 1.5, "高球长传接球人应自动跑向落点，位移: {disp:.2}m");
+    }
+
+    #[test]
+    fn super_cancel_overrides_auto_receive_run() {
+        use crate::math::Vec2;
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = false;
+        let mut sim = MatchSim::new(cfg, 406);
+        sim.phase = MatchPhase::Playing;
+        // 移开其余球员，确保测试聚焦于 9 号的 Super Cancel 响应（避免 10 号抢触球导致光标切换）
+        for s in 1..11 {
+            if s != 9 {
+                sim.players[s].pos = Vec3::new(-28.0, 0.0, (s as f32 - 5.0) * 4.0);
+            }
+            sim.players[11 + s].pos = Vec3::new(40.0, 0.0, (s as f32 - 5.0) * 4.0);
+        }
+        sim.players[9].pos = Vec3::new(10.0, 0.0, 0.0);
+        sim.players[9].facing = 0.0;
+        sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::new(22.0, 0.0, 0.0);
+        sim.ball.owner = None;
+        sim.ball.pass_team = Some(0);
+        sim.pass_receiver = Some(9);
+        sim.active_home = 9;
+
+        let mut cancel_inp = FrameInput::default();
+        cancel_inp.move_vec = Vec2::new(0.0, 1.0); // 手动向 +Z 拉离球路
+        cancel_inp.sprint.held = true;
+        cancel_inp.finesse.held = true; // R1 + R2 Super Cancel
+        for _ in 0..15 {
+            sim.step(FIXED_DT, &cancel_inp);
+        }
+        // 在 Super Cancel 下球员不被吸向球路 (z=0)，而是明显向 +Z 偏移
+        assert!(
+            sim.players[9].pos.z > 0.35,
+            "按住 R1+R2 (Super Cancel) 应取消自动接球跑位并按手动方向移动, z={}",
+            sim.players[9].pos.z
+        );
+    }
+
+    #[test]
+    fn goalkeeper_is_fully_autonomous() {
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 501);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = Some(0);
+        sim.ball.pos = sim.players[0].pos;
+        sim.active_home = 5;
+
+        let mut held_through = FrameInput::default();
+        held_through.through.held = true;
+        // 即使主队门将持球或按住 △，光标也绝不切换到 0，并在 1.6s 内自动出球
+        let mut distributed = false;
+        for f in 0..100 {
+            sim.step(FIXED_DT, &held_through);
+            assert_ne!(sim.active_home, 0, "守门员绝不应被设为玩家操控光标 (f={f})");
+            if sim.ball.owner != Some(0) {
+                distributed = true;
+                break;
+            }
+        }
+        assert!(
+            distributed,
+            "主队守门员持球后应全自动分球/大脚开出 (phase={:?}, timer={:.2}, owner={:?}, role={:?})",
+            sim.phase,
+            sim.gk_hold_timer,
+            sim.ball.owner,
+            sim.players[0].role
+        );
+
+        // 球门球也全自动开出，光标停在场内球员
+        sim.start_goal_kick(0);
+        assert_ne!(sim.active_home, 0, "球门球阶段玩家光标应留在场内球员");
+        let empty = FrameInput::default();
+        for _ in 0..90 {
+            sim.step(FIXED_DT, &empty);
+            assert_ne!(sim.active_home, 0);
+        }
+        assert_eq!(sim.phase, MatchPhase::Playing, "球门球应在无人工输入下自动开出");
+
+        // 防守时按住 △ 不应劫持主队门将
+        sim.ball.owner = Some(21);
+        sim.ball.pos = Vec3::new(10.0, BALL_RADIUS, 0.0);
+        sim.players[0].pos = Vec3::new(-PITCH_HALF_X + 2.0, 0.0, 0.0);
+        sim.active_home = 5;
+        for _ in 0..20 {
+            sim.step(FIXED_DT, &held_through);
+        }
+        assert!(
+            sim.players[0].pos.x < -PITCH_HALF_X + 6.0,
+            "防守按住 △ 不应强行拉出主队守门员, gk_x={}",
+            sim.players[0].pos.x
+        );
+    }
+
+    #[test]
+    fn through_ball_rendezvous_is_reliably_caught() {
+        use crate::math::Vec2;
+        let scenarios: [(&str, Vec3, Vec3, Vec2, f32, bool); 4] = [
+            ("12m_ground", Vec3::new(-8.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 1.0), Vec2::new(1.0, 0.0), 0.35, false),
+            ("22m_ground", Vec3::new(-16.0, 0.0, -4.0), Vec3::new(6.0, 0.0, -2.0), Vec2::new(1.0, 0.05), 0.55, false),
+            ("diagonal_ground", Vec3::new(-12.0, 0.0, -10.0), Vec3::new(6.0, 0.0, -2.0), Vec2::new(0.88, 0.45), 0.50, false),
+            ("lofted_chip", Vec3::new(-16.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 2.0), Vec2::new(1.0, 0.08), 0.50, true),
+        ];
+
+        for (label, passer_pos, recv_pos, aim, pwr, lofted) in scenarios {
+            let mut cfg = MatchConfig::default();
+            cfg.offside_enabled = false;
+            let mut sim = MatchSim::new(cfg, 600);
+            sim.phase = MatchPhase::Playing;
+            // 清空对手与无关队友以验证纯直塞-跑位-停球同步
+            for i in 11..22 {
+                sim.players[i].pos = Vec3::new(-44.0, 0.0, (i as f32 - 16.0) * 4.0);
+            }
+            for i in 1..9 {
+                sim.players[i].pos = Vec3::new(-36.0, 0.0, (i as f32 - 5.0) * 5.0);
+            }
+            sim.players[10].pos = passer_pos;
+            sim.players[10].pass = 0.95;
+            sim.players[9].pos = recv_pos;
+            sim.players[9].vel = Vec3::new(4.0, 0.0, 0.0);
+            sim.ball.pos = passer_pos.add(Vec3::new(0.5, BALL_RADIUS, 0.0));
+            sim.ball.owner = Some(10);
+            sim.active_home = 10;
+
+            sim.perform_pass(10, aim, pwr, true, lofted);
+            assert_eq!(sim.pass_receiver, Some(9), "{label}: 应锁定 9 号为接球人");
+
+            let empty = FrameInput::default();
+            let mut caught = false;
+            for _ in 0..160 {
+                sim.step(FIXED_DT, &empty);
+                if sim.ball.owner == Some(9) {
+                    caught = true;
+                    break;
+                }
+            }
+            assert!(
+                caught,
+                "{label}: 接球人 9 号未能接到直塞球! ball={:?} recv={:?} phase={:?}",
+                sim.ball.pos, sim.players[9].pos, sim.phase
+            );
+        }
+    }
+
+    #[test]
+    fn goalkeeper_catches_and_holds_ball_in_hands() {
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 701);
+        sim.phase = MatchPhase::Playing;
+        sim.players[0].pos = Vec3::new(-PITCH_HALF_X + 2.0, 0.0, 0.0);
+        sim.players[0].gk = 0.99;
+        sim.players[0].kick_cd = 0.0;
+        sim.ball.owner = None;
+        sim.ball.was_shot = true;
+        sim.ball.shot_team = 1;
+        sim.ball.pos = Vec3::new(-PITCH_HALF_X + 2.5, 1.1, 0.0);
+        sim.ball.vel = Vec3::new(-24.0, 0.0, 0.0);
+
+        // 1) 门将应扑抱住射门并将球举在胸前双手高度 (y > 0.95)
+        let empty = FrameInput::default();
+        let mut held = false;
+        for _ in 0..10 {
+            sim.step(FIXED_DT, &empty);
+            if sim.ball.owner == Some(0) && sim.players[0].action == crate::sim::PlayerAction::GkHolding {
+                held = true;
+            }
+        }
+        assert!(held, "守门员应将射门抱入怀中进入 GkHolding");
+        assert!(
+            sim.ball.pos.y > 0.95,
+            "抱球期间足球应举在胸前双手处而非贴地滚动, ball_y={:.2}",
+            sim.ball.pos.y
+        );
+
+        // 2) 门将抱球受保护，对手贴身抢断不能抢走
+        sim.players[21].pos = sim.players[0].pos.add(Vec3::new(0.8, 0.0, 0.0));
+        sim.attempt_standing_tackle(21);
+        assert_eq!(sim.ball.owner, Some(0), "守门员抱球时对方不应能抢断");
+
+        // 3) 单刀突入禁区贴近门将时，门将可扑抱夺回球权
+        let mut sim2 = MatchSim::new(cfg, 702);
+        sim2.phase = MatchPhase::Playing;
+        sim2.players[0].pos = Vec3::new(-PITCH_HALF_X + 5.0, 0.0, 0.0);
+        sim2.players[0].gk = 0.99;
+        sim2.players[0].kick_cd = 0.0;
+        sim2.players[21].pos = Vec3::new(-PITCH_HALF_X + 5.6, 0.0, 0.0);
+        sim2.players[21].has_ball = true;
+        sim2.ball.owner = Some(21);
+        sim2.ball.pos = Vec3::new(-PITCH_HALF_X + 5.4, BALL_RADIUS, 0.0);
+        let mut smothered = false;
+        for _ in 0..30 {
+            sim2.step(FIXED_DT, &empty);
+            if sim2.ball.owner == Some(0)
+                && matches!(
+                    sim2.players[0].action,
+                    crate::sim::PlayerAction::GkPickup | crate::sim::PlayerAction::GkHolding
+                )
+            {
+                smothered = true;
+                break;
+            }
+        }
+        assert!(smothered, "单刀突入禁区近身时门将应能出击抱下皮球");
+    }
+
+    #[test]
+    fn defenders_hold_realistic_line_and_do_not_hug_goalline() {
+        use crate::ai::compute_defensive_line_u;
+
+        let line_mid = compute_defensive_line_u(0.0, false, 0.0, 12.0);
+        assert!(
+            line_mid >= -24.0,
+            "中场防守时防线应保持在中圈与禁区前沿之间 (>= -24m)，实际: {line_mid:.1}m"
+        );
+        let line_own_third = compute_defensive_line_u(-25.0, false, 0.0, -20.0);
+        assert!(
+            line_own_third >= -37.0,
+            "己方三区防守时防线不应贴底线 (>= -37m)，实际: {line_own_third:.1}m"
+        );
+        let line_atk = compute_defensive_line_u(30.0, true, 0.0, 20.0);
+        assert!(
+            line_atk >= -5.0,
+            "前场控球进攻时防线应前压至中线附近 (>= -5m)，实际: {line_atk:.1}m"
+        );
+
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        let mut sim = MatchSim::new(cfg, 801);
+        sim.phase = MatchPhase::Playing;
+        // 客队在中圈控球，其余客队球员在中场附近，主队后卫从 -35m 起步
+        sim.players[21].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[21].has_ball = true;
+        sim.ball.owner = Some(21);
+        sim.ball.pos = Vec3::new(-0.5, BALL_RADIUS, 0.0);
+        for s in 1..10 {
+            sim.players[11 + s].pos = Vec3::new(14.0, 0.0, (s as f32 - 5.0) * 5.0);
+        }
+        for s in 1..=4 {
+            sim.players[s].pos = Vec3::new(-35.0, 0.0, (s as f32 - 2.5) * 10.0);
+        }
+        let empty = FrameInput::default();
+        for _ in 0..90 {
+            sim.players[21].pos = Vec3::new(0.0, 0.0, 0.0);
+            sim.players[21].vel = Vec3::ZERO;
+            sim.ball.owner = Some(21);
+            sim.ball.pos = Vec3::new(-0.5, BALL_RADIUS, 0.0);
+            sim.step(FIXED_DT, &empty);
+        }
+        let mut sum_x = 0.0f32;
+        for s in 1..=4 {
+            sum_x += sim.players[s].pos.x;
+        }
+        let avg_x = sum_x / 4.0;
+        assert!(
+            avg_x > -36.0,
+            "中场持球时主队四名后卫平均站位应远离底线 (> -36.0m)，实际: {avg_x:.2}m"
+        );
+    }
+
+    #[test]
+    fn defenders_actively_press_and_contest_dribbler() {
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        let mut sim = MatchSim::new(cfg, 802);
+        sim.phase = MatchPhase::Playing;
+        // 客队前锋在 -18m 带球进攻主队 -52.5m 球门，主队后卫在 -30m 门侧站位
+        sim.players[21].pos = Vec3::new(-18.0, 0.0, 0.0);
+        sim.players[21].has_ball = true;
+        sim.ball.owner = Some(21);
+        sim.ball.pos = Vec3::new(-18.5, BALL_RADIUS, 0.0);
+        for s in 1..10 {
+            sim.players[11 + s].pos = Vec3::new(15.0, 0.0, (s as f32 - 5.0) * 5.0);
+        }
+        for s in 5..11 {
+            sim.players[s].pos = Vec3::new(20.0, 0.0, (s as f32 - 7.5) * 6.0);
+        }
+        for s in 1..=4 {
+            sim.players[s].pos = Vec3::new(-30.0, 0.0, (s as f32 - 2.5) * 6.0);
+        }
+
+        let empty = FrameInput::default();
+        let mut min_dist = f32::MAX;
+        let mut contested = false;
+        for _ in 0..180 {
+            sim.step(FIXED_DT, &empty);
+            let carrier_pos = sim.ball.pos;
+            for s in 1..=4 {
+                let d = sim.players[s].pos.dist_xz(carrier_pos);
+                if d < min_dist {
+                    min_dist = d;
+                }
+            }
+            if sim.ball.owner != Some(21) || sim.stats[0].tackles > 0 {
+                contested = true;
+                break;
+            }
+        }
+        assert!(
+            min_dist < 1.8 || contested,
+            "后卫应对持球突进的对手主动上抢贴防或抢断，最小距离: {min_dist:.2}m, contested={contested}"
+        );
+    }
+
+    #[test]
+    fn ai_utility_carrier_picks_open_teammate_over_blocked_lane() {
+        use crate::ai::evaluate_best_pass_target;
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 803);
+        sim.phase = MatchPhase::Playing;
+
+        // 把其余队友和对手移到后场远端，避免干扰双目标对比
+        for s in 1..11 {
+            sim.players[s].pos = Vec3::new(-40.0, 0.0, (s as f32 - 5.0) * 4.0);
+            sim.players[11 + s].pos = Vec3::new(-42.0, 0.0, (s as f32 - 5.0) * 4.0);
+        }
+        // 持球者 10 号在原点
+        sim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.ball.owner = Some(10);
+        sim.ball.pos = Vec3::new(0.4, BALL_RADIUS, 0.0);
+
+        // 队友 A (8 号) 传球线路被封堵且被贴身盯防
+        sim.players[8].pos = Vec3::new(14.0, 0.0, -6.0);
+        sim.players[12].pos = Vec3::new(7.0, 0.0, -3.0);
+        sim.players[13].pos = Vec3::new(14.5, 0.0, -6.0);
+        // 放置一名靠后的客队中卫，确保两名前锋 8 号与 9 号均处于合法不越位位置
+        sim.players[14].pos = Vec3::new(28.0, 0.0, 0.0);
+
+        // 队友 B (9 号) 处于空当且传球走廊畅通
+        sim.players[9].pos = Vec3::new(14.0, 0.0, 8.0);
+
+        let res = evaluate_best_pass_target(&sim, 10);
+        assert_eq!(
+            res.map(|(m, _, _)| m),
+            Some(9),
+            "效用函数应优先选择线路畅通且无人盯防的 9 号，而非被封堵的 8 号，实际: {res:?}"
+        );
+    }
+
+    #[test]
+    fn game_pace_is_measured_and_not_arcade_fast() {
+        let cfg = MatchConfig::default();
+        let sim = MatchSim::new(cfg, 901);
+        for s in 0..11 {
+            let p = &sim.players[s];
+            let jog = p.move_speed_cap(false, false);
+            let sprint = p.move_speed_cap(true, false);
+            let dribble = p.move_speed_cap(false, true);
+            assert!(
+                (5.0..=6.6).contains(&jog),
+                "球员 {} 常态跑速应在 [5.0, 6.6] m/s 范围内，实际: {jog:.2}",
+                p.name
+            );
+            assert!(
+                (6.2..=8.2).contains(&sprint),
+                "球员 {} 冲刺跑速应在 [6.2, 8.2] m/s 范围内，实际: {sprint:.2}",
+                p.name
+            );
+            assert!(
+                dribble < jog,
+                "球员 {} 带球速度应慢于无球跑动: dribble={dribble:.2}, jog={jog:.2}",
+                p.name
+            );
+        }
+    }
+
+    #[test]
+    fn goalkeeper_has_expressive_limb_animations() {
+        use crate::sim::PlayerAction;
+
+        let max_vert_diff = |a: &RenderSnapshot, b: &RenderSnapshot| -> f32 {
+            assert_eq!(a.players_verts.len(), b.players_verts.len());
+            let mut m = 0.0f32;
+            for (va, vb) in a.players_verts.iter().zip(b.players_verts.iter()) {
+                let d = ((va.pos[0] - vb.pos[0]).powi(2)
+                    + (va.pos[1] - vb.pos[1]).powi(2)
+                    + (va.pos[2] - vb.pos[2]).powi(2))
+                .sqrt();
+                if d > m {
+                    m = d;
+                }
+            }
+            m
+        };
+
+        let isolate_gk = |gk_idx: usize| -> MatchSim {
+            let cfg = MatchConfig::default();
+            let mut sim = MatchSim::new(cfg, 902);
+            for i in 0..22 {
+                sim.players[i].red_card = i != gk_idx;
+            }
+            // 把裁判移出视野，并归位门将
+            sim.ref_pos = Vec3::new(0.0, 0.0, 0.0);
+            sim.players[gk_idx].pos = Vec3::new(0.0, 0.0, 0.0);
+            sim.players[gk_idx].facing = if gk_idx == 0 { 0.0 } else { std::f32::consts::PI };
+            sim
+        };
+
+        // 1) GkHolding 抱球走动迈步动画
+        let mut sim = isolate_gk(0);
+        sim.players[0].action = PlayerAction::GkHolding;
+        sim.players[0].action_timer = 0.0;
+        sim.players[0].anim_speed = 2.0;
+        sim.players[0].anim_phase = 0.2;
+        let hold_a = RenderSnapshot::from_sim(&sim, 16.0 / 9.0);
+        sim.players[0].anim_phase = 1.8;
+        let hold_b = RenderSnapshot::from_sim(&sim, 16.0 / 9.0);
+        assert!(
+            max_vert_diff(&hold_a, &hold_b) > 0.08,
+            "门将抱球走动时肢体应产生明显迈步动画"
+        );
+
+        // 2) 待机警觉重心微跳 & 侧滑步动画
+        sim.players[0].action = PlayerAction::Normal;
+        sim.players[0].anim_speed = 0.0;
+        sim.players[0].vel = Vec3::ZERO;
+        sim.players[0].anim_phase = 0.0;
+        let idle_a = RenderSnapshot::from_sim(&sim, 16.0 / 9.0);
+        sim.players[0].anim_phase = 1.6;
+        let idle_b = RenderSnapshot::from_sim(&sim, 16.0 / 9.0);
+        assert!(
+            max_vert_diff(&idle_a, &idle_b) > 0.03,
+            "门将待机时应有弹性重心起伏与双手准备动作"
+        );
+        sim.players[0].vel = Vec3::new(0.0, 0.0, 3.6);
+        sim.players[0].anim_speed = 3.6;
+        sim.players[0].anim_phase = 0.3;
+        let shuf_a = RenderSnapshot::from_sim(&sim, 16.0 / 9.0);
+        sim.players[0].anim_phase = 1.9;
+        let shuf_b = RenderSnapshot::from_sim(&sim, 16.0 / 9.0);
+        assert!(
+            max_vert_diff(&shuf_a, &shuf_b) > 0.12,
+            "门将侧滑步横移时应有明显肢体与屈膝步态"
+        );
+
+        // 3) GkDiving 三段扑救 + 主客队扑救方向均指向 +Z（修复客队反向扑救 bug）
+        for &gk_idx in &[0usize, 11usize] {
+            let mut s = isolate_gk(gk_idx);
+            s.players[gk_idx].action = PlayerAction::GkDiving;
+            s.players[gk_idx].dive_dir = 1.0;
+            s.players[gk_idx].action_timer = 0.62;
+            let d1 = RenderSnapshot::from_sim(&s, 16.0 / 9.0);
+            s.players[gk_idx].action_timer = 0.34;
+            let d2 = RenderSnapshot::from_sim(&s, 16.0 / 9.0);
+            s.players[gk_idx].action_timer = 0.08;
+            let d3 = RenderSnapshot::from_sim(&s, 16.0 / 9.0);
+            assert!(
+                max_vert_diff(&d1, &d2) > 0.15 && max_vert_diff(&d2, &d3) > 0.15,
+                "门将 {gk_idx} 扑救应有起跳→滞空→落地三段动态变化"
+            );
+            // 仅看非裁判的门将顶点（前 ~640 顶点内位于原点附近，用 z 偏移符号判断）
+            let mut g_sim = isolate_gk(gk_idx);
+            g_sim.players[gk_idx].pos = Vec3::new(0.0, 0.0, 0.0);
+            g_sim.ref_pos = Vec3::new(-40.0, 0.0, -30.0);
+            g_sim.players[gk_idx].action = PlayerAction::GkDiving;
+            g_sim.players[gk_idx].dive_dir = 1.0;
+            g_sim.players[gk_idx].action_timer = 0.34;
+            let dive_snap = RenderSnapshot::from_sim(&g_sim, 16.0 / 9.0);
+            let mut sum_z = 0.0f32;
+            let mut max_z = -1e9f32;
+            let mut cnt = 0usize;
+            for v in &dive_snap.players_verts {
+                if v.pos[0].abs() < 4.0 && v.pos[1] > 0.2 {
+                    sum_z += v.pos[2];
+                    if v.pos[2] > max_z {
+                        max_z = v.pos[2];
+                    }
+                    cnt += 1;
+                }
+            }
+            let mean_z = sum_z / cnt.max(1) as f32;
+            assert!(
+                mean_z > 0.15 && max_z > 0.90,
+                "门将 {gk_idx} (facing={:.2}) dive_dir=+1.0 应朝 +Z 飞身舒展扑救，实际 mean_z={mean_z:.3}, max_z={max_z:.3}",
+                g_sim.players[gk_idx].facing
+            );
+        }
+
+        // 4) GkThrowing 手抛球蓄力→甩臂动作差异
+        let mut ts = isolate_gk(0);
+        ts.ref_pos = Vec3::new(-40.0, 0.0, -30.0);
+        ts.players[0].action = PlayerAction::GkThrowing;
+        ts.players[0].action_timer = 0.42;
+        let th_start = RenderSnapshot::from_sim(&ts, 16.0 / 9.0);
+        ts.players[0].action_timer = 0.08;
+        let th_rel = RenderSnapshot::from_sim(&ts, 16.0 / 9.0);
+        assert!(
+            max_vert_diff(&th_start, &th_rel) > 0.25,
+            "门将手抛球蓄力与出手动作应有明显甩臂差异"
+        );
+    }
+
+    #[test]
+    fn ball_contact_respects_realistic_physical_dimensions() {
+        use crate::sim::PlayerAction;
+
+        let isolate_one = |idx: usize, pos: Vec3, facing: f32| -> MatchSim {
+            let cfg = MatchConfig::default();
+            let mut sim = MatchSim::new(cfg, 950);
+            sim.phase = MatchPhase::Playing;
+            for i in 0..22 {
+                sim.players[i].red_card = i != idx;
+            }
+            sim.players[idx].pos = pos;
+            sim.players[idx].facing = facing;
+            sim.players[idx].vel = Vec3::ZERO;
+            sim.players[idx].kick_cd = 0.0;
+            sim.players[idx].action = PlayerAction::Normal;
+            sim.ball.owner = None;
+            sim.ball.pass_team = None;
+            sim.ball.was_shot = false;
+            sim
+        };
+
+        // 1) 侧方、身后与头顶高空飞过的球不得被“磁力吸住”
+        for (label, bpos) in [
+            ("side_0.85m", Vec3::new(0.0, BALL_RADIUS, 0.85)),
+            ("behind_1.0m", Vec3::new(-1.0, BALL_RADIUS, 0.0)),
+            ("overhead_2.10m", Vec3::new(0.0, 2.10, 0.0)),
+        ] {
+            let mut sim = isolate_one(10, Vec3::new(0.0, 0.0, 0.0), 0.0);
+            sim.ball.pos = bpos;
+            sim.ball.vel = Vec3::ZERO;
+            sim.resolve_ball_interactions(FIXED_DT, bpos);
+            assert_eq!(sim.ball.owner, None, "{label}: 球离身体过远不应被吸附控球");
+        }
+
+        // 2) 滚至脚前的球应自然停球控球
+        let mut sim_ok = isolate_one(10, Vec3::new(0.0, 0.0, 0.0), 0.0);
+        let front_ball = Vec3::new(0.45, BALL_RADIUS, 0.10);
+        sim_ok.ball.pos = front_ball;
+        sim_ok.ball.vel = Vec3::new(-3.0, 0.0, 0.0);
+        sim_ok.resolve_ball_interactions(FIXED_DT, Vec3::new(0.55, BALL_RADIUS, 0.10));
+        assert_eq!(sim_ok.ball.owner, Some(10), "脚前贴近的慢速球应正常停球");
+
+        // 3) 32 m/s 爆射扫掠穿过后卫腿部：CCD 不穿透且物理折射反弹而非粘脚
+        let mut sim_ccd = isolate_one(2, Vec3::new(0.0, 0.0, 0.0), 0.0);
+        let prev_bp = Vec3::new(1.2, 0.35, 0.10);
+        let cur_bp = Vec3::new(-1.2, 0.35, 0.10);
+        sim_ccd.ball.pos = cur_bp;
+        sim_ccd.ball.vel = Vec3::new(-32.0, 0.0, 0.0);
+        sim_ccd.ball.was_shot = true;
+        sim_ccd.ball.shot_team = 1;
+        sim_ccd.ball.last_touch_team = 1;
+        sim_ccd.resolve_ball_interactions(FIXED_DT, prev_bp);
+        assert_eq!(sim_ccd.ball.owner, None, "高速爆射封堵应产生反弹而非直接粘脚控球");
+        assert!(
+            sim_ccd.ball.vel.x > -2.0 && sim_ccd.ball.vel.len() < 15.0,
+            "高速爆射被身体封堵后应减速并改变方向, vel={:?}",
+            sim_ccd.ball.vel
+        );
+
+        // 4) 身后 1.25m 且球距 1.8m 的抢断不得隔空断球
+        let mut sim_tkl = MatchSim::new(MatchConfig::default(), 951);
+        sim_tkl.phase = MatchPhase::Playing;
+        sim_tkl.players[21].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim_tkl.players[21].has_ball = true;
+        sim_tkl.ball.owner = Some(21);
+        sim_tkl.ball.pos = Vec3::new(0.55, BALL_RADIUS, 0.0);
+        sim_tkl.players[2].pos = Vec3::new(-1.25, 0.0, 0.0);
+        sim_tkl.players[2].kick_cd = 0.0;
+        sim_tkl.players[2].defense = 1.0;
+        sim_tkl.attempt_standing_tackle(2);
+        assert_eq!(sim_tkl.ball.owner, Some(21), "距离球 1.8m 远时站立抢断不应隔空断球");
+
+        // 5) 门将飞身扑救按方向胶囊体判定：扑救侧可扑到，脚后反侧不穿模ghost-save
+        let mut sim_gk_hit = isolate_one(0, Vec3::new(0.0, 0.0, 0.0), 0.0);
+        sim_gk_hit.players[0].action = PlayerAction::GkDiving;
+        sim_gk_hit.players[0].dive_dir = 1.0;
+        sim_gk_hit.players[0].gk = 0.99;
+        let dive_side_ball = Vec3::new(0.0, 0.65, 1.15);
+        sim_gk_hit.ball.pos = dive_side_ball;
+        sim_gk_hit.ball.vel = Vec3::new(-18.0, 0.0, 0.0);
+        sim_gk_hit.ball.was_shot = true;
+        sim_gk_hit.ball.shot_team = 1;
+        sim_gk_hit.resolve_ball_interactions(FIXED_DT, Vec3::new(0.6, 0.65, 1.15));
+        assert!(
+            sim_gk_hit.ball.owner == Some(0) || !sim_gk_hit.ball.was_shot,
+            "扑救侧手臂伸展处的射门应被门将扑出或抱住"
+        );
+
+        let mut sim_gk_miss = isolate_one(0, Vec3::new(0.0, 0.0, 0.0), 0.0);
+        sim_gk_miss.players[0].action = PlayerAction::GkDiving;
+        sim_gk_miss.players[0].dive_dir = 1.0;
+        let back_side_ball = Vec3::new(0.0, 0.65, -1.05);
+        sim_gk_miss.ball.pos = back_side_ball;
+        sim_gk_miss.ball.vel = Vec3::new(-18.0, 0.0, 0.0);
+        sim_gk_miss.ball.was_shot = true;
+        sim_gk_miss.ball.shot_team = 1;
+        sim_gk_miss.resolve_ball_interactions(FIXED_DT, Vec3::new(0.6, 0.65, -1.05));
+        assert!(
+            sim_gk_miss.ball.owner.is_none() && sim_gk_miss.ball.was_shot,
+            "门将扑向 +Z 时不应隔空扑到脚后 -Z 处的射门"
+        );
+    }
+
+    #[test]
+    fn player_locomotion_has_realistic_accel_decel_and_inertia() {
+        use crate::sim::PlayerAction;
+
+        let make_runner = || {
+            let mut sim = MatchSim::new(MatchConfig::default(), 980);
+            let p = &mut sim.players[10];
+            p.pos = Vec3::ZERO;
+            p.vel = Vec3::ZERO;
+            p.facing = 0.0;
+            p.lean_pitch = 0.0;
+            p.lean_roll = 0.0;
+            p.action = PlayerAction::Normal;
+            p.action_timer = 0.0;
+            sim
+        };
+
+        // 1) 起步渐进加速 + 前倾发力姿态
+        let mut s1 = make_runner();
+        let top = s1.players[10].move_speed_cap(true, false);
+        for _ in 0..6 {
+            s1.players[10].steer_with_inertia(Vec3::X, top, FIXED_DT, None);
+        }
+        let spd_6 = s1.players[10].vel.xz_len();
+        assert!(
+            spd_6 < top * 0.55 && s1.players[10].lean_pitch < -0.05,
+            "起步 0.10s 不应瞬间达满速且应前倾发力: spd_6={spd_6:.2}, top={top:.2}, lean_pitch={:.3}",
+            s1.players[10].lean_pitch
+        );
+        for _ in 0..44 {
+            s1.players[10].steer_with_inertia(Vec3::X, top, FIXED_DT, None);
+        }
+        let spd_50 = s1.players[10].vel.xz_len();
+        assert!(
+            spd_50 > top * 0.85,
+            "持续冲刺 0.83s 应平滑加速至接近满速: spd_50={spd_50:.2}, top={top:.2}"
+        );
+
+        // 2) 松杆急停惯性滑步 + 后仰制动姿态
+        let mut s2 = make_runner();
+        s2.players[10].vel = Vec3::new(7.0, 0.0, 0.0);
+        for _ in 0..6 {
+            s2.players[10].steer_with_inertia(Vec3::ZERO, 0.0, FIXED_DT, None);
+        }
+        assert!(
+            s2.players[10].vel.xz_len() > 4.5 && s2.players[10].lean_pitch > 0.05,
+            "急停 0.10s 应保留前冲惯性且身体后仰制动: spd={:.2}, lean_pitch={:.3}",
+            s2.players[10].vel.xz_len(),
+            s2.players[10].lean_pitch
+        );
+        for _ in 0..39 {
+            s2.players[10].steer_with_inertia(Vec3::ZERO, 0.0, FIXED_DT, None);
+        }
+        assert!(
+            s2.players[10].vel.xz_len() < 0.2,
+            "松杆制动 0.75s 内应平滑停稳: spd={:.2}",
+            s2.players[10].vel.xz_len()
+        );
+
+        // 3) 180° 锐角折返先滑步制动再反向加速
+        let mut s3 = make_runner();
+        s3.players[10].vel = Vec3::new(7.0, 0.0, 0.0);
+        for _ in 0..6 {
+            s3.players[10].steer_with_inertia(Vec3::new(-1.0, 0.0, 0.0), 7.0, FIXED_DT, None);
+        }
+        assert!(
+            s3.players[10].vel.x > 2.5,
+            "180° 折返 0.10s 仍应保留正向制动惯性: vel_x={:.2}",
+            s3.players[10].vel.x
+        );
+        for _ in 0..49 {
+            s3.players[10].steer_with_inertia(Vec3::new(-1.0, 0.0, 0.0), 7.0, FIXED_DT, None);
+        }
+        assert!(
+            s3.players[10].vel.x < -2.0,
+            "180° 折返 0.92s 内应完成减速并反向加速: vel_x={:.2}",
+            s3.players[10].vel.x
+        );
+
+        // 4) 高速转弯弧线 + 向心侧倾压弯
+        let mut s4 = make_runner();
+        s4.players[10].vel = Vec3::new(7.0, 0.0, 0.0);
+        for _ in 0..6 {
+            s4.players[10].steer_with_inertia(Vec3::Z, 7.0, FIXED_DT, None);
+        }
+        assert!(
+            s4.players[10].vel.x > 4.0
+                && s4.players[10].vel.z > 0.8
+                && s4.players[10].lean_roll > 0.08,
+            "高速转向 0.10s 应呈弧线切弯且产生向心侧倾: vel={:?}, lean_roll={:.3}",
+            s4.players[10].vel,
+            s4.players[10].lean_roll
+        );
+
+        // 5) 踢球随摆撑地惯性减速
+        let mut s5 = make_runner();
+        s5.players[10].vel = Vec3::new(5.5, 0.0, 0.0);
+        s5.players[10].action = PlayerAction::Kicking;
+        s5.players[10].action_timer = 0.30;
+        for _ in 0..15 {
+            s5.step_players(FIXED_DT);
+        }
+        let k_spd = s5.players[10].vel.xz_len();
+        assert!(
+            k_spd > 1.5 && k_spd < 4.5,
+            "踢球随摆期间应自然撑地减速而非定格或无摩擦滑行: k_spd={k_spd:.2}"
+        );
+    }
+
+    #[test]
+    fn shot_has_windup_charge_and_matching_animation() {
+        use crate::math::Vec2;
+        use crate::sim::PlayerAction;
+
+        let max_vert_diff = |a: &RenderSnapshot, b: &RenderSnapshot| -> f32 {
+            assert_eq!(a.players_verts.len(), b.players_verts.len());
+            let mut m = 0.0f32;
+            for (va, vb) in a.players_verts.iter().zip(b.players_verts.iter()) {
+                let d = ((va.pos[0] - vb.pos[0]).powi(2)
+                    + (va.pos[1] - vb.pos[1]).powi(2)
+                    + (va.pos[2] - vb.pos[2]).powi(2))
+                .sqrt();
+                if d > m {
+                    m = d;
+                }
+            }
+            m
+        };
+
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        let mut sim = MatchSim::new(cfg, 990);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].red_card = i != 10;
+        }
+        sim.ref_pos = Vec3::new(-40.0, 0.0, -30.0);
+        sim.players[10].pos = Vec3::new(PITCH_HALF_X - 22.0, 0.0, 0.0);
+        sim.players[10].facing = 0.0;
+        sim.players[10].vel = Vec3::ZERO;
+        sim.players[10].has_ball = true;
+        sim.ball.owner = Some(10);
+        sim.ball.pos = Vec3::new(PITCH_HALF_X - 21.5, BALL_RADIUS, 0.0);
+
+        // 1) 发起射门不会瞬间出球，而是先进入 ShotWindup 蓄力引腿阶段
+        sim.begin_shot_windup(10, Vec2::new(1.0, 0.0), 0.70, false, false, false);
+        assert_eq!(sim.ball.owner, Some(10), "射门蓄力首帧球应仍在脚下");
+        assert_eq!(sim.players[10].action, PlayerAction::ShotWindup);
+        assert!(sim.pending_shot.is_some());
+
+        // 2) 蓄力早期 vs 后摆拉弓顶点 vs 击球高随摆三阶段 3D 动作差异明显
+        sim.players[10].shot_windup_frac = 0.20;
+        let p_early = RenderSnapshot::from_sim(&sim, 16.0 / 9.0);
+        sim.players[10].shot_windup_frac = 0.75;
+        let p_peak = RenderSnapshot::from_sim(&sim, 16.0 / 9.0);
+        sim.players[10].action = PlayerAction::Kicking;
+        sim.players[10].action_timer = 0.20;
+        let p_follow = RenderSnapshot::from_sim(&sim, 16.0 / 9.0);
+        assert!(
+            max_vert_diff(&p_early, &p_peak) > 0.25 && max_vert_diff(&p_peak, &p_follow) > 0.25,
+            "射门动作在蓄力早期→后摆拉弓→高随摆间应有显著 3D 肢体差异"
+        );
+
+        // 恢复蓄力状态并推进帧循环，确认到点后正常完成射门
+        sim.players[10].action = PlayerAction::ShotWindup;
+        sim.players[10].shot_windup_frac = 0.10;
+        let empty = FrameInput::default();
+        let mut fired = false;
+        for _ in 0..35 {
+            sim.step(FIXED_DT, &empty);
+            if sim.ball.owner.is_none() && sim.stats[0].shots == 1 {
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired, "蓄力引腿完成后应自动击球射门");
+        assert!(sim.ball.vel.x > 20.0, "蓄力射门球速应有力, vx={:.1}", sim.ball.vel.x);
+        assert_eq!(sim.players[10].action, PlayerAction::Kicking);
+
+        // 3) 物理打断测试：引腿期间球被抢走则立即取消待发猛射
+        let mut sim2 = MatchSim::new(cfg, 991);
+        sim2.phase = MatchPhase::Playing;
+        sim2.players[10].pos = Vec3::new(20.0, 0.0, 0.0);
+        sim2.players[10].has_ball = true;
+        sim2.ball.owner = Some(10);
+        sim2.begin_shot_windup(10, Vec2::new(1.0, 0.0), 0.75, false, false, false);
+        assert!(sim2.pending_shot.is_some());
+        // 模拟后卫断走皮球
+        sim2.players[10].has_ball = false;
+        sim2.ball.owner = Some(12);
+        sim2.players[12].has_ball = true;
+        sim2.step(FIXED_DT, &empty);
+        assert!(sim2.pending_shot.is_none(), "蓄力期间失球应立即打断射门");
+        assert_eq!(sim2.stats[0].shots, 0, "被打断的射门不得继续幽灵出球");
+    }
+
+    #[test]
+    fn first_touch_trap_dribble_rhythm_and_human_reaction() {
+        use crate::sim::PlayerAction;
+
+        let max_vert_diff = |a: &RenderSnapshot, b: &RenderSnapshot| -> f32 {
+            assert_eq!(a.players_verts.len(), b.players_verts.len());
+            let mut m = 0.0f32;
+            for (va, vb) in a.players_verts.iter().zip(b.players_verts.iter()) {
+                let d = ((va.pos[0] - vb.pos[0]).powi(2)
+                    + (va.pos[1] - vb.pos[1]).powi(2)
+                    + (va.pos[2] - vb.pos[2]).powi(2))
+                .sqrt();
+                if d > m {
+                    m = d;
+                }
+            }
+            m
+        };
+
+        // 1) 高空传球胸部停球缓冲 + 真实落体 + 明显 3D 停球动作
+        let mut s1 = MatchSim::new(MatchConfig::default(), 995);
+        s1.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            s1.players[i].red_card = i != 10;
+        }
+        s1.ref_pos = Vec3::new(-40.0, 0.0, -30.0);
+        s1.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+        s1.players[10].facing = 0.0;
+        s1.players[10].vel = Vec3::ZERO;
+        s1.players[10].kick_cd = 0.0;
+        let idle_snap = RenderSnapshot::from_sim(&s1, 16.0 / 9.0);
+
+        s1.ball.owner = None;
+        s1.ball.pass_team = Some(0);
+        s1.ball.pos = Vec3::new(0.35, 1.25, 0.0);
+        s1.ball.vel = Vec3::new(-13.0, 0.0, 0.0);
+        s1.resolve_ball_interactions(FIXED_DT, Vec3::new(0.60, 1.25, 0.0));
+        assert_eq!(s1.ball.owner, Some(10));
+        assert_eq!(s1.players[10].action, PlayerAction::Trapping);
+        assert!(s1.players[10].trap_high, "高空球应触发胸部停球标志");
+        assert!(s1.players[10].action_timer >= 0.18 && s1.players[10].kick_cd >= 0.16);
+        let trap_snap = RenderSnapshot::from_sim(&s1, 16.0 / 9.0);
+        assert!(
+            max_vert_diff(&idle_snap, &trap_snap) > 0.18,
+            "胸部停球动作应与站立待机有明显 3D 差异"
+        );
+        s1.step_ball_physics(FIXED_DT, false);
+        assert!(
+            s1.ball.pos.y > BALL_RADIUS + 0.5,
+            "高空停球不应瞬间贴地，应按重力缓冲回落, y={:.2}",
+            s1.ball.pos.y
+        );
+
+        // 2) 节奏性步间触球盘带（球在步间滚出再被追上轻推，而非磁铁焊死）
+        let mut s2 = MatchSim::new(MatchConfig::default(), 996);
+        s2.phase = MatchPhase::Playing;
+        s2.players[10].pos = Vec3::new(-10.0, 0.0, 0.0);
+        s2.players[10].facing = 0.0;
+        s2.players[10].vel = Vec3::new(5.6, 0.0, 0.0);
+        s2.players[10].has_ball = true;
+        s2.players[10].action = PlayerAction::Normal;
+        s2.players[10].dribble_touch_cd = 0.0;
+        s2.ball.owner = Some(10);
+        s2.ball.pos = Vec3::new(-9.5, BALL_RADIUS, 0.0);
+        s2.ball.vel = Vec3::new(5.6, 0.0, 0.0);
+        let mut min_d = f32::MAX;
+        let mut max_d = 0.0f32;
+        for _ in 0..60 {
+            s2.players[10].vel = Vec3::new(5.6, 0.0, 0.0);
+            s2.step_players(FIXED_DT);
+            s2.step_ball_physics(FIXED_DT, true);
+            let d = s2.players[10].pos.dist_xz(s2.ball.pos);
+            if d < min_d {
+                min_d = d;
+            }
+            if d > max_d {
+                max_d = d;
+            }
+        }
+        assert!(
+            max_d > 0.72 && (max_d - min_d) > 0.22,
+            "带球应呈一推一跟的节奏性触球过程而非焊死固定偏移: min_d={min_d:.2}, max_d={max_d:.2}"
+        );
+
+        // 3) 空当持球 AI 应先停稳带球推进再出球，而非一脚乒乓出球
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        let mut s3 = MatchSim::new(cfg, 997);
+        s3.phase = MatchPhase::Playing;
+        for i in 0..11 {
+            s3.players[i].pos = Vec3::new(-38.0, 0.0, (i as f32 - 5.0) * 5.0);
+        }
+        for s in 1..10 {
+            s3.players[11 + s].pos = Vec3::new(22.0, 0.0, (s as f32 - 5.0) * 5.0);
+        }
+        s3.players[21].pos = Vec3::new(0.0, 0.0, 0.0);
+        s3.players[21].facing = std::f32::consts::PI;
+        s3.players[21].has_ball = true;
+        s3.players[21].possession_time = 0.0;
+        s3.ball.owner = Some(21);
+        s3.ball.pos = Vec3::new(-0.5, BALL_RADIUS, 0.0);
+        let empty = FrameInput::default();
+        for _ in 0..20 {
+            s3.step(FIXED_DT, &empty);
+        }
+        assert_eq!(
+            s3.ball.owner,
+            Some(21),
+            "空当控球 AI 前 0.33s 应继续带球推进而非瞬间乒乓出球"
+        );
+
+        // 4) 无球防守球员存在错峰视觉反应延迟，球位突变后不会第 1 帧瞬间锁死新目标
+        let mut s4 = MatchSim::new(cfg, 998);
+        s4.phase = MatchPhase::Playing;
+        s4.players[21].pos = Vec3::new(-20.0, 0.0, 0.0);
+        s4.ball.owner = Some(21);
+        s4.ball.pos = Vec3::new(-20.5, BALL_RADIUS, 0.0);
+        let initial_cache = Vec3::new(-25.0, 0.0, 0.0);
+        s4.players[3].ai_cached_target = initial_cache;
+        s4.players[3].ai_react_timer = 0.22;
+        s4.players[3].pos = Vec3::new(-26.0, 0.0, 4.0);
+        // 球突然转移到另一侧远端
+        s4.players[21].pos = Vec3::new(30.0, 0.0, 20.0);
+        s4.ball.pos = Vec3::new(29.5, BALL_RADIUS, 20.0);
+        s4.step(FIXED_DT, &empty);
+        assert!(
+            s4.players[3].ai_cached_target.dist_xz(initial_cache) < 0.01,
+            "无球球员在反应延迟计时器未到期时不应第 1 帧瞬间切换目标"
+        );
+        for _ in 0..18 {
+            s4.step(FIXED_DT, &empty);
+        }
+        assert!(
+            s4.players[3].ai_cached_target.dist_xz(initial_cache) > 1.0,
+            "经过 ~0.30s 反应延迟后无球球员应更新目标至新球区"
+        );
+    }
+
+    #[test]
+    fn ai_final_third_prefers_forward_attack_over_backpass() {
+        use crate::ai::evaluate_best_pass_target;
+
+        // 1) 前场进攻：宁可传给前方半受压前锋 9 号，也不回传给完全空位但远在身后的中卫 2 号
+        let cfg = MatchConfig::default();
+        let mut s1 = MatchSim::new(cfg, 999);
+        s1.phase = MatchPhase::Playing;
+        for s in 1..11 {
+            s1.players[s].pos = Vec3::new(-40.0, 0.0, (s as f32 - 5.0) * 4.0);
+            s1.players[11 + s].pos = Vec3::new(-38.0, 0.0, (s as f32 - 5.0) * 4.0);
+        }
+        s1.players[10].pos = Vec3::new(30.0, 0.0, 6.0);
+        s1.ball.owner = Some(10);
+        s1.ball.pos = Vec3::new(30.5, BALL_RADIUS, 6.0);
+        s1.players[2].pos = Vec3::new(2.0, 0.0, 4.0); // 身后空位中卫
+        s1.players[9].pos = Vec3::new(38.0, 0.0, -4.0); // 前场进攻队友
+        s1.players[12].pos = Vec3::new(39.5, 0.0, -7.2); // 轻微贴防 recv_space ~3.5m
+        s1.players[13].pos = Vec3::new(43.0, 0.0, 0.0); // 拖后中卫确保 9 号不越位
+
+        let res1 = evaluate_best_pass_target(&s1, 10);
+        assert_eq!(
+            res1.map(|(m, _, _)| m),
+            Some(9),
+            "前场应优先向前找 9 号进攻而非回传给 2 号中卫，实际: {res1:?}"
+        );
+
+        // 2) 下底倒三角回敲禁区点球点 > 回传给中场后卫
+        let mut s2 = MatchSim::new(cfg, 1000);
+        s2.phase = MatchPhase::Playing;
+        for s in 1..11 {
+            s2.players[s].pos = Vec3::new(-38.0, 0.0, (s as f32 - 5.0) * 4.0);
+            s2.players[11 + s].pos = Vec3::new(-36.0, 0.0, (s as f32 - 5.0) * 4.0);
+        }
+        s2.players[8].pos = Vec3::new(44.0, 0.0, 16.0); // 底线边锋
+        s2.ball.owner = Some(8);
+        s2.ball.pos = Vec3::new(44.0, BALL_RADIUS, 15.5);
+        s2.players[9].pos = Vec3::new(39.0, 0.0, 1.0); // 点球点包抄中锋
+        s2.players[2].pos = Vec3::new(10.0, 0.0, 12.0); // 远端身后中卫
+        s2.players[12].pos = Vec3::new(43.0, 0.0, -3.0);
+
+        let res2 = evaluate_best_pass_target(&s2, 8);
+        assert_eq!(
+            res2.map(|(m, _, _)| m),
+            Some(9),
+            "底线边锋应优先倒三角回敲点球点 9 号而非长距离回传中卫 2 号，实际: {res2:?}"
+        );
+
+        // 3) 客队 AI 前场无压迫持球且所有队友都在身后时，拒绝无意义回传并继续向球门推进或起脚射门
+        let mut s3 = MatchSim::new(cfg, 1001);
+        s3.phase = MatchPhase::Playing;
+        for s in 1..11 {
+            s3.players[s].pos = Vec3::new(-42.0, 0.0, (s as f32 - 5.0) * 5.0);
+        }
+        for s in 1..10 {
+            s3.players[11 + s].pos = Vec3::new(-2.0, 0.0, (s as f32 - 5.0) * 4.5);
+        }
+        s3.players[21].pos = Vec3::new(-26.0, 0.0, 6.0); // 客队向 -X 进攻
+        s3.players[21].facing = std::f32::consts::PI;
+        s3.players[21].has_ball = true;
+        s3.players[21].possession_time = 1.2;
+        s3.ball.owner = Some(21);
+        s3.ball.pos = Vec3::new(-26.5, BALL_RADIUS, 6.0);
+        let empty = FrameInput::default();
+        for _ in 0..90 {
+            s3.step(FIXED_DT, &empty);
+        }
+        let attacked = s3.stats[1].shots > 0
+            || s3.pending_shot.is_some()
+            || s3.players[21].pos.x < -30.0;
+        assert!(
+            attacked,
+            "前场空当不应盲目回传，而应推进或起脚射门: x={:.2}, shots={}, owner={:?}",
+            s3.players[21].pos.x,
+            s3.stats[1].shots,
+            s3.ball.owner
+        );
+    }
+
+    #[test]
+    fn throw_in_tactical_ai_gathers_and_moves_players_near_spot() {
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        let mut sim = MatchSim::new(cfg, 1002);
+        sim.phase = MatchPhase::Playing;
+
+        // 模拟球被解围出 +PITCH_HALF_Z 边线：所有外场球员散布在远端弱侧 (-18..-26m)
+        for s in 1..11 {
+            sim.players[s].pos = Vec3::new(-22.0 + s as f32 * 5.0, 0.0, -18.0 - (s % 3) as f32 * 4.0);
+            sim.players[11 + s].pos = Vec3::new(-20.0 + s as f32 * 5.0, 0.0, -20.0 - (s % 3) as f32 * 3.0);
+        }
+
+        sim.start_throw_in(1, 14.0, PITCH_HALF_Z);
+        sim.phase_timer = 1.6;
+        let throw_pos = sim.set_piece_pos;
+        let taker = sim.set_piece_taker;
+        let init_pos: Vec<Vec3> = sim.players.iter().map(|p| p.pos).collect();
+
+        // 推进 45 帧 (0.75s) 界外球跑位准备阶段
+        let empty = FrameInput::default();
+        for _ in 0..45 {
+            sim.step(FIXED_DT, &empty);
+        }
+
+        assert_eq!(sim.phase, MatchPhase::ThrowIn, "0.75s 后应仍处于界外球准备阶段");
+        assert!(
+            sim.players[taker].pos.dist_xz(init_pos[taker]) < 0.05,
+            "掷球手应稳站边线发球点"
+        );
+        assert_eq!(
+            sim.players[taker].action,
+            crate::sim::PlayerAction::ThrowInHold,
+            "掷球手等待期间应保持双手举球过顶姿态"
+        );
+
+        let mut moved_mates = 0usize;
+        for s in 1..11 {
+            let i = 11 + s;
+            if i == taker {
+                continue;
+            }
+            let disp = sim.players[i].pos.dist_xz(init_pos[i]);
+            let d_spot = sim.players[i].pos.dist_xz(throw_pos);
+            if disp > 1.2 && d_spot < 18.0 {
+                moved_mates += 1;
+            }
+        }
+        assert!(
+            moved_mates >= 3,
+            "至少应有 3 名发球方队友积极跑动并靠近界外球点 (moved_mates={moved_mates})"
+        );
+
+        let mut moved_defs = 0usize;
+        for s in 1..11 {
+            let disp = sim.players[s].pos.dist_xz(init_pos[s]);
+            let d_spot = sim.players[s].pos.dist_xz(throw_pos);
+            if disp > 1.0 && d_spot < 20.0 {
+                moved_defs += 1;
+            }
+        }
+        assert!(
+            moved_defs >= 3,
+            "至少应有 3 名防守方球员积极移动并在发球点附近紧逼盯防 (moved_defs={moved_defs})"
+        );
+
+        for s in 0..11 {
+            let d_spot = sim.players[s].pos.dist_xz(throw_pos);
+            assert!(
+                d_spot >= 2.0,
+                "防守球员 {s} 违反 FIFA 第 15 条 2m 退距规则: dist={d_spot:.2}"
+            );
+        }
+
+        // 继续推进直到 AI 完成掷球进入比赛
+        let mut played = false;
+        for _ in 0..120 {
+            sim.step(FIXED_DT, &empty);
+            if sim.phase == MatchPhase::Playing {
+                played = true;
+                break;
+            }
+        }
+        assert!(played, "AI 界外球应在超时前正常掷出进入 Playing");
+        assert!(
+            sim.ball.vel.z < -1.0 && sim.ball.vel.xz_len() > 8.0,
+            "界外球应向场内有效掷出: vel={:?}",
+            sim.ball.vel
+        );
+        assert_eq!(sim.ball.offside_mask, 0, "界外球不应产生越位标记 (offside_mask == 0)");
+        let rc = sim.pass_receiver.expect("AI 界外球应锁定附近的接球队友");
+        assert!(
+            rc / 11 == 1 && rc != taker,
+            "接球目标应为本方非发球手队友: rc={rc}, taker={taker}"
+        );
+        assert!(
+            sim.players[rc].pos.dist_xz(throw_pos) < 24.0,
+            "接球目标应位于发球点 24m 范围内: dist={:.2}",
+            sim.players[rc].pos.dist_xz(throw_pos)
+        );
+    }
+
+    #[test]
+    fn dribble_engine_has_no_floating_teleports_or_rubber_band() {
+        let mut sim = MatchSim::new(MatchConfig::default(), 1003);
+        sim.phase = MatchPhase::Playing;
+        sim.players[10].pos = Vec3::new(-10.0, 0.0, 0.0);
+        sim.players[10].facing = 0.0;
+        sim.players[10].vel = Vec3::new(5.6, 0.0, 0.0);
+        sim.players[10].has_ball = true;
+        sim.players[10].action = crate::sim::PlayerAction::Normal;
+        sim.players[10].dribble_touch_cd = 0.0;
+        sim.ball.owner = Some(10);
+        sim.ball.pos = Vec3::new(-9.5, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::new(5.6, 0.0, 0.0);
+
+        // 1) 直线带球 60 帧：离散踢出 ~1.0..1.4m 后自由滚动再追上踢下一脚
+        let mut min_d = f32::MAX;
+        let mut max_d = 0.0f32;
+        let mut kick_triggers = 0usize;
+        let mut prev_kt = 0.0f32;
+        for _ in 0..60 {
+            let prev_bp = sim.ball.pos;
+            sim.players[10].vel = Vec3::new(5.6, 0.0, 0.0);
+            sim.players[10].facing = 0.0;
+            sim.step_players(FIXED_DT);
+            sim.step_ball_physics(FIXED_DT, true);
+            if sim.players[10].dribble_kick_timer > prev_kt {
+                kick_triggers += 1;
+            }
+            prev_kt = sim.players[10].dribble_kick_timer;
+            let jump = sim.ball.pos.dist_xz(prev_bp);
+            let max_step = sim.ball.vel.xz_len() * FIXED_DT + 0.10;
+            assert!(
+                jump <= max_step,
+                "直线带球出现异常瞬移跳变: jump={jump:.3}m, max_step={max_step:.3}m"
+            );
+            let d = sim.players[10].pos.dist_xz(sim.ball.pos);
+            if d < min_d {
+                min_d = d;
+            }
+            if d > max_d {
+                max_d = d;
+            }
+        }
+        assert!(
+            min_d >= 0.34 && max_d > 0.90 && max_d <= 1.48 && (max_d - min_d) > 0.30,
+            "带球应呈离散踢出再追上的节奏而非贴死脚踝: min_d={min_d:.2}, max_d={max_d:.2}"
+        );
+        assert!(kick_triggers >= 1, "直线带球应至少触发 1 次离散脚踢动画: kicks={kick_triggers}");
+
+        // 2) 突然 90° 急转变向 35 帧：无瞬移、一脚扣向新方向并稳稳跟随
+        for _ in 0..35 {
+            let prev_bp = sim.ball.pos;
+            let prev_v = sim.ball.vel;
+            sim.players[10].vel = Vec3::new(0.0, 0.0, 5.2);
+            sim.players[10].facing = std::f32::consts::FRAC_PI_2;
+            sim.step_players(FIXED_DT);
+            sim.step_ball_physics(FIXED_DT, true);
+            let jump = sim.ball.pos.dist_xz(prev_bp);
+            let max_step = prev_v.xz_len().max(sim.ball.vel.xz_len()) * FIXED_DT + 0.12;
+            assert!(
+                jump <= max_step,
+                "急转变向出现异常球体瞬移: jump={jump:.3}m, max_step={max_step:.3}m"
+            );
+        }
+        assert_eq!(sim.ball.owner, Some(10), "90° 急转变向不应丢球");
+        assert!(
+            sim.players[10].pos.dist_xz(sim.ball.pos) < 1.35,
+            "90° 急转变向后球应在可控踢球范围内: d={:.2}m",
+            sim.players[10].pos.dist_xz(sim.ball.pos)
+        );
+
+        // 3) 急停静止且球在身前 1.0m 滚动：球应继续自然前滚，绝不能被磁吸拉回球员脚下
+        sim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[10].vel = Vec3::ZERO;
+        sim.players[10].facing = 0.0;
+        sim.players[10].has_ball = true;
+        sim.ball.owner = Some(10);
+        sim.ball.pos = Vec3::new(1.0, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::new(2.0, 0.0, 0.0);
+        for _ in 0..10 {
+            sim.step_ball_physics(FIXED_DT, true);
+        }
+        assert!(
+            sim.ball.pos.x > 1.0 && sim.ball.vel.x >= 0.0,
+            "急停时前方滚动的球不应被磁吸拉回脚下: x={:.2}, vx={:.2}",
+            sim.ball.pos.x,
+            sim.ball.vel.x
+        );
+
+        // 4) 练习模式连续蛇形绕桩：离散脚踢推进变向、不丢球、不瞬移
+        let mut pcfg = MatchConfig::default();
+        pcfg.practice_mode = true;
+        let mut psim = MatchSim::new(pcfg, 1006);
+        let mut slalom_max_d = 0.0f32;
+        let mut slalom_kicks = 0usize;
+        let mut s_prev_kt = 0.0f32;
+        for f in 0..168 {
+            let sy = if (f / 28) % 2 == 0 { 0.55 } else { -0.55 };
+            let mut inp = FrameInput::default();
+            inp.move_vec = crate::math::Vec2::new(0.85, sy);
+            let prev_bp = psim.ball.pos;
+            let prev_v = psim.ball.vel;
+            psim.step(FIXED_DT, &inp);
+            assert_eq!(psim.ball.owner, Some(10), "绕桩变向第 {f} 帧意外丢球");
+            if psim.players[10].dribble_kick_timer > s_prev_kt {
+                slalom_kicks += 1;
+            }
+            s_prev_kt = psim.players[10].dribble_kick_timer;
+            let jump = psim.ball.pos.dist_xz(prev_bp);
+            let max_step = prev_v.xz_len().max(psim.ball.vel.xz_len()) * FIXED_DT + 0.12;
+            assert!(
+                jump <= max_step,
+                "绕桩变向第 {f} 帧球体异常跳变: jump={jump:.3}m, max_step={max_step:.3}m"
+            );
+            let d = psim.players[10].pos.dist_xz(psim.ball.pos);
+            if d > slalom_max_d {
+                slalom_max_d = d;
+            }
+        }
+        assert!(
+            slalom_max_d > 0.75 && slalom_max_d < 1.55,
+            "连续蛇形绕桩期间球应被脚踢出又稳稳控住 (0.75..1.55m): max_d={slalom_max_d:.2}m"
+        );
+        assert!(
+            slalom_kicks >= 3,
+            "连续蛇形绕桩应触发多次离散扣球动作: slalom_kicks={slalom_kicks}"
+        );
+        assert!(
+            psim.players[10].pos.x > -4.0,
+            "连续蛇形绕桩应顺畅向前推进: x={:.2}",
+            psim.players[10].pos.x
+        );
+
+        // 5) 全速冲刺 180° 急停折返 + 90° 侧切：全程紧跟不丢球、无瞬移
+        let mut hcfg = MatchConfig::default();
+        hcfg.practice_mode = true;
+        let mut hsim = MatchSim::new(hcfg, 1007);
+        let mut peak_x = hsim.players[10].pos.x;
+        let mut hairpin_max_d = 0.0f32;
+        for f in 0..135 {
+            let mut inp = FrameInput::default();
+            inp.sprint.held = true;
+            inp.move_vec = if f < 45 {
+                crate::math::Vec2::new(1.0, 0.0)
+            } else if f < 90 {
+                crate::math::Vec2::new(-1.0, 0.0)
+            } else {
+                crate::math::Vec2::new(0.0, 1.0)
+            };
+            let prev_bp = hsim.ball.pos;
+            let prev_v = hsim.ball.vel;
+            hsim.step(FIXED_DT, &inp);
+            assert_eq!(hsim.ball.owner, Some(10), "全速 180°/90° 急转第 {f} 帧意外丢球");
+            let jump = hsim.ball.pos.dist_xz(prev_bp);
+            let max_step = prev_v.xz_len().max(hsim.ball.vel.xz_len()) * FIXED_DT + 0.14;
+            assert!(
+                jump <= max_step,
+                "全速急转第 {f} 帧球体异常跳变: jump={jump:.3}m, max_step={max_step:.3}m"
+            );
+            let d = hsim.players[10].pos.dist_xz(hsim.ball.pos);
+            if d > hairpin_max_d {
+                hairpin_max_d = d;
+            }
+            if f < 90 && hsim.players[10].pos.x > peak_x {
+                peak_x = hsim.players[10].pos.x;
+            }
+            if f == 89 {
+                assert!(
+                    hsim.ball.pos.x < peak_x - 0.9,
+                    "180° 折返后球应随人明显反方向回带: peak_x={peak_x:.2}, ball_x={:.2}",
+                    hsim.ball.pos.x
+                );
+            }
+        }
+        assert!(
+            hairpin_max_d < 1.75,
+            "全速 180°/90° 急转期间球应全程可控 (< 1.75m): max_d={hairpin_max_d:.2}m"
+        );
+        assert!(
+            hsim.ball.pos.z > 1.5,
+            "90° 侧切后球应随人明显横向切出: ball_z={:.2}",
+            hsim.ball.pos.z
+        );
+
+        // 6) 变向转直向 & 侧向平行球回正约束：球必须收敛至身前中轴线，绝不长期与人平行
+        let mut tcfg = MatchConfig::default();
+        tcfg.practice_mode = true;
+        let mut tsim = MatchSim::new(tcfg, 1008);
+        let mut settled_max_lat = 0.0f32;
+        for f in 0..80 {
+            let mut inp = FrameInput::default();
+            inp.move_vec = if f < 30 {
+                crate::math::Vec2::new(0.0, 1.0)
+            } else {
+                crate::math::Vec2::new(1.0, 0.0)
+            };
+            let prev_bp = tsim.ball.pos;
+            let prev_v = tsim.ball.vel;
+            tsim.step(FIXED_DT, &inp);
+            assert_eq!(tsim.ball.owner, Some(10), "变向转直向第 {f} 帧意外丢球");
+            let jump = tsim.ball.pos.dist_xz(prev_bp);
+            let max_step = prev_v.xz_len().max(tsim.ball.vel.xz_len()) * FIXED_DT + 0.14;
+            assert!(
+                jump <= max_step,
+                "变向转直向第 {f} 帧球体异常跳变: jump={jump:.3}m, max_step={max_step:.3}m"
+            );
+            if f >= 60 {
+                let lat = (tsim.ball.pos.z - tsim.players[10].pos.z).abs();
+                if lat > settled_max_lat {
+                    settled_max_lat = lat;
+                }
+            }
+        }
+        let final_ahead = tsim.ball.pos.x - tsim.players[10].pos.x;
+        assert!(
+            final_ahead > 0.35,
+            "变向转直向后球应位于身前而非胯侧: final_ahead={final_ahead:.2}m"
+        );
+        assert!(
+            settled_max_lat < 0.38,
+            "变向转直向后球应收敛至中轴线而非平行滚偏: settled_max_lat={settled_max_lat:.2}m"
+        );
+
+        // 强制制造侧向平行 0.75m 滚动球，直向奔跑 35 帧后应自然切回身前中轴
+        let mut rcfg = MatchConfig::default();
+        rcfg.practice_mode = true;
+        let mut rsim = MatchSim::new(rcfg, 1009);
+        rsim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+        rsim.players[10].vel = Vec3::new(5.2, 0.0, 0.0);
+        rsim.players[10].facing = 0.0;
+        rsim.players[10].dribble_touch_cd = 0.0;
+        rsim.players[10].has_ball = true;
+        rsim.ball.owner = Some(10);
+        rsim.ball.pos = Vec3::new(0.40, BALL_RADIUS, 0.75);
+        rsim.ball.vel = Vec3::new(5.2, 0.0, 0.0);
+        for _ in 0..35 {
+            let mut inp = FrameInput::default();
+            inp.move_vec = crate::math::Vec2::new(1.0, 0.0);
+            rsim.step(FIXED_DT, &inp);
+        }
+        assert_eq!(rsim.ball.owner, Some(10), "平行球回正过程中不应丢球");
+        let rec_lat = (rsim.ball.pos.z - rsim.players[10].pos.z).abs();
+        let rec_ahead = rsim.ball.pos.x - rsim.players[10].pos.x;
+        assert!(
+            rec_lat < 0.30 && rec_ahead > 0.35,
+            "强制平行球应被收拢回身前中轴线: rec_lat={rec_lat:.2}m, rec_ahead={rec_ahead:.2}m"
+        );
+    }
+
+    #[test]
+    fn practice_mode_supports_all_five_drills_and_auto_reset() {
+        use crate::sim::PracticeDrill;
+
+        let mut cfg = MatchConfig::default();
+        cfg.practice_mode = true;
+        let mut sim = MatchSim::new(cfg, 1004);
+
+        let active_home = |s: &MatchSim| s.players[0..11].iter().filter(|p| !p.red_card).count();
+        let active_away = |s: &MatchSim| s.players[11..22].iter().filter(|p| !p.red_card).count();
+
+        // 1) 默认带球练习：1 主队外场 + 1 客队门将 + 6 标志桶
+        assert_eq!(sim.practice_drill, PracticeDrill::Dribble);
+        assert_eq!(active_home(&sim), 1);
+        assert_eq!(active_away(&sim), 1);
+        assert_eq!(sim.practice_cones.len(), 6);
+        assert_eq!(sim.ball.owner, Some(10));
+
+        // 2) 短传练习：4 主队 + 1 客队门将
+        sim.setup_practice_drill(PracticeDrill::ShortPass);
+        assert_eq!(active_home(&sim), 4);
+        assert_eq!(active_away(&sim), 1);
+        sim.perform_pass(10, crate::math::Vec2::new(1.0, 0.0), 0.45, false, false);
+        assert_eq!(sim.practice_short_passes, 1);
+
+        // 3) 直传练习：3 主队 + 1 客队门将
+        sim.setup_practice_drill(PracticeDrill::ThroughBall);
+        assert_eq!(active_home(&sim), 3);
+        assert_eq!(active_away(&sim), 1);
+        sim.perform_pass(10, crate::math::Vec2::new(1.0, -0.3), 0.55, true, false);
+        assert_eq!(sim.practice_through_passes, 1);
+
+        // 4) 长传练习：3 主队 + 1 客队门将
+        sim.setup_practice_drill(PracticeDrill::LongPass);
+        assert_eq!(active_home(&sim), 3);
+        assert_eq!(active_away(&sim), 1);
+        sim.perform_long_pass(10, crate::math::Vec2::new(0.8, 0.6), 0.72, true);
+        assert_eq!(sim.practice_long_passes, 1);
+
+        // 5) 射门练习：1 主队 + 1 客队门将，射门计数与进球自动重置（不进入 GoalScored/Replay）
+        sim.setup_practice_drill(PracticeDrill::Shooting);
+        assert_eq!(active_home(&sim), 1);
+        assert_eq!(active_away(&sim), 1);
+        sim.perform_shot(10, crate::math::Vec2::new(1.0, 0.5), 0.65, false, false, false);
+        assert_eq!(sim.practice_shots, 1);
+
+        sim.setup_practice_drill(PracticeDrill::Shooting);
+        sim.ball.owner = None;
+        sim.ball.pos = Vec3::new(PITCH_HALF_X - 0.8, 1.0, 2.2);
+        sim.ball.vel = Vec3::new(18.0, 0.0, 0.0);
+        let empty = FrameInput::default();
+        for _ in 0..10 {
+            sim.step(FIXED_DT, &empty);
+        }
+        assert_eq!(sim.practice_goals, 1, "练习模式破门应累计进球计数");
+        assert_eq!(sim.phase, MatchPhase::Playing, "练习模式破门不应进入 GoalScored/Replay");
+        assert!(sim.practice_reset_timer > 0.0, "破门后应启动自动重置计时");
+        for _ in 0..100 {
+            sim.step(FIXED_DT, &empty);
+        }
+        assert_eq!(sim.ball.owner, Some(10), "自动重置后应将球交回 10 号");
+
+        // 6) 出界自动重置，不触发界外球
+        sim.ball.owner = None;
+        sim.ball.pos = Vec3::new(5.0, BALL_RADIUS, PITCH_HALF_Z + 0.9);
+        sim.ball.vel = Vec3::new(0.0, 0.0, 5.0);
+        sim.step(FIXED_DT, &empty);
+        assert_eq!(sim.phase, MatchPhase::Playing, "练习模式出界不应进入界外球状态");
+        assert!(sim.practice_reset_timer > 0.0, "练习模式出界应触发自动重置");
+    }
+
+    #[test]
+    fn goalkeeper_crouches_to_pick_up_ground_ball() {
+        use crate::renderer::RenderSnapshot;
+        use crate::sim::PlayerAction;
+
+        let gk_x = -PITCH_HALF_X + 5.0;
+        let max_y = |snap: &RenderSnapshot| -> f32 {
+            snap.players_verts
+                .iter()
+                .filter(|v| (v.pos[0] - gk_x).abs() < 2.5 && v.pos[2].abs() < 2.5)
+                .map(|v| v.pos[1])
+                .fold(0.0f32, f32::max)
+        };
+
+        let mut sim = MatchSim::new(MatchConfig::default(), 1005);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].red_card = i != 0;
+        }
+        sim.ref_pos = Vec3::new(-40.0, 0.0, -30.0);
+        sim.players[0].pos = Vec3::new(-PITCH_HALF_X + 5.0, 0.0, 0.0);
+        sim.players[0].facing = 0.0;
+        sim.players[0].vel = Vec3::ZERO;
+        sim.players[0].kick_cd = 0.0;
+        let stand_top_y = max_y(&RenderSnapshot::from_sim(&sim, 16.0 / 9.0));
+
+        // 地滚球滚向门将
+        sim.ball.owner = None;
+        sim.ball.pos = Vec3::new(-PITCH_HALF_X + 5.6, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::new(-8.0, 0.0, 0.0);
+        let empty = FrameInput::default();
+        for _ in 0..6 {
+            sim.step(FIXED_DT, &empty);
+        }
+        assert_eq!(sim.ball.owner, Some(0), "门将应抱下滚向自己的地滚球");
+        assert_eq!(
+            sim.players[0].action,
+            PlayerAction::GkPickup,
+            "接低平/地滚球应先进入 GkPickup 下蹲兜球阶段"
+        );
+        assert!(
+            sim.ball.pos.y < 0.50,
+            "蹲地捡球初期足球应仍贴近草皮，不能瞬间升到胸前: y={:.2}",
+            sim.ball.pos.y
+        );
+        let crouch_top_y = max_y(&RenderSnapshot::from_sim(&sim, 16.0 / 9.0));
+        assert!(
+            stand_top_y - crouch_top_y > 0.32,
+            "蹲地捡球时门将头顶高度应明显下降: stand={stand_top_y:.2}, crouch={crouch_top_y:.2}"
+        );
+
+        // 再推进 0.60s 完成起身抱球
+        for _ in 0..36 {
+            sim.step(FIXED_DT, &empty);
+        }
+        assert_eq!(
+            sim.players[0].action,
+            PlayerAction::GkHolding,
+            "下蹲捡球完成后门将应平滑起身转入 GkHolding"
+        );
+        assert!(
+            sim.ball.pos.y > 1.00,
+            "起身抱球后足球应举在胸前高度: y={:.2}",
+            sim.ball.pos.y
+        );
+    }
+
+    #[test]
+    fn sequential_two_action_queue_executes_in_order_and_cancels_on_turnover() {
+        use crate::math::Vec2;
+        use crate::sim::{ChargeKind, PlayerAction};
+
+        // 1) 连续 2 次「方向 + 动作」预输入：短传(dir1) -> 射门(dir2) 按顺序依次执行
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = false;
+        let mut sim = MatchSim::new(cfg, 1010);
+        sim.phase = MatchPhase::Playing;
+        for s in 1..11 {
+            sim.players[s].pos = Vec3::new(-32.0, 0.0, (s as f32 - 5.0) * 4.0);
+        }
+        for s in 1..11 {
+            sim.players[11 + s].pos = Vec3::new(-30.0, 0.0, (s as f32 - 5.0) * 4.0);
+        }
+        sim.players[11].pos = Vec3::new(PITCH_HALF_X - 2.0, 0.0, 0.0);
+        // 放置一名远离传球线的拖后客队中卫，确保 9 号接球不越位
+        sim.players[14].pos = Vec3::new(34.0, 0.0, -12.0);
+        sim.players[10].pos = Vec3::new(14.0, 0.0, 0.0);
+        sim.players[10].facing = 0.0;
+        sim.players[10].has_ball = true;
+        sim.players[10].action = PlayerAction::Trapping;
+        sim.players[10].action_timer = 0.24;
+        sim.players[10].kick_cd = 0.20;
+        sim.players[9].pos = Vec3::new(24.0, 0.0, 4.0);
+        sim.active_home = 10;
+        sim.ball.owner = Some(10);
+        sim.ball.pos = Vec3::new(14.4, BALL_RADIUS, 0.0);
+        sim.ball.last_touch_team = 0;
+
+        // 输入 1: dir1 + 短传 pressed -> released
+        let mut p1 = FrameInput::default();
+        p1.move_vec = Vec2::new(1.0, 0.4);
+        p1.pass.pressed = true;
+        p1.pass.held = true;
+        sim.step(FIXED_DT, &p1);
+        let mut r1 = FrameInput::default();
+        r1.move_vec = Vec2::new(1.0, 0.4);
+        r1.pass.released = true;
+        sim.step(FIXED_DT, &r1);
+        assert_eq!(sim.action_queue.len(), 1, "停球阶段第 1 条短传应入队");
+        assert_eq!(sim.action_queue[0].kind, ChargeKind::Pass);
+
+        // 2 帧后（仍在停球缓冲）输入 2: dir2 + 射门 pressed -> released
+        let empty = FrameInput::default();
+        sim.step(FIXED_DT, &empty);
+        let mut p2 = FrameInput::default();
+        p2.move_vec = Vec2::new(1.0, -0.3);
+        p2.shoot.pressed = true;
+        p2.shoot.held = true;
+        sim.step(FIXED_DT, &p2);
+        let mut r2 = FrameInput::default();
+        r2.move_vec = Vec2::new(1.0, -0.3);
+        r2.shoot.released = true;
+        sim.step(FIXED_DT, &r2);
+        assert_eq!(sim.action_queue.len(), 2, "停球阶段第 2 条射门应依次入队");
+        assert_eq!(sim.action_queue[0].kind, ChargeKind::Pass);
+        assert_eq!(sim.action_queue[1].kind, ChargeKind::Shoot);
+
+        let mut pass_first = false;
+        let mut shot_second = false;
+        for _ in 0..160 {
+            sim.step(FIXED_DT, &empty);
+            if !pass_first && sim.stats[0].passes >= 1 {
+                pass_first = true;
+                assert!(
+                    sim.stats[0].shots == 0 && sim.pending_shot.is_none(),
+                    "第 1 条短传应先于第 2 条射门执行"
+                );
+            }
+            if pass_first && (sim.stats[0].shots >= 1 || sim.pending_shot.is_some()) {
+                shot_second = true;
+                break;
+            }
+        }
+        assert!(pass_first, "预输入的第 1 条短传应在时机合适时执行");
+        assert!(shot_second, "队友接球后预输入的第 2 条射门应自动依次执行");
+        assert!(sim.action_queue.is_empty(), "执行完 2 条指令后队列应为空");
+
+        // 2) 踩单车假动作期间预输入短传，等待动作完成后自动执行
+        let mut fsim = MatchSim::new(cfg, 1011);
+        fsim.phase = MatchPhase::Playing;
+        for s in 1..11 {
+            fsim.players[s].pos = Vec3::new(-32.0, 0.0, (s as f32 - 5.0) * 4.0);
+            fsim.players[11 + s].pos = Vec3::new(-30.0, 0.0, (s as f32 - 5.0) * 4.0);
+        }
+        fsim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+        fsim.players[10].has_ball = true;
+        fsim.players[10].action = PlayerAction::Normal;
+        fsim.players[10].action_timer = 0.0;
+        fsim.players[9].pos = Vec3::new(12.0, 0.0, 0.0);
+        fsim.active_home = 10;
+        fsim.ball.owner = Some(10);
+        fsim.ball.pos = Vec3::new(0.5, BALL_RADIUS, 0.0);
+        let mut feint_in = FrameInput::default();
+        feint_in.finesse.pressed = true;
+        fsim.step(FIXED_DT, &feint_in);
+        assert_eq!(fsim.players[10].action, PlayerAction::Feint);
+        fsim.step(FIXED_DT, &p1);
+        fsim.step(FIXED_DT, &r1);
+        assert_eq!(fsim.stats[0].passes, 0, "假动作进行中不应立即打断执行短传");
+        assert_eq!(fsim.action_queue.len(), 1);
+        for _ in 0..30 {
+            fsim.step(FIXED_DT, &empty);
+            if fsim.stats[0].passes >= 1 {
+                break;
+            }
+        }
+        assert_eq!(fsim.stats[0].passes, 1, "假动作结束后预输入短传应自动执行");
+
+        // 3) 丢球 / Super Cancel 自动清空预输入队列
+        let mut csim = MatchSim::new(cfg, 1012);
+        csim.phase = MatchPhase::Playing;
+        csim.players[10].pos = Vec3::new(10.0, 0.0, 0.0);
+        csim.players[10].has_ball = true;
+        csim.players[10].action = PlayerAction::Trapping;
+        csim.players[10].action_timer = 0.25;
+        csim.active_home = 10;
+        csim.ball.owner = Some(10);
+        csim.ball.pos = csim.players[10].pos.add(Vec3::new(0.4, BALL_RADIUS, 0.0));
+        csim.ball.last_touch_team = 0;
+        csim.step(FIXED_DT, &p2);
+        csim.step(FIXED_DT, &r2);
+        assert_eq!(csim.action_queue.len(), 1);
+        csim.players[10].has_ball = false;
+        csim.ball.owner = Some(21);
+        csim.step(FIXED_DT, &empty);
+        assert!(csim.action_queue.is_empty(), "被对方抢断后预输入队列应自动清空");
+
+        csim.players[21].has_ball = false;
+        csim.ball.owner = Some(10);
+        csim.ball.pos = csim.players[10].pos.add(Vec3::new(0.4, BALL_RADIUS, 0.0));
+        csim.ball.last_touch_team = 0;
+        csim.players[10].has_ball = true;
+        csim.players[10].action = PlayerAction::Trapping;
+        csim.players[10].action_timer = 0.25;
+        csim.active_home = 10;
+        csim.step(FIXED_DT, &p1);
+        csim.step(FIXED_DT, &r1);
+        assert_eq!(csim.action_queue.len(), 1);
+        let mut sc = FrameInput::default();
+        sc.sprint.held = true;
+        sc.finesse.held = true;
+        csim.step(FIXED_DT, &sc);
+        assert!(csim.action_queue.is_empty(), "按住 Super Cancel (R1+R2) 应清空预输入队列");
+    }
+
+    #[test]
+    fn goalkeeper_dive_catch_lands_and_rises_smoothly_without_snapping_upright() {
+        use crate::renderer::RenderSnapshot;
+        use crate::sim::PlayerAction;
+
+        let gk_max_y = |snap: &RenderSnapshot, gk_pos: Vec3| -> f32 {
+            snap.players_verts
+                .iter()
+                .filter(|v| (v.pos[0] - gk_pos.x).abs() < 2.5 && (v.pos[2] - gk_pos.z).abs() < 2.5)
+                .map(|v| v.pos[1])
+                .fold(0.0f32, f32::max)
+        };
+        let empty = FrameInput::default();
+
+        // 1) 主客队门将飞身扑住射门：先落地侧躺抱球缓冲，再滚膝起身过渡到 GkHolding
+        for &(gk_idx, opp_idx, gk_x, facing, shot_dx, shot_vx) in &[
+            (0usize, 21usize, -PITCH_HALF_X + 2.0, 0.0f32, 0.16f32, -12.0f32),
+            (11usize, 10usize, PITCH_HALF_X - 2.0, std::f32::consts::PI, -0.16f32, 12.0f32),
+        ] {
+            let mut sim = MatchSim::new(MatchConfig::default(), 1020 + gk_idx as u32);
+            sim.phase = MatchPhase::Playing;
+            for i in 0..22 {
+                sim.players[i].red_card = i != gk_idx && i != opp_idx;
+            }
+            sim.ref_pos = Vec3::new(0.0, 0.0, -30.0);
+            sim.players[opp_idx].pos = Vec3::new(gk_x + shot_dx * 40.0, 0.0, 0.0);
+            sim.players[gk_idx].pos = Vec3::new(gk_x, 0.25, 0.0);
+            sim.players[gk_idx].facing = facing;
+            sim.players[gk_idx].gk = 0.99;
+            sim.players[gk_idx].kick_cd = 0.0;
+            sim.players[gk_idx].action = PlayerAction::GkDiving;
+            sim.players[gk_idx].action_timer = 0.42;
+            sim.players[gk_idx].dive_dir = 1.0;
+            sim.players[gk_idx].vel = Vec3::new(0.0, 0.4, 5.0);
+
+            sim.ball.owner = None;
+            sim.ball.was_shot = true;
+            sim.ball.shot_team = 1 - sim.players[gk_idx].team;
+            sim.ball.pos = Vec3::new(gk_x + shot_dx, 0.90, 0.75);
+            sim.ball.vel = Vec3::new(shot_vx, 0.0, 0.0);
+
+            let mut caught_in_recover = false;
+            let mut catch_y = 0.0f32;
+            for _ in 0..10 {
+                sim.step(FIXED_DT, &empty);
+                if sim.ball.owner == Some(gk_idx) {
+                    caught_in_recover = sim.players[gk_idx].action == PlayerAction::GkDiveRecover;
+                    catch_y = sim.players[gk_idx].pos.y;
+                    break;
+                }
+            }
+            assert!(
+                caught_in_recover,
+                "门将 {gk_idx} 扑住射门应进入 GkDiveRecover，而非直接变为 {:?}",
+                sim.players[gk_idx].action
+            );
+            assert!(
+                catch_y > 0.05,
+                "门将 {gk_idx} 扑住瞬间应保留腾空高度由重力落地，不能瞬移贴地: pos.y={catch_y:.3}"
+            );
+
+            let low_top_y = gk_max_y(&RenderSnapshot::from_sim(&sim, 16.0 / 9.0), sim.players[gk_idx].pos);
+            assert!(
+                low_top_y < 1.15,
+                "门将 {gk_idx} 扑住后初期应保持侧卧缓冲低姿，不能瞬间变直立: max_y={low_top_y:.2}"
+            );
+
+            // 扑救倒地缓冲期间同样受规则保护，对手不能抢走球
+            sim.players[opp_idx].pos = sim.players[gk_idx].pos.add(Vec3::new(shot_dx * 4.0, 0.0, 0.0));
+            sim.attempt_standing_tackle(opp_idx);
+            assert_eq!(sim.ball.owner, Some(gk_idx), "门将 {gk_idx} 扑救缓冲期间不应被抢断");
+            sim.players[opp_idx].pos = Vec3::new(gk_x + shot_dx * 40.0, 0.0, 0.0);
+
+            // 推进 ~0.30s：落地至草皮，仍侧卧低姿护球
+            for _ in 0..18 {
+                sim.step(FIXED_DT, &empty);
+            }
+            assert_eq!(sim.players[gk_idx].pos.y, 0.0, "门将 {gk_idx} 应已平滑落回草皮");
+            assert_eq!(
+                sim.players[gk_idx].action,
+                PlayerAction::GkDiveRecover,
+                "门将 {gk_idx} 落地初期应仍处于 GkDiveRecover"
+            );
+            let ground_low_y = gk_max_y(&RenderSnapshot::from_sim(&sim, 16.0 / 9.0), sim.players[gk_idx].pos);
+            assert!(
+                ground_low_y < 0.95,
+                "门将 {gk_idx} 落地侧卧护球阶段高度应低于 0.95m: ground_low_y={ground_low_y:.2}"
+            );
+            assert!(
+                sim.ball.pos.y < 0.70,
+                "门将 {gk_idx} 落地侧卧护球阶段足球应紧贴草皮低处: ball_y={:.2}",
+                sim.ball.pos.y
+            );
+
+            // 再推进 ~0.37s（总计 ~0.67s）：处于滚膝/半蹲起身过渡姿态
+            for _ in 0..22 {
+                sim.step(FIXED_DT, &empty);
+            }
+            assert_eq!(
+                sim.players[gk_idx].action,
+                PlayerAction::GkDiveRecover,
+                "门将 {gk_idx} 滚膝起身阶段应仍处于 GkDiveRecover"
+            );
+            let mid_top_y = gk_max_y(&RenderSnapshot::from_sim(&sim, 16.0 / 9.0), sim.players[gk_idx].pos);
+            assert!(
+                mid_top_y > ground_low_y + 0.15 && mid_top_y < 1.65,
+                "门将 {gk_idx} 起身中段应高于侧卧且低于直立: ground_low={ground_low_y:.2}, mid={mid_top_y:.2}"
+            );
+
+            // 再推进 ~0.43s（总计 ~1.10s）：完成起身进入直立 GkHolding，球举至胸前
+            for _ in 0..26 {
+                sim.step(FIXED_DT, &empty);
+            }
+            assert_eq!(
+                sim.players[gk_idx].action,
+                PlayerAction::GkHolding,
+                "门将 {gk_idx} 扑救起身完成后应进入 GkHolding"
+            );
+            let stand_top_y = gk_max_y(&RenderSnapshot::from_sim(&sim, 16.0 / 9.0), sim.players[gk_idx].pos);
+            assert!(
+                stand_top_y > 1.70,
+                "门将 {gk_idx} 转入 GkHolding 后应恢复直立身高: stand={stand_top_y:.2}"
+            );
+            assert!(
+                sim.ball.pos.y > 1.05,
+                "门将 {gk_idx} 起身抱球后球应位于胸前: ball_y={:.2}",
+                sim.ball.pos.y
+            );
+        }
+
+        // 2) 未抱住球的扑救（扑空/脱手）结束时也应平滑过渡起身，不瞬间变直立
+        let mut msim = MatchSim::new(MatchConfig::default(), 1029);
+        msim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            msim.players[i].red_card = i != 0;
+        }
+        msim.ref_pos = Vec3::new(0.0, 0.0, -30.0);
+        msim.players[0].pos = Vec3::new(-PITCH_HALF_X + 2.0, 0.0, 0.0);
+        msim.players[0].facing = 0.0;
+        msim.players[0].action = PlayerAction::GkDiving;
+        msim.players[0].action_timer = 0.02;
+        msim.players[0].dive_dir = 1.0;
+        msim.players[0].vel = Vec3::new(0.0, 0.0, 3.0);
+        msim.ball.owner = None;
+        msim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 0.0);
+        msim.ball.vel = Vec3::ZERO;
+
+        for _ in 0..3 {
+            msim.step(FIXED_DT, &empty);
+        }
+        assert_eq!(
+            msim.players[0].action,
+            PlayerAction::GkDiveRecover,
+            "扑空结束时应先进入 GkDiveRecover 起身过渡"
+        );
+        let miss_low_y = gk_max_y(&RenderSnapshot::from_sim(&msim, 16.0 / 9.0), msim.players[0].pos);
+        assert!(
+            miss_low_y < 1.25,
+            "扑空起身初期仍应保持低姿缓冲: max_y={miss_low_y:.2}"
+        );
+        for _ in 0..45 {
+            msim.step(FIXED_DT, &empty);
+        }
+        assert_eq!(msim.players[0].action, PlayerAction::Normal, "扑空起身完成后应恢复 Normal");
+    }
+
+    #[test]
+    fn running_pass_and_shot_preserve_player_inertia() {
+        use crate::math::Vec2;
+        use crate::sim::PlayerAction;
+
+        let setup_runner = |seed: u32, ai_home: bool, pos: Vec3, vel_x: f32| -> MatchSim {
+            let mut cfg = MatchConfig::default();
+            cfg.ai_home = ai_home;
+            let mut sim = MatchSim::new(cfg, seed);
+            sim.phase = MatchPhase::Playing;
+            for i in 0..22 {
+                sim.players[i].red_card = i != 10 && i != 9;
+            }
+            sim.ref_pos = Vec3::new(0.0, 0.0, -30.0);
+            sim.players[10].pos = pos;
+            sim.players[10].vel = Vec3::new(vel_x, 0.0, 0.0);
+            sim.players[10].facing = 0.0;
+            sim.players[10].has_ball = true;
+            sim.players[10].action = PlayerAction::Normal;
+            sim.players[10].action_timer = 0.0;
+            sim.players[10].kick_cd = 0.0;
+            sim.players[9].pos = pos.add(Vec3::new(16.0, 0.0, 2.0));
+            sim.active_home = 10;
+            sim.ball.owner = Some(10);
+            sim.ball.pos = pos.add(Vec3::new(0.55, BALL_RADIUS, 0.0));
+            sim.ball.vel = Vec3::new(vel_x, 0.0, 0.0);
+            sim.ball.last_touch_team = 0;
+            sim
+        };
+
+        // 1) 跑动短传保持前冲惯性
+        let mut s_pass = setup_runner(1040, true, Vec3::new(0.0, 0.0, 0.0), 6.5);
+        s_pass.perform_pass(10, Vec2::new(1.0, 0.0), 0.4, false, false);
+        assert_eq!(s_pass.players[10].action, PlayerAction::Kicking);
+        for _ in 0..15 {
+            s_pass.step_players(FIXED_DT);
+        }
+        assert!(
+            s_pass.players[10].vel.x > 4.6 && s_pass.players[10].pos.x > 1.25,
+            "跑动短传 0.25s 内不应停步: vel_x={:.2}, pos_x={:.2}",
+            s_pass.players[10].vel.x,
+            s_pass.players[10].pos.x
+        );
+
+        // 2) 跑动长传保持前冲惯性
+        let mut s_long = setup_runner(1041, true, Vec3::new(-10.0, 0.0, 0.0), 6.5);
+        let start_x = s_long.players[10].pos.x;
+        s_long.perform_long_pass(10, Vec2::new(1.0, 0.0), 0.65, true);
+        assert_eq!(s_long.players[10].action, PlayerAction::Kicking);
+        for _ in 0..18 {
+            s_long.step_players(FIXED_DT);
+        }
+        assert!(
+            s_long.players[10].vel.x > 4.4 && s_long.players[10].pos.x - start_x > 1.45,
+            "跑动长传 0.30s 内不应停步: vel_x={:.2}, dx={:.2}",
+            s_long.players[10].vel.x,
+            s_long.players[10].pos.x - start_x
+        );
+
+        // 3) 跑动射门：蓄力 → 引腿 → 随摆全程保持跑速且球不甩在身后
+        let mut s_shot = setup_runner(1042, false, Vec3::new(PITCH_HALF_X - 24.0, 0.0, 0.0), 6.8);
+        let mut hold = FrameInput::default();
+        hold.move_vec = Vec2::new(1.0, 0.0);
+        hold.sprint.held = true;
+        hold.shoot.pressed = true;
+        hold.shoot.held = true;
+        s_shot.step(FIXED_DT, &hold);
+        hold.shoot.pressed = false;
+        for _ in 0..9 {
+            s_shot.step(FIXED_DT, &hold);
+        }
+        let mut rel = FrameInput::default();
+        rel.move_vec = Vec2::new(1.0, 0.0);
+        rel.sprint.held = true;
+        rel.shoot.released = true;
+        s_shot.step(FIXED_DT, &rel);
+        let rel_vx = s_shot.players[10].vel.x;
+        assert!(
+            rel_vx > 5.2,
+            "冲刺蓄力松开射门时应保持高速跑动: rel_vx={rel_vx:.2}"
+        );
+
+        let mut run = FrameInput::default();
+        run.move_vec = Vec2::new(1.0, 0.0);
+        run.sprint.held = true;
+        let mut last_windup_vx = rel_vx;
+        let mut last_ball_lead = s_shot.ball.pos.x - s_shot.players[10].pos.x;
+        let mut fired = false;
+        for _ in 0..30 {
+            let prev_vx = s_shot.players[10].vel.x;
+            let prev_lead = s_shot.ball.pos.x - s_shot.players[10].pos.x;
+            s_shot.step(FIXED_DT, &run);
+            if s_shot.stats[0].shots == 1 {
+                last_windup_vx = prev_vx;
+                last_ball_lead = prev_lead;
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired, "跑动蓄力完成后应顺利击球射门");
+        assert!(
+            last_windup_vx > 4.2,
+            "射门引腿击球前仍应保持明显跑动惯性: vx={last_windup_vx:.2}"
+        );
+        assert!(
+            last_ball_lead > 0.15,
+            "跑动射门引腿期间球应保持在身体前方，不能被甩在身后: lead={last_ball_lead:.2}"
+        );
+        assert!(
+            s_shot.ball.vel.x > 20.0,
+            "跑动射门出球速度应有力: ball_vx={:.1}",
+            s_shot.ball.vel.x
+        );
+        for _ in 0..12 {
+            s_shot.step(FIXED_DT, &run);
+        }
+        assert!(
+            s_shot.players[10].vel.x > 3.6,
+            "射门随摆 0.20s 后仍应保留跑动惯性: vel_x={:.2}",
+            s_shot.players[10].vel.x
+        );
+    }
+
+    #[test]
+    fn pre_touch_action_executes_immediately_upon_reaching_ball() {
+        use crate::math::Vec2;
+        use crate::sim::{ChargeKind, PlayerAction};
+
+        let make_sim = |seed: u32| -> MatchSim {
+            let mut cfg = MatchConfig::default();
+            cfg.ai_home = false;
+            let mut sim = MatchSim::new(cfg, seed);
+            sim.phase = MatchPhase::Playing;
+            for i in 0..22 {
+                sim.players[i].red_card = i != 10 && i != 9 && i != 14;
+            }
+            sim.ref_pos = Vec3::new(0.0, 0.0, -30.0);
+            sim.players[14].pos = Vec3::new(40.0, 0.0, -14.0);
+            sim.players[9].pos = Vec3::new(34.0, 0.0, 6.0);
+            sim.players[10].pos = Vec3::new(26.0, 0.0, 0.0);
+            sim.players[10].vel = Vec3::new(5.5, 0.0, 0.0);
+            sim.players[10].facing = 0.0;
+            sim.players[10].has_ball = false;
+            sim.players[10].action = PlayerAction::Normal;
+            sim.players[10].action_timer = 0.0;
+            sim.players[10].kick_cd = 0.0;
+            sim.active_home = 10;
+            sim.ball.owner = None;
+            sim
+        };
+
+        let press_and_release = |sim: &mut MatchSim, kind: ChargeKind, dir: Vec2| {
+            let mut p = FrameInput::default();
+            p.move_vec = dir;
+            p.sprint.held = true;
+            let mut r = FrameInput::default();
+            r.move_vec = dir;
+            r.sprint.held = true;
+            match kind {
+                ChargeKind::Shoot => {
+                    p.shoot.pressed = true;
+                    p.shoot.held = true;
+                    r.shoot.released = true;
+                }
+                ChargeKind::Pass => {
+                    p.pass.pressed = true;
+                    p.pass.held = true;
+                    r.pass.released = true;
+                }
+                ChargeKind::LongPass => {
+                    p.long_pass.pressed = true;
+                    p.long_pass.held = true;
+                    r.long_pass.released = true;
+                }
+                _ => {}
+            }
+            sim.step(FIXED_DT, &p);
+            sim.step(FIXED_DT, &r);
+        };
+        let empty = FrameInput::default();
+
+        // 1) 门前折射反弹球（last_touch_team=1, d=2.4m）：提前按射门，靠近后立即凌空/迎球怒射，不停球
+        let mut s1 = make_sim(1050);
+        s1.ball.pos = Vec3::new(28.4, BALL_RADIUS, 0.0);
+        s1.ball.vel = Vec3::ZERO;
+        s1.ball.last_touch_team = 1;
+        press_and_release(&mut s1, ChargeKind::Shoot, Vec2::new(1.0, 0.0));
+        assert_eq!(s1.stats[0].shots, 0, "距球 2.4m 时不应提前空挥射门");
+        assert_eq!(s1.action_queue.len(), 1, "反弹球追抢期间预输入射门应保持在队列中");
+        assert!(s1.action_queue[0].pre_touch);
+
+        let mut shot_d = 0.0f32;
+        let mut fired = false;
+        let mut saw_trap = false;
+        for _ in 0..45 {
+            let prev_d = s1.players[10].pos.dist_xz(s1.ball.pos);
+            s1.step(FIXED_DT, &empty);
+            if s1.players[10].action == PlayerAction::Trapping {
+                saw_trap = true;
+            }
+            if s1.stats[0].shots == 1 {
+                shot_d = prev_d;
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired, "靠近反弹球合适位置后应立即执行预输入射门");
+        assert!(shot_d <= 1.05, "射门应在到达触球范围内才触发: shot_d={shot_d:.2}");
+        assert!(!saw_trap, "预输入射门应零停球直接迎球射出");
+        assert!(s1.ball.vel.x > 20.0, "预输入射门出球速度应有力: vx={:.1}", s1.ball.vel.x);
+
+        // 2) 队友来球（16m/s, d=3.2m）：提前按短传，球到脚下立即一脚出球不停球
+        let mut s2 = make_sim(1051);
+        s2.ball.pos = Vec3::new(29.2, BALL_RADIUS, 0.0);
+        s2.ball.vel = Vec3::new(-16.0, 0.0, 0.0);
+        s2.ball.last_touch_team = 0;
+        s2.ball.pass_team = Some(0);
+        s2.ball.last_touch_player = Some(9);
+        s2.pass_receiver = Some(10);
+        press_and_release(&mut s2, ChargeKind::Pass, Vec2::new(1.0, 0.4));
+        assert_eq!(s2.stats[0].passes, 0, "球距 3.2m 时不应提前出球");
+        assert_eq!(s2.action_queue.len(), 1);
+        assert!(s2.action_queue[0].pre_touch);
+
+        let mut passed = false;
+        let mut saw_trap2 = false;
+        for _ in 0..30 {
+            s2.step(FIXED_DT, &empty);
+            if s2.players[10].action == PlayerAction::Trapping {
+                saw_trap2 = true;
+            }
+            if s2.stats[0].passes == 1 {
+                passed = true;
+                break;
+            }
+        }
+        assert!(passed, "来球到达脚下后应立即执行预输入一脚短传");
+        assert!(!saw_trap2, "预输入一脚短传不应进入 Trapping 停球延迟");
+
+        // 3) 自由球（d=2.0m）提前按 ○ 长传：不得误触发滑铲，靠近球后立即长传
+        let mut s3 = make_sim(1052);
+        s3.ball.pos = Vec3::new(28.0, BALL_RADIUS, 0.0);
+        s3.ball.vel = Vec3::ZERO;
+        s3.ball.last_touch_team = 0;
+        press_and_release(&mut s3, ChargeKind::LongPass, Vec2::new(1.0, 0.3));
+        assert_ne!(
+            s3.players[10].action,
+            PlayerAction::Sliding,
+            "追抢自由球时按 ○ 应预输入长传，不应误触发滑铲"
+        );
+        assert_eq!(s3.action_queue.len(), 1);
+        let mut long_passed = false;
+        for _ in 0..40 {
+            s3.step(FIXED_DT, &empty);
+            if s3.stats[0].passes == 1 {
+                long_passed = true;
+                break;
+            }
+        }
+        assert!(long_passed, "靠近自由球后应立即执行预输入长传");
+
+        // 4) 大步趟球带球中球在脚前 1.55m：提前按短传不隔空踢球，追近至 <=1.08m 后立即传出
+        let mut s4 = make_sim(1053);
+        s4.players[10].has_ball = true;
+        s4.players[10].dribble_touch_cd = 0.5;
+        s4.players[10].knock_on_timer = 0.5;
+        s4.ball.owner = Some(10);
+        s4.ball.pos = Vec3::new(27.55, BALL_RADIUS, 0.0);
+        s4.ball.vel = Vec3::new(2.0, 0.0, 0.0);
+        s4.ball.last_touch_team = 0;
+        press_and_release(&mut s4, ChargeKind::Pass, Vec2::new(1.0, 0.4));
+        assert_eq!(s4.stats[0].passes, 0, "球在脚前 1.55m 时不应隔空触发短传");
+        assert_eq!(s4.action_queue.len(), 1);
+        assert!(s4.action_queue[0].pre_touch);
+
+        let mut run_fwd = FrameInput::default();
+        run_fwd.move_vec = Vec2::new(1.0, 0.0);
+        run_fwd.sprint.held = true;
+        let mut knock_pass_d = 0.0f32;
+        let mut knock_passed = false;
+        for _ in 0..30 {
+            let prev_d = s4.players[10].pos.dist_xz(s4.ball.pos);
+            s4.step(FIXED_DT, &run_fwd);
+            if s4.stats[0].passes == 1 {
+                knock_pass_d = prev_d;
+                knock_passed = true;
+                break;
+            }
+        }
+        assert!(knock_passed, "追上大步趟球后应立即执行预输入短传");
+        assert!(knock_pass_d <= 1.15, "传球应在追近至合法触球距离后触发: d={knock_pass_d:.2}");
+    }
+
+    fn setup_isolated_loose_ball(seed: u32) -> (MatchSim, FrameInput) {
+        let mut cfg = MatchConfig::default();
+        cfg.offside_enabled = false;
+        cfg.ai_home = false;
+        let mut sim = MatchSim::new(cfg, seed);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].pos = Vec3::new(-34.0, 0.0, -25.0 + (i as f32) * 2.0);
+            sim.players[i].vel = Vec3::ZERO;
+            sim.players[i].action = PlayerAction::Normal;
+            sim.players[i].action_timer = 0.0;
+            sim.players[i].kick_cd = 0.0;
+            sim.players[i].has_ball = false;
+        }
+        sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+        sim.ball.owner = None;
+        sim.ball.pass_team = None;
+        sim.ball.was_shot = false;
+        sim.ball.last_touch_team = 0; // 我方射门被扑出/中柱弹回后的松球
+        sim.ball.last_touch_player = Some(10);
+        sim.pass_receiver = None;
+        sim.pass_target_hint = None;
+        sim.action_queue.clear();
+        sim.cursor_lock_timer = 0.0;
+        (sim, FrameInput::default())
+    }
+
+    #[test]
+    fn loose_ball_near_cursor_is_picked_up_without_input() {
+        let (mut sim, empty) = setup_isolated_loose_ball(901);
+        // 球无主停在 9 号脚边 0.85m（背对球），玩家不推摇杆
+        sim.players[9].pos = Vec3::new(0.85, 0.0, 0.0);
+        sim.players[9].facing = 0.0;
+        sim.active_home = 9;
+
+        let mut picked = false;
+        for _ in 0..60 {
+            sim.step(FIXED_DT, &empty);
+            if sim.ball.owner == Some(9) {
+                picked = true;
+                break;
+            }
+        }
+        assert!(
+            picked,
+            "球无主且就在光标球员 0.85m 处时应半自动转身上前重新盘球，实际 owner={:?} dist={:.2}",
+            sim.ball.owner,
+            sim.players[9].pos.dist_xz(sim.ball.pos)
+        );
+    }
+
+    #[test]
+    fn loose_ball_cursor_snaps_to_nearest_teammate_and_chases() {
+        let (mut sim, empty) = setup_isolated_loose_ball(902);
+        // 当前光标 7 号距球 13m；9 号才是离球最近的本方球员（4m）
+        sim.players[7].pos = Vec3::new(-13.0, 0.0, 0.0);
+        sim.players[9].pos = Vec3::new(4.0, 0.0, 0.0);
+        sim.players[9].facing = std::f32::consts::PI;
+        sim.active_home = 7;
+
+        for _ in 0..5 {
+            sim.step(FIXED_DT, &empty);
+        }
+        assert_eq!(sim.active_home, 9, "无主球时光标应自动切到离球最近的本方球员 9 号");
+
+        let mut picked = false;
+        for _ in 0..240 {
+            sim.step(FIXED_DT, &empty);
+            if sim.ball.owner == Some(9) {
+                picked = true;
+                break;
+            }
+        }
+        assert!(picked, "最近的 9 号应半自动跑到 4m 外重新控球，实际 owner={:?}", sim.ball.owner);
+    }
+
+    #[test]
+    fn ai_teammate_chases_loose_ball_when_cursor_is_locked_elsewhere() {
+        let (mut sim, empty) = setup_isolated_loose_ball(903);
+        // 手动切人冷却期内光标固定在远处的 10 号，最近的 9 号是 AI 队友（距球 1.6m）
+        sim.players[10].pos = Vec3::new(-15.0, 0.0, 5.0);
+        sim.players[9].pos = Vec3::new(1.6, 0.0, 0.0);
+        sim.players[9].facing = std::f32::consts::PI;
+        sim.active_home = 10;
+        sim.cursor_lock_timer = 0.8;
+
+        let mut picked = false;
+        for _ in 0..24 {
+            sim.step(FIXED_DT, &empty);
+            if sim.ball.owner == Some(9) {
+                picked = true;
+                break;
+            }
+        }
+        assert!(picked, "光标被锁在远处时，最近的 AI 队友也应半自动上前拿松球，实际 owner={:?}", sim.ball.owner);
+    }
+}

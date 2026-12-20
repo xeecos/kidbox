@@ -1,0 +1,2127 @@
+//! OpenGL ES 2.0（Mali-450 / Lima / GLSL ES 1.00）3D 足球场与人物渲染器。
+//!
+//! 优化要点：
+//! - 全程仅 ~7 次 draw call，全部索引使用 `u16`（无需 OES_element_index_uint）
+//! - 支持 VAO 与无 VAO 回退路径
+//! - 程序化生成 1024x1024 球场草坪+白线、512x256 看台观众、1024x128 滚动广告牌、256x256 五边形足球纹理
+//! - 22 名多关节球员 + 裁判 + 角旗合并至单个动态 VBO/EBO 每帧上传一次
+//! - 动态球网波纹顶点形变、软阴影椭圆、P1 指示环、任意球/点球瞄准轨迹与日/黄昏/夜光影切换
+
+use crate::math::{mat4_mul, Mat4, Rng, Vec3};
+use crate::sim::{
+    MatchSim, PlayerAction, TimeOfDay, BALL_RADIUS, GK_DIVE_RECOVER_DUR, GOAL_BOX_HALF_Z,
+    GOAL_BOX_X, GOAL_DEPTH, GOAL_HALF_Z, GOAL_HEIGHT, PENALTY_BOX_HALF_Z, PENALTY_BOX_X,
+    PENALTY_SPOT_X, PITCH_HALF_X, PITCH_HALF_Z,
+};
+use crate::teams::{Kit, KitPattern, PlayerRole};
+use eframe::egui;
+use eframe::glow::{self, HasContext};
+use std::f32::consts::{PI, TAU};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TexVert {
+    pos: [f32; 3],
+    norm: [f32; 3],
+    uv: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ColVert {
+    pub pos: [f32; 3],
+    norm: [f32; 3],
+    col: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct AlphaVert {
+    pos: [f32; 3],
+    col: [f32; 4],
+}
+
+struct MeshBuf<V> {
+    verts: Vec<V>,
+    indices: Vec<u16>,
+}
+
+impl<V> MeshBuf<V> {
+    fn new() -> Self {
+        Self {
+            verts: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn clear(&mut self) {
+        self.verts.clear();
+        self.indices.clear();
+    }
+
+    fn push_quad(&mut self, v0: V, v1: V, v2: V, v3: V) {
+        let base = self.verts.len() as u16;
+        self.verts.push(v0);
+        self.verts.push(v1);
+        self.verts.push(v2);
+        self.verts.push(v3);
+        self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+pub struct RenderSnapshot {
+    pub vp: Mat4,
+    pub ball_mvp: Mat4,
+    pub ball_model3: [f32; 9],
+    pub eye: Vec3,
+    pub tod: TimeOfDay,
+    pub players_verts: Vec<ColVert>,
+    pub players_indices: Vec<u16>,
+    pub net_verts: Vec<AlphaVert>,
+    pub net_indices: Vec<u16>,
+    pub alpha_verts: Vec<AlphaVert>,
+    pub alpha_indices: Vec<u16>,
+}
+
+impl RenderSnapshot {
+    pub fn from_sim(sim: &MatchSim, aspect: f32) -> Self {
+        let vp = sim.view_proj(aspect);
+        let ball_model = sim.ball.rot.mat4(sim.ball.pos, BALL_RADIUS);
+        let ball_mvp = mat4_mul(vp, ball_model);
+        let ball_model3 = sim.ball.rot.mat3();
+
+        let mut pmesh = MeshBuf::new();
+        pmesh.verts.reserve(10_500);
+        pmesh.indices.reserve(16_000);
+
+        // 22 名球员
+        for p in &sim.players {
+            if p.red_card {
+                continue;
+            }
+            let kit = match (p.team, p.role) {
+                (0, PlayerRole::Gk) => sim.home_gk_kit,
+                (1, PlayerRole::Gk) => sim.away_gk_kit,
+                (0, _) => sim.home_kit,
+                _ => sim.away_kit,
+            };
+            let right_x = -p.facing.sin();
+            let right_z = p.facing.cos();
+            let lat_spd = p.vel.x * right_x + p.vel.z * right_z;
+            let fwd_spd = p.vel.x * p.facing.cos() + p.vel.z * p.facing.sin();
+            let lat_ratio = if p.vel.xz_len() > 0.15 {
+                (lat_spd / (lat_spd.abs() + fwd_spd.abs() + 0.01)).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            append_player_mesh(
+                &mut pmesh,
+                p.pos,
+                p.facing,
+                &kit,
+                p.skin,
+                p.hair,
+                p.action,
+                p.action_timer,
+                p.anim_phase,
+                p.anim_speed,
+                p.dive_dir,
+                lat_ratio,
+                p.lean_pitch,
+                p.lean_roll,
+                p.shot_windup_frac,
+                p.trap_high,
+                p.dribble_kick_timer,
+                false,
+                p.role == PlayerRole::Gk,
+            );
+        }
+
+        // 裁判（黑衣黄纹，练习模式隐藏）
+        if !sim.cfg.practice_mode {
+            let ref_kit = Kit {
+                primary: [0.10, 0.11, 0.13],
+                secondary: [0.95, 0.85, 0.15],
+                shorts: [0.08, 0.08, 0.10],
+                socks: [0.10, 0.11, 0.13],
+                pattern: KitPattern::Sleeves,
+            };
+            append_player_mesh(
+                &mut pmesh,
+                sim.ref_pos,
+                sim.ref_facing,
+                &ref_kit,
+                [0.90, 0.72, 0.58],
+                [0.22, 0.16, 0.10],
+                PlayerAction::Normal,
+                0.0,
+                sim.ref_anim,
+                sim.ref_speed,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                false,
+                0.0,
+                true,
+                false,
+            );
+        }
+
+        // 4 根随风飘动角旗
+        let flag_wave = (sim.corner_flag_phase).sin() * 0.25;
+        for sx in [-1.0f32, 1.0f32] {
+            for sz in [-1.0f32, 1.0f32] {
+                let fx = sx * PITCH_HALF_X;
+                let fz = sz * PITCH_HALF_Z;
+                add_box_col(&mut pmesh, Vec3::new(fx, 0.75, fz), Vec3::new(0.05, 1.5, 0.05), 0.0, [0.96, 0.96, 0.96]);
+                add_box_col(&mut pmesh, Vec3::new(fx + 0.25, 1.35, fz + flag_wave * 0.2), Vec3::new(0.45, 0.32, 0.04), flag_wave, [0.98, 0.78, 0.10]);
+            }
+        }
+
+        // 练习模式绕桩标志桶
+        for &c in &sim.practice_cones {
+            add_box_col(&mut pmesh, Vec3::new(c.x, 0.03, c.z), Vec3::new(0.46, 0.06, 0.46), 0.0, [0.96, 0.96, 0.96]);
+            add_box_col(&mut pmesh, Vec3::new(c.x, 0.22, c.z), Vec3::new(0.28, 0.32, 0.28), 0.0, [1.0, 0.48, 0.08]);
+            add_box_col(&mut pmesh, Vec3::new(c.x, 0.44, c.z), Vec3::new(0.14, 0.16, 0.14), 0.0, [1.0, 0.86, 0.22]);
+        }
+
+        // 动态球网（双门后网/顶网/侧网带涟漪）
+        let mut nmesh = MeshBuf::new();
+        for side in [-1.0f32, 1.0f32] {
+            let side_team = if side > 0.0 { 1 } else { 0 };
+            let active = sim.net_ripple_team == Some(side_team);
+            let amp = if active { sim.net_ripple_amp } else { 0.0 };
+            append_goal_net(&mut nmesh, side, sim.net_ripple_pos, amp, sim.net_ripple_time);
+        }
+
+        // 半透明阴影、脚下光圈、瞄准轨迹、照明光晕
+        let mut amesh = MeshBuf::new();
+        for p in &sim.players {
+            if p.red_card {
+                continue;
+            }
+            add_shadow_disc(&mut amesh, p.pos.x, p.pos.z, 0.56, 0.36);
+        }
+        add_shadow_disc(&mut amesh, sim.ref_pos.x, sim.ref_pos.z, 0.52, 0.32);
+
+        // 足球投影阴影（随高度缩放变淡）
+        let bh = (sim.ball.pos.y - BALL_RADIUS).max(0.0);
+        let b_r = (0.34 + bh * 0.08).min(0.95);
+        let b_a = (0.48 - bh * 0.055).clamp(0.10, 0.48);
+        add_shadow_disc(&mut amesh, sim.ball.pos.x, sim.ball.pos.z, b_r, b_a);
+
+        // 控球/当前操控球员光圈
+        if !sim.title_demo && !sim.cfg.ai_home {
+            let ap = sim.players[sim.active_home].pos;
+            add_ring(&mut amesh, ap.x, ap.z, 0.68, 0.90, [1.0, 0.88, 0.22, 0.88], 16);
+            if let Some(sp_idx) = sim.second_press_idx {
+                let sp = sim.players[sp_idx].pos;
+                add_ring(&mut amesh, sp.x, sp.z, 0.66, 0.84, [0.35, 0.95, 0.45, 0.72], 14);
+            }
+        }
+        if let Some(preview) = sim.preview_pass_target {
+            if !sim.title_demo && !sim.cfg.ai_home && sim.ball.owner == Some(sim.active_home) {
+                let pp = sim.players[preview].pos;
+                add_ring(&mut amesh, pp.x, pp.z, 0.62, 0.88, [0.28, 0.88, 1.0, 0.58], 14);
+            }
+        }
+        if let Some(hint) = sim.pass_target_hint {
+            if !sim.title_demo && sim.ball.owner.is_none() {
+                let hp = sim.players[hint].pos;
+                add_ring(&mut amesh, hp.x, hp.z, 0.72, 0.92, [0.30, 0.82, 1.0, 0.70], 14);
+            }
+        }
+        // 射门蓄力引腿地面警示/蓄力光环（随击球时刻逼近向脚下收缩）
+        if let Some(ps) = sim.pending_shot {
+            let sp = sim.players[ps.shooter].pos;
+            let rem = (ps.timer / ps.total.max(0.01)).clamp(0.0, 1.0);
+            let outer = 0.78 + rem * 0.42;
+            let inner = (outer - 0.18).max(0.45);
+            add_ring(&mut amesh, sp.x, sp.z, inner, outer, [1.0, 0.56, 0.16, 0.82], 16);
+        }
+
+        // 定位球 / 点球瞄准轨迹
+        if let Some(aim_pos) = sim.aim_indicator_pos {
+            let start = sim.ball.pos;
+            for step in 1..=8 {
+                let t = step as f32 / 8.0;
+                let p = start.lerp(aim_pos, t);
+                let r = 0.22 + (1.0 - t) * 0.14;
+                let col = [1.0, 0.92, 0.28, 0.85 - t * 0.35];
+                add_ring(&mut amesh, p.x, p.z, r * 0.4, r, col, 8);
+            }
+            add_ring(&mut amesh, aim_pos.x, aim_pos.z, 0.45, 0.72, [1.0, 0.32, 0.22, 0.90], 14);
+        }
+
+        // 夜间模式泛光灯柔和光晕
+        if sim.cfg.time_of_day == TimeOfDay::Night {
+            for sx in [-1.0f32, 1.0f32] {
+                for sz in [-1.0f32, 1.0f32] {
+                    let lx = sx * 68.0;
+                    let lz = sz * 50.0;
+                    add_billboard_glow(&mut amesh, Vec3::new(lx, 28.0, lz), sim.camera.eye, 7.5, [1.0, 0.96, 0.86, 0.22]);
+                }
+            }
+        }
+
+        Self {
+            vp,
+            ball_mvp,
+            ball_model3,
+            eye: sim.camera.eye,
+            tod: sim.cfg.time_of_day,
+            players_verts: pmesh.verts,
+            players_indices: pmesh.indices,
+            net_verts: nmesh.verts,
+            net_indices: nmesh.indices,
+            alpha_verts: amesh.verts,
+            alpha_indices: amesh.indices,
+        }
+    }
+}
+
+pub struct SoccerGl {
+    tex_prog: glow::Program,
+    tex_u_mvp: Option<glow::UniformLocation>,
+    tex_u_light_dir: Option<glow::UniformLocation>,
+    tex_u_light_col: Option<glow::UniformLocation>,
+    tex_u_ambient: Option<glow::UniformLocation>,
+    tex_u_tex: Option<glow::UniformLocation>,
+    tex_u_model3: Option<glow::UniformLocation>,
+    tex_locs: [u32; 3],
+
+    col_prog: glow::Program,
+    col_u_mvp: Option<glow::UniformLocation>,
+    col_u_light_dir: Option<glow::UniformLocation>,
+    col_u_light_col: Option<glow::UniformLocation>,
+    col_u_ambient: Option<glow::UniformLocation>,
+    col_locs: [u32; 3],
+
+    alpha_prog: glow::Program,
+    alpha_u_mvp: Option<glow::UniformLocation>,
+    alpha_locs: [u32; 2],
+
+    pitch_vbo: glow::Buffer,
+    pitch_ebo: glow::Buffer,
+    pitch_count: i32,
+    pitch_tex: glow::Texture,
+
+    crowd_vbo: glow::Buffer,
+    crowd_ebo: glow::Buffer,
+    crowd_count: i32,
+    crowd_tex: glow::Texture,
+
+    ad_vbo: glow::Buffer,
+    ad_ebo: glow::Buffer,
+    ad_count: i32,
+    ad_tex: glow::Texture,
+
+    ball_vbo: glow::Buffer,
+    ball_ebo: glow::Buffer,
+    ball_count: i32,
+    ball_tex: glow::Texture,
+
+    stadium_col_vbo: glow::Buffer,
+    stadium_col_ebo: glow::Buffer,
+    stadium_col_count: i32,
+
+    dyn_players_vbo: glow::Buffer,
+    dyn_players_ebo: glow::Buffer,
+
+    dyn_net_vbo: glow::Buffer,
+    dyn_net_ebo: glow::Buffer,
+
+    dyn_alpha_vbo: glow::Buffer,
+    dyn_alpha_ebo: glow::Buffer,
+
+    use_vao: bool,
+    dummy_vao: Option<glow::VertexArray>,
+}
+
+impl SoccerGl {
+    pub fn new(gl: &glow::Context) -> Result<Self, String> {
+        let is_es = unsafe { gl.get_parameter_string(glow::VERSION) }.contains("OpenGL ES");
+        let prec = if is_es {
+            "precision mediump float;\n"
+        } else {
+            ""
+        };
+
+        let tex_vs = r#"
+attribute vec3 a_pos;
+attribute vec3 a_norm;
+attribute vec2 a_uv;
+uniform mat4 u_mvp;
+uniform mat3 u_model3;
+varying vec3 v_norm;
+varying vec2 v_uv;
+void main() {
+    v_norm = normalize(u_model3 * a_norm);
+    v_uv = a_uv;
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+}
+"#;
+        let tex_fs = format!(
+            r#"{prec}uniform sampler2D u_tex;
+uniform vec3 u_light_dir;
+uniform vec3 u_light_col;
+uniform vec3 u_ambient;
+varying vec3 v_norm;
+varying vec2 v_uv;
+void main() {{
+    vec4 t = texture2D(u_tex, v_uv);
+    float diff = max(dot(normalize(v_norm), normalize(u_light_dir)), 0.0);
+    vec3 col = t.rgb * (u_ambient + u_light_col * diff);
+    gl_FragColor = vec4(col, t.a);
+}}
+"#
+        );
+
+        let col_vs = r#"
+attribute vec3 a_pos;
+attribute vec3 a_norm;
+attribute vec3 a_col;
+uniform mat4 u_mvp;
+varying vec3 v_norm;
+varying vec3 v_col;
+void main() {
+    v_norm = normalize(a_norm);
+    v_col = a_col;
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+}
+"#;
+        let col_fs = format!(
+            r#"{prec}uniform vec3 u_light_dir;
+uniform vec3 u_light_col;
+uniform vec3 u_ambient;
+varying vec3 v_norm;
+varying vec3 v_col;
+void main() {{
+    vec3 n = normalize(v_norm);
+    float diff = max(dot(n, normalize(u_light_dir)), 0.0);
+    float hemi = 0.5 + 0.5 * n.y;
+    vec3 col = v_col * (u_ambient * (0.75 + 0.35 * hemi) + u_light_col * diff * 0.92);
+    gl_FragColor = vec4(col, 1.0);
+}}
+"#
+        );
+
+        let alpha_vs = r#"
+attribute vec3 a_pos;
+attribute vec4 a_col;
+uniform mat4 u_mvp;
+varying vec4 v_col;
+void main() {
+    v_col = a_col;
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+}
+"#;
+        let alpha_fs = format!(
+            r#"{prec}varying vec4 v_col;
+void main() {{
+    gl_FragColor = v_col;
+}}
+"#
+        );
+
+        unsafe {
+            let tex_prog = compile_program(gl, tex_vs, &tex_fs)?;
+            let col_prog = compile_program(gl, col_vs, &col_fs)?;
+            let alpha_prog = compile_program(gl, alpha_vs, &alpha_fs)?;
+
+            let tex_locs = [
+                gl.get_attrib_location(tex_prog, "a_pos").ok_or("tex a_pos")?,
+                gl.get_attrib_location(tex_prog, "a_norm").ok_or("tex a_norm")?,
+                gl.get_attrib_location(tex_prog, "a_uv").ok_or("tex a_uv")?,
+            ];
+            let col_locs = [
+                gl.get_attrib_location(col_prog, "a_pos").ok_or("col a_pos")?,
+                gl.get_attrib_location(col_prog, "a_norm").ok_or("col a_norm")?,
+                gl.get_attrib_location(col_prog, "a_col").ok_or("col a_col")?,
+            ];
+            let alpha_locs = [
+                gl.get_attrib_location(alpha_prog, "a_pos").ok_or("alpha a_pos")?,
+                gl.get_attrib_location(alpha_prog, "a_col").ok_or("alpha a_col")?,
+            ];
+
+            let pitch_tex = upload_tex(gl, &make_pitch_texture(1024, 1024), 1024, 1024, glow::CLAMP_TO_EDGE, glow::CLAMP_TO_EDGE)?;
+            let crowd_tex = upload_tex(gl, &make_crowd_texture(512, 256), 512, 256, glow::REPEAT, glow::CLAMP_TO_EDGE)?;
+            let ad_tex = upload_tex(gl, &make_adboard_texture(1024, 128), 1024, 128, glow::REPEAT, glow::CLAMP_TO_EDGE)?;
+            let ball_tex = upload_tex(gl, &make_ball_texture(256, 256), 256, 256, glow::REPEAT, glow::CLAMP_TO_EDGE)?;
+
+            let (pitch_mesh, crowd_mesh, ad_mesh, stadium_col) = build_stadium_meshes();
+            let ball_mesh = build_sphere_mesh(20, 14);
+
+            let (pitch_vbo, pitch_ebo, pitch_count) = upload_static_mesh(gl, &pitch_mesh.verts, &pitch_mesh.indices)?;
+            let (crowd_vbo, crowd_ebo, crowd_count) = upload_static_mesh(gl, &crowd_mesh.verts, &crowd_mesh.indices)?;
+            let (ad_vbo, ad_ebo, ad_count) = upload_static_mesh(gl, &ad_mesh.verts, &ad_mesh.indices)?;
+            let (ball_vbo, ball_ebo, ball_count) = upload_static_mesh(gl, &ball_mesh.verts, &ball_mesh.indices)?;
+            let (stadium_col_vbo, stadium_col_ebo, stadium_col_count) =
+                upload_static_mesh(gl, &stadium_col.verts, &stadium_col.indices)?;
+
+            let dyn_players_vbo = gl.create_buffer()?;
+            let dyn_players_ebo = gl.create_buffer()?;
+            let dyn_net_vbo = gl.create_buffer()?;
+            let dyn_net_ebo = gl.create_buffer()?;
+            let dyn_alpha_vbo = gl.create_buffer()?;
+            let dyn_alpha_ebo = gl.create_buffer()?;
+
+            let use_vao = supports_vao(gl);
+            let dummy_vao = if use_vao {
+                gl.create_vertex_array().ok()
+            } else {
+                None
+            };
+
+            println!(
+                "[soccer] GL 初始化成功: {} | VAO={use_vao} | 球场静态顶点={}",
+                if is_es { "OpenGL ES 2.0" } else { "Desktop GL" },
+                stadium_col.verts.len()
+            );
+
+            Ok(Self {
+                tex_prog,
+                tex_u_mvp: gl.get_uniform_location(tex_prog, "u_mvp"),
+                tex_u_light_dir: gl.get_uniform_location(tex_prog, "u_light_dir"),
+                tex_u_light_col: gl.get_uniform_location(tex_prog, "u_light_col"),
+                tex_u_ambient: gl.get_uniform_location(tex_prog, "u_ambient"),
+                tex_u_tex: gl.get_uniform_location(tex_prog, "u_tex"),
+                tex_u_model3: gl.get_uniform_location(tex_prog, "u_model3"),
+                tex_locs,
+                col_prog,
+                col_u_mvp: gl.get_uniform_location(col_prog, "u_mvp"),
+                col_u_light_dir: gl.get_uniform_location(col_prog, "u_light_dir"),
+                col_u_light_col: gl.get_uniform_location(col_prog, "u_light_col"),
+                col_u_ambient: gl.get_uniform_location(col_prog, "u_ambient"),
+                col_locs,
+                alpha_prog,
+                alpha_u_mvp: gl.get_uniform_location(alpha_prog, "u_mvp"),
+                alpha_locs,
+                pitch_vbo,
+                pitch_ebo,
+                pitch_count,
+                pitch_tex,
+                crowd_vbo,
+                crowd_ebo,
+                crowd_count,
+                crowd_tex,
+                ad_vbo,
+                ad_ebo,
+                ad_count,
+                ad_tex,
+                ball_vbo,
+                ball_ebo,
+                ball_count,
+                ball_tex,
+                stadium_col_vbo,
+                stadium_col_ebo,
+                stadium_col_count,
+                dyn_players_vbo,
+                dyn_players_ebo,
+                dyn_net_vbo,
+                dyn_net_ebo,
+                dyn_alpha_vbo,
+                dyn_alpha_ebo,
+                use_vao,
+                dummy_vao,
+            })
+        }
+    }
+
+    pub fn paint(&self, gl: &glow::Context, info: &egui::PaintCallbackInfo, snap: &RenderSnapshot) {
+        let vp = info.viewport_in_pixels();
+        let (sky, light_dir, light_col, ambient) = match snap.tod {
+            TimeOfDay::Day => (
+                [0.36, 0.62, 0.90],
+                [-0.38, 0.85, 0.36],
+                [0.98, 0.95, 0.88],
+                [0.44, 0.46, 0.50],
+            ),
+            TimeOfDay::Sunset => (
+                [0.62, 0.36, 0.28],
+                [-0.70, 0.34, 0.52],
+                [1.00, 0.72, 0.48],
+                [0.34, 0.28, 0.36],
+            ),
+            TimeOfDay::Night => (
+                [0.03, 0.05, 0.12],
+                [0.24, 0.90, 0.36],
+                [0.94, 0.96, 1.00],
+                [0.32, 0.36, 0.44],
+            ),
+        };
+        let identity3: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+        unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+            gl.depth_mask(true);
+            gl.color_mask(true, true, true, true);
+            gl.clear_color(sky[0], sky[1], sky[2], 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LEQUAL);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::CULL_FACE);
+
+            if self.use_vao {
+                if let Some(vao) = self.dummy_vao {
+                    gl.bind_vertex_array(Some(vao));
+                }
+            }
+
+            // 1) 纹理着色器：草坪 + 看台 + 广告牌 + 足球
+            gl.use_program(Some(self.tex_prog));
+            gl.uniform_3_f32(self.tex_u_light_dir.as_ref(), light_dir[0], light_dir[1], light_dir[2]);
+            gl.uniform_3_f32(self.tex_u_light_col.as_ref(), light_col[0], light_col[1], light_col[2]);
+            gl.uniform_3_f32(self.tex_u_ambient.as_ref(), ambient[0], ambient[1], ambient[2]);
+            gl.uniform_1_i32(self.tex_u_tex.as_ref(), 0);
+            gl.uniform_matrix_4_f32_slice(self.tex_u_mvp.as_ref(), false, &snap.vp);
+            gl.uniform_matrix_3_f32_slice(self.tex_u_model3.as_ref(), false, &identity3);
+            gl.active_texture(glow::TEXTURE0);
+
+            self.draw_tex_batch(gl, self.pitch_vbo, self.pitch_ebo, self.pitch_count, self.pitch_tex);
+            self.draw_tex_batch(gl, self.crowd_vbo, self.crowd_ebo, self.crowd_count, self.crowd_tex);
+            self.draw_tex_batch(gl, self.ad_vbo, self.ad_ebo, self.ad_count, self.ad_tex);
+
+            // 旋转足球
+            gl.uniform_matrix_4_f32_slice(self.tex_u_mvp.as_ref(), false, &snap.ball_mvp);
+            gl.uniform_matrix_3_f32_slice(self.tex_u_model3.as_ref(), false, &snap.ball_model3);
+            self.draw_tex_batch(gl, self.ball_vbo, self.ball_ebo, self.ball_count, self.ball_tex);
+
+            for loc in self.tex_locs {
+                gl.disable_vertex_attrib_array(loc);
+            }
+
+            // 2) 顶点色光照着色器：球门柱/雨棚/灯塔 + 22 名球员 + 裁判 + 角旗
+            gl.use_program(Some(self.col_prog));
+            gl.uniform_matrix_4_f32_slice(self.col_u_mvp.as_ref(), false, &snap.vp);
+            gl.uniform_3_f32(self.col_u_light_dir.as_ref(), light_dir[0], light_dir[1], light_dir[2]);
+            gl.uniform_3_f32(self.col_u_light_col.as_ref(), light_col[0], light_col[1], light_col[2]);
+            gl.uniform_3_f32(self.col_u_ambient.as_ref(), ambient[0], ambient[1], ambient[2]);
+
+            self.draw_col_batch(gl, self.stadium_col_vbo, self.stadium_col_ebo, self.stadium_col_count);
+
+            if !snap.players_indices.is_empty() {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.dyn_players_vbo));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(&snap.players_verts), glow::STREAM_DRAW);
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.dyn_players_ebo));
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, as_bytes(&snap.players_indices), glow::STREAM_DRAW);
+                self.draw_col_batch(gl, self.dyn_players_vbo, self.dyn_players_ebo, snap.players_indices.len() as i32);
+            }
+
+            for loc in self.col_locs {
+                gl.disable_vertex_attrib_array(loc);
+            }
+
+            // 3) 半透明混合层：阴影圆盘、球网、指示环、光晕
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.depth_mask(false);
+            gl.use_program(Some(self.alpha_prog));
+            gl.uniform_matrix_4_f32_slice(self.alpha_u_mvp.as_ref(), false, &snap.vp);
+
+            if !snap.alpha_indices.is_empty() {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.dyn_alpha_vbo));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(&snap.alpha_verts), glow::STREAM_DRAW);
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.dyn_alpha_ebo));
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, as_bytes(&snap.alpha_indices), glow::STREAM_DRAW);
+                self.draw_alpha_batch(gl, self.dyn_alpha_vbo, self.dyn_alpha_ebo, snap.alpha_indices.len() as i32);
+            }
+            if !snap.net_indices.is_empty() {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.dyn_net_vbo));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(&snap.net_verts), glow::STREAM_DRAW);
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.dyn_net_ebo));
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, as_bytes(&snap.net_indices), glow::STREAM_DRAW);
+                self.draw_alpha_batch(gl, self.dyn_net_vbo, self.dyn_net_ebo, snap.net_indices.len() as i32);
+            }
+
+            for loc in self.alpha_locs {
+                gl.disable_vertex_attrib_array(loc);
+            }
+
+            // 严格恢复 GL 状态交还 egui_glow
+            if self.use_vao {
+                gl.bind_vertex_array(None);
+            }
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.use_program(None);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::BLEND);
+            gl.depth_mask(true);
+            let _ = snap.eye;
+        }
+    }
+
+    unsafe fn draw_tex_batch(&self, gl: &glow::Context, vbo: glow::Buffer, ebo: glow::Buffer, count: i32, tex: glow::Texture) {
+        let stride = std::mem::size_of::<TexVert>() as i32;
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+        gl.enable_vertex_attrib_array(self.tex_locs[0]);
+        gl.vertex_attrib_pointer_f32(self.tex_locs[0], 3, glow::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(self.tex_locs[1]);
+        gl.vertex_attrib_pointer_f32(self.tex_locs[1], 3, glow::FLOAT, false, stride, 12);
+        gl.enable_vertex_attrib_array(self.tex_locs[2]);
+        gl.vertex_attrib_pointer_f32(self.tex_locs[2], 2, glow::FLOAT, false, stride, 24);
+        gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_SHORT, 0);
+    }
+
+    unsafe fn draw_col_batch(&self, gl: &glow::Context, vbo: glow::Buffer, ebo: glow::Buffer, count: i32) {
+        let stride = std::mem::size_of::<ColVert>() as i32;
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+        gl.enable_vertex_attrib_array(self.col_locs[0]);
+        gl.vertex_attrib_pointer_f32(self.col_locs[0], 3, glow::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(self.col_locs[1]);
+        gl.vertex_attrib_pointer_f32(self.col_locs[1], 3, glow::FLOAT, false, stride, 12);
+        gl.enable_vertex_attrib_array(self.col_locs[2]);
+        gl.vertex_attrib_pointer_f32(self.col_locs[2], 3, glow::FLOAT, false, stride, 24);
+        gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_SHORT, 0);
+    }
+
+    unsafe fn draw_alpha_batch(&self, gl: &glow::Context, vbo: glow::Buffer, ebo: glow::Buffer, count: i32) {
+        let stride = std::mem::size_of::<AlphaVert>() as i32;
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+        gl.enable_vertex_attrib_array(self.alpha_locs[0]);
+        gl.vertex_attrib_pointer_f32(self.alpha_locs[0], 3, glow::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(self.alpha_locs[1]);
+        gl.vertex_attrib_pointer_f32(self.alpha_locs[1], 4, glow::FLOAT, false, stride, 12);
+        gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_SHORT, 0);
+    }
+}
+
+// ============================================================================
+// 16 段多关节 3D 前向运动学 (FK) 人物骨骼与生物力学动作
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct Mat3 {
+    // 行向量存 3 个正交基轴 (x_axis, y_axis, z_axis)，均为世界空间列向量
+    c0: Vec3,
+    c1: Vec3,
+    c2: Vec3,
+}
+
+impl Mat3 {
+    #[allow(dead_code)]
+    const IDENTITY: Self = Self {
+        c0: Vec3::X,
+        c1: Vec3::Y,
+        c2: Vec3::Z,
+    };
+
+    /// 绕 Y 轴偏航（局部 +X 对应 (cos yaw, 0, sin yaw)）。
+    fn from_yaw(yaw: f32) -> Self {
+        let (s, c) = yaw.sin_cos();
+        Self {
+            c0: Vec3::new(c, 0.0, s),
+            c1: Vec3::Y,
+            c2: Vec3::new(-s, 0.0, c),
+        }
+    }
+
+    /// 绕局部 X 轴翻滚（侧扑倒地）。
+    fn rot_x(a: f32) -> Self {
+        let (s, c) = a.sin_cos();
+        Self {
+            c0: Vec3::X,
+            c1: Vec3::new(0.0, c, s),
+            c2: Vec3::new(0.0, -s, c),
+        }
+    }
+
+    /// 绕局部 Y 轴扭转（肩/髋反扭转）。
+    fn rot_y(a: f32) -> Self {
+        let (s, c) = a.sin_cos();
+        Self {
+            c0: Vec3::new(c, 0.0, -s),
+            c1: Vec3::Y,
+            c2: Vec3::new(s, 0.0, c),
+        }
+    }
+
+    /// 绕局部 Z 轴俯仰（正值 = 身体前倾 / 四肢前摆，负值 = 后仰 / 屈膝向后）。
+    fn rot_z(a: f32) -> Self {
+        let (s, c) = a.sin_cos();
+        Self {
+            c0: Vec3::new(c, s, 0.0),
+            c1: Vec3::new(-s, c, 0.0),
+            c2: Vec3::Z,
+        }
+    }
+
+    #[inline]
+    fn mul_vec(self, v: Vec3) -> Vec3 {
+        self.c0.scale(v.x).add(self.c1.scale(v.y)).add(self.c2.scale(v.z))
+    }
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            c0: self.mul_vec(rhs.c0),
+            c1: self.mul_vec(rhs.c1),
+            c2: self.mul_vec(rhs.c2),
+        }
+    }
+}
+
+/// 沿骨骼方向绘制带 6 面准确法线的 3D 有向长方体（中心点 + 尺寸 + 旋转基）。
+fn add_oriented_box(out: &mut MeshBuf<ColVert>, center: Vec3, size: Vec3, basis: Mat3, col: [f32; 3]) {
+    let hx = size.x * 0.5;
+    let hy = size.y * 0.5;
+    let hz = size.z * 0.5;
+    let pt = |x: f32, y: f32, z: f32| -> [f32; 3] {
+        let w = center.add(basis.mul_vec(Vec3::new(x, y, z)));
+        [w.x, w.y, w.z]
+    };
+    let n = |x: f32, y: f32, z: f32| -> [f32; 3] {
+        let w = basis.mul_vec(Vec3::new(x, y, z));
+        [w.x, w.y, w.z]
+    };
+    let p000 = pt(-hx, -hy, -hz);
+    let p100 = pt(hx, -hy, -hz);
+    let p101 = pt(hx, -hy, hz);
+    let p001 = pt(-hx, -hy, hz);
+    let p010 = pt(-hx, hy, -hz);
+    let p110 = pt(hx, hy, -hz);
+    let p111 = pt(hx, hy, hz);
+    let p011 = pt(-hx, hy, hz);
+
+    let v = |p: [f32; 3], nr: [f32; 3]| ColVert { pos: p, norm: nr, col };
+    let nt = n(0.0, 1.0, 0.0);
+    let nb = n(0.0, -1.0, 0.0);
+    let nf = n(1.0, 0.0, 0.0);
+    let nk = n(-1.0, 0.0, 0.0);
+    let nl = n(0.0, 0.0, -1.0);
+    let nr = n(0.0, 0.0, 1.0);
+
+    out.push_quad(v(p010, nt), v(p110, nt), v(p111, nt), v(p011, nt));
+    out.push_quad(v(p001, nb), v(p101, nb), v(p100, nb), v(p000, nb));
+    out.push_quad(v(p100, nf), v(p101, nf), v(p111, nf), v(p110, nf));
+    out.push_quad(v(p001, nk), v(p000, nk), v(p010, nk), v(p011, nk));
+    out.push_quad(v(p000, nl), v(p100, nl), v(p110, nl), v(p010, nl));
+    out.push_quad(v(p101, nr), v(p001, nr), v(p011, nr), v(p111, nr));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_player_mesh(
+    out: &mut MeshBuf<ColVert>,
+    pos: Vec3,
+    facing: f32,
+    kit: &Kit,
+    skin: [f32; 3],
+    hair: [f32; 3],
+    action: PlayerAction,
+    action_timer: f32,
+    anim_phase: f32,
+    anim_speed: f32,
+    dive_dir: f32,
+    lat_ratio: f32,
+    lean_pitch: f32,
+    lean_roll: f32,
+    shot_windup_frac: f32,
+    trap_high: bool,
+    dribble_kick_timer: f32,
+    is_ref: bool,
+    is_gk: bool,
+) {
+    let run_f = (anim_speed / 6.0).clamp(0.0, 1.25);
+    let s = anim_phase.sin();
+    let c = anim_phase.cos();
+
+    // 骨骼标准尺寸（总身高 ~1.84m）
+    const HIP_Y: f32 = 0.90;
+    const HIP_HALF_Z: f32 = 0.125;
+    const THIGH_LEN: f32 = 0.41;
+    const SHIN_LEN: f32 = 0.41;
+    const TORSO_LEN: f32 = 0.50;
+    const SHOULDER_HALF_Z: f32 = 0.27;
+    const UPPER_ARM_LEN: f32 = 0.28;
+    const FOREARM_LEN: f32 = 0.27;
+
+    // 生物力学关节角（局部 X=前后, Y=竖直, Z=左右）
+    // rot_z(正) 让向下(-Y)的肢体向前(+X)甩动；rot_z(负) 让向下(-Y)的肢体向后(-X)弯折
+    // rot_z(正) 让向上(+Y)的躯干向后(-X)仰，rot_z(负) 让躯干向前(+X)倾
+    #[allow(unused_assignments)]
+    let (mut pelvis_y, mut body_pitch, mut body_roll, mut hip_yaw, mut spine_yaw, mut spine_pitch, mut head_pitch) =
+        (HIP_Y, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    #[allow(unused_assignments)]
+    let (mut hip_l, mut knee_l, mut ankle_l, mut hip_r, mut knee_r, mut ankle_r) =
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    #[allow(unused_assignments)]
+    let (mut sh_l_pitch, mut sh_l_roll, mut elb_l, mut sh_r_pitch, mut sh_r_roll, mut elb_r) =
+        (0.0f32, 0.08f32, 0.22f32, 0.0f32, -0.08f32, 0.22f32);
+
+    match action {
+        PlayerAction::GkDiving => {
+            // 修复客队门将 (facing = PI) 扑救方向反转，并拆解为起跳→滞空舒展→落地缓冲三段动作
+            let local_dive = if facing.cos() >= 0.0 {
+                dive_dir
+            } else {
+                -dive_dir
+            };
+            let t = (1.0 - (action_timer / 0.68).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let (roll_mag, arm_pitch, arm_spread, elb, py, hl, hr, kl, kr) = if t < 0.22 {
+                let u = t / 0.22;
+                (
+                    0.25 + u * 1.17,
+                    1.1 + u * 1.75,
+                    0.32 - u * 0.20,
+                    0.65 - u * 0.55,
+                    0.74 - u * 0.24,
+                    0.42 - u * 0.16,
+                    -0.18 - u * 0.10,
+                    0.68 - u * 0.45,
+                    0.25 + u * 0.15,
+                )
+            } else if t < 0.72 {
+                let u = (t - 0.22) / 0.50;
+                (
+                    1.44,
+                    2.95,
+                    0.10,
+                    0.08,
+                    0.46 + (u * PI).sin() * 0.22,
+                    0.26,
+                    -0.28,
+                    0.18,
+                    0.48,
+                )
+            } else {
+                let u = (t - 0.72) / 0.28;
+                (
+                    1.44 - u * 0.39,
+                    2.95 - u * 1.60,
+                    0.10 + u * 0.18,
+                    0.08 + u * 1.07,
+                    0.46 - u * 0.10,
+                    0.26 + u * 0.18,
+                    -0.28 + u * 0.34,
+                    0.18 + u * 0.67,
+                    0.48 + u * 0.37,
+                )
+            };
+            pelvis_y = py;
+            body_roll = local_dive * roll_mag;
+            body_pitch = -0.10;
+            sh_l_pitch = arm_pitch;
+            sh_r_pitch = arm_pitch;
+            sh_l_roll = arm_spread;
+            sh_r_roll = -arm_spread;
+            elb_l = elb;
+            elb_r = elb;
+            hip_l = hl;
+            hip_r = hr;
+            knee_l = kl;
+            knee_r = kr;
+        }
+        PlayerAction::GkDiveRecover => {
+            // 扑救倒地缓冲 → 滚膝护球撑起 → 平滑站立过渡到 GkHolding
+            let local_dive = if facing.cos() >= 0.0 {
+                dive_dir
+            } else {
+                -dive_dir
+            };
+            let u = (1.0 - (action_timer / GK_DIVE_RECOVER_DUR).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let smooth = |x: f32| {
+                let t = x.clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let roll_mag;
+            if u < 0.34 {
+                let t = smooth(u / 0.34);
+                pelvis_y = lerp(0.46, 0.33, t);
+                roll_mag = lerp(1.44, 1.38, t);
+                body_pitch = lerp(-0.10, -0.16, t);
+                spine_pitch = lerp(0.0, -0.20, t);
+                head_pitch = lerp(0.0, 0.24, t);
+                sh_l_pitch = lerp(2.65, 0.92, t);
+                sh_r_pitch = lerp(2.65, 0.92, t);
+                sh_l_roll = lerp(0.10, -0.18, t);
+                sh_r_roll = lerp(-0.10, 0.18, t);
+                elb_l = lerp(0.18, 1.38, t);
+                elb_r = lerp(0.18, 1.38, t);
+                hip_l = lerp(0.26, 0.52, t);
+                hip_r = lerp(-0.28, 0.18, t);
+                knee_l = lerp(0.22, 1.05, t);
+                knee_r = lerp(0.48, 0.92, t);
+                ankle_l = 0.0;
+                ankle_r = 0.0;
+            } else if u < 0.68 {
+                let t = smooth((u - 0.34) / 0.34);
+                pelvis_y = lerp(0.33, 0.56, t);
+                roll_mag = lerp(1.38, 0.28, t);
+                body_pitch = lerp(-0.16, -0.68, t);
+                spine_pitch = lerp(-0.20, -0.10, t);
+                head_pitch = lerp(0.24, 0.18, t);
+                sh_l_pitch = lerp(0.92, 0.82, t);
+                sh_r_pitch = lerp(0.92, 0.82, t);
+                sh_l_roll = -0.18;
+                sh_r_roll = 0.18;
+                elb_l = 1.38;
+                elb_r = 1.38;
+                hip_l = lerp(0.52, 1.12, t);
+                hip_r = lerp(0.18, 0.16, t);
+                knee_l = lerp(1.05, 1.46, t);
+                knee_r = lerp(0.92, 1.54, t);
+                ankle_l = lerp(0.0, 0.32, t);
+                ankle_r = lerp(0.0, -0.40, t);
+            } else {
+                let t = smooth((u - 0.68) / 0.32);
+                pelvis_y = lerp(0.56, HIP_Y - 0.03, t);
+                roll_mag = lerp(0.28, 0.0, t);
+                body_pitch = lerp(-0.68, -0.08, t);
+                spine_pitch = lerp(-0.10, 0.0, t);
+                head_pitch = lerp(0.18, 0.0, t);
+                sh_l_pitch = lerp(0.82, 0.56, t);
+                sh_r_pitch = lerp(0.82, 0.56, t);
+                sh_l_roll = -0.18;
+                sh_r_roll = 0.18;
+                elb_l = 1.38;
+                elb_r = 1.38;
+                hip_l = lerp(1.12, 0.08, t);
+                hip_r = lerp(0.16, 0.08, t);
+                knee_l = lerp(1.46, 0.18, t);
+                knee_r = lerp(1.54, 0.18, t);
+                ankle_l = lerp(0.32, 0.0, t);
+                ankle_r = lerp(-0.40, 0.0, t);
+            }
+            body_roll = local_dive * roll_mag;
+        }
+        PlayerAction::Sliding => {
+            pelvis_y = 0.34;
+            body_pitch = 1.08; // 后仰贴地滑铲
+            spine_pitch = -0.32;
+            head_pitch = -0.45;
+            hip_l = 1.28;
+            knee_l = 0.08;
+            ankle_l = -0.35;
+            hip_r = 0.35;
+            knee_r = 1.55;
+            sh_l_pitch = -0.65;
+            sh_r_pitch = -0.35;
+            sh_l_roll = 0.55;
+            sh_r_roll = -0.55;
+            elb_l = 0.45;
+            elb_r = 0.72;
+        }
+        PlayerAction::Trapping => {
+            // 停球缓冲：高空胸部挺胸卸力 / 脚背与大腿抬腿缓冲卸球
+            let t = (1.0 - (action_timer / 0.32).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let cush = (1.0 - t).clamp(0.0, 1.0);
+            if trap_high {
+                pelvis_y = HIP_Y - 0.10 * cush;
+                body_pitch = 0.26 * cush - 0.06;
+                head_pitch = -0.18 * cush;
+                hip_l = 0.34 * cush;
+                knee_l = 0.62 * cush + 0.16;
+                hip_r = 0.26 * cush;
+                knee_r = 0.54 * cush + 0.16;
+                sh_l_pitch = 0.25 * cush;
+                sh_r_pitch = 0.25 * cush;
+                sh_l_roll = 0.72 * cush + 0.14;
+                sh_r_roll = -(0.72 * cush + 0.14);
+                elb_l = 0.65;
+                elb_r = 0.65;
+            } else {
+                pelvis_y = HIP_Y - 0.07 * cush;
+                body_pitch = 0.12 * cush - 0.06;
+                hip_yaw = -0.18 * cush;
+                spine_yaw = 0.24 * cush;
+                hip_l = 0.22 * cush;
+                knee_l = 0.46 * cush + 0.16;
+                hip_r = 0.74 * cush + 0.06;
+                knee_r = 0.82 * cush + 0.18;
+                ankle_r = 0.28 * cush;
+                sh_l_pitch = 0.42 * cush;
+                sh_r_pitch = -0.25 * cush;
+                sh_l_roll = 0.58 * cush + 0.14;
+                sh_r_roll = -(0.52 * cush + 0.14);
+                elb_l = 0.58;
+                elb_r = 0.68;
+            }
+        }
+        PlayerAction::ShotWindup => {
+            if shot_windup_frac < 0.76 {
+                // 蓄力后摆拉弓：支撑脚踏实，击球腿大幅向后折叠蓄力，双臂展开维持扭转平衡
+                let w = (shot_windup_frac / 0.76).clamp(0.0, 1.0);
+                pelvis_y = HIP_Y - 0.06 * w;
+                body_pitch = -0.10 - 0.08 * w;
+                hip_yaw = -0.24 * w;
+                spine_yaw = 0.52 * w;
+                head_pitch = 0.16 * w;
+                hip_l = 0.24 * w;
+                knee_l = 0.36 * w;
+                ankle_l = -0.12 * w;
+                hip_r = -0.98 * w;
+                knee_r = 1.52 * w;
+                ankle_r = -0.40 * w;
+                sh_l_pitch = 0.88 * w;
+                sh_l_roll = 0.82 * w;
+                elb_l = 0.42;
+                sh_r_pitch = -0.52 * w;
+                sh_r_roll = -0.32 * w;
+                elb_r = 0.88;
+                if run_f > 0.2 {
+                    let rf = run_f.min(1.0);
+                    body_pitch -= 0.08 * rf;
+                    pelvis_y += c.abs() * 0.025 * rf;
+                    hip_l += (1.0 - w * 0.65) * s * 0.42 * rf;
+                }
+            } else {
+                // 爆发下压鞭腿至击球点
+                let u = ((shot_windup_frac - 0.76) / 0.24).clamp(0.0, 1.0);
+                pelvis_y = HIP_Y - 0.06 + 0.03 * u;
+                body_pitch = -0.18 + 0.04 * u;
+                hip_yaw = -0.24 + 0.34 * u;
+                spine_yaw = 0.52 - 0.47 * u;
+                head_pitch = 0.16;
+                hip_l = 0.24 - 0.34 * u;
+                knee_l = 0.36 - 0.10 * u;
+                ankle_l = -0.12 + 0.20 * u;
+                hip_r = -0.98 + 1.18 * u;
+                knee_r = 1.52 - 1.24 * u;
+                ankle_r = -0.40 + 0.08 * u;
+                sh_l_pitch = 0.88 + 0.04 * u;
+                sh_l_roll = 0.82 - 0.10 * u;
+                elb_l = 0.42 + 0.10 * u;
+                sh_r_pitch = -0.52 + 0.12 * u;
+                sh_r_roll = -0.32;
+                elb_r = 0.88 - 0.14 * u;
+            }
+        }
+        PlayerAction::Kicking => {
+            // 击球后高随摆与躯干反向释放
+            let t = (1.0 - (action_timer / 0.38).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let follow = (t * PI * 0.92).sin();
+            pelvis_y = HIP_Y - 0.03 + follow * 0.04;
+            body_pitch = -0.14 + follow * 0.30;
+            hip_yaw = 0.10 + follow * 0.28;
+            spine_yaw = 0.05 - follow * 0.48;
+            hip_l = -0.18 - follow * 0.14;
+            knee_l = 0.26;
+            ankle_l = 0.08;
+            hip_r = 0.22 + follow * 1.18;
+            knee_r = (0.28 * (1.0 - follow) + 0.06).max(0.06);
+            ankle_r = -0.32;
+            sh_l_pitch = 0.92;
+            sh_l_roll = 0.72;
+            elb_l = 0.52;
+            sh_r_pitch = -0.40 - follow * 0.25;
+            sh_r_roll = -0.36;
+            elb_r = 0.74;
+            let rf = run_f.min(1.0);
+            body_pitch -= 0.10 * rf;
+            if t > 0.52 && run_f > 0.2 {
+                let blend = ((t - 0.52) / 0.48).clamp(0.0, 1.0) * rf;
+                let str_hl = s * 0.72;
+                let str_hr = -s * 0.72;
+                let str_kl = ((-s).max(0.0) * 1.15 + 0.16).min(1.45);
+                let str_kr = (s.max(0.0) * 1.15 + 0.16).min(1.45);
+                hip_l += (str_hl - hip_l) * blend;
+                hip_r += (str_hr - hip_r) * blend;
+                knee_l += (str_kl - knee_l) * blend;
+                knee_r += (str_kr - knee_r) * blend;
+            }
+        }
+        PlayerAction::Jumping => {
+            if is_gk {
+                // 门将高空摘球起跳：双臂笔直高举过头，提膝护体
+                pelvis_y = HIP_Y + 0.44;
+                body_pitch = -0.14;
+                spine_pitch = -0.10;
+                hip_l = 0.75;
+                knee_l = 1.25;
+                hip_r = -0.12;
+                knee_r = 0.35;
+                sh_l_pitch = 2.82;
+                sh_r_pitch = 2.82;
+                sh_l_roll = 0.14;
+                sh_r_roll = -0.14;
+                elb_l = 0.16;
+                elb_r = 0.16;
+            } else {
+                pelvis_y = HIP_Y + 0.44;
+                body_pitch = -0.24;
+                spine_pitch = -0.20;
+                hip_l = 0.42;
+                knee_l = 1.05;
+                hip_r = -0.22;
+                knee_r = 0.92;
+                sh_l_pitch = 0.55;
+                sh_r_pitch = 0.55;
+                sh_l_roll = 0.62;
+                sh_r_roll = -0.62;
+                elb_l = 0.72;
+                elb_r = 0.72;
+            }
+        }
+        PlayerAction::Celebrating => {
+            pelvis_y = HIP_Y + c.abs() * 0.10;
+            body_pitch = 0.12;
+            hip_l = s * 0.68;
+            hip_r = -s * 0.68;
+            knee_l = ((-s).max(0.0) * 1.25 + 0.18).min(1.55);
+            knee_r = (s.max(0.0) * 1.25 + 0.18).min(1.55);
+            sh_l_pitch = 2.15 + s * 0.25;
+            sh_r_pitch = 2.15 - s * 0.25;
+            sh_l_roll = 0.35;
+            sh_r_roll = -0.35;
+            elb_l = 0.38;
+            elb_r = 0.38;
+        }
+        PlayerAction::GkPickup => {
+            // 门将蹲地/单膝跪地双手兜球并平滑起身抱至胸前
+            let u = (1.0 - (action_timer / 0.58).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let (crouch, scoop) = if u < 0.18 {
+                let d = u / 0.18;
+                (0.45 + 0.55 * (d * d * (3.0 - 2.0 * d)), 0.25 * d)
+            } else if u < 0.44 {
+                (1.0, 0.25 + 0.75 * ((u - 0.18) / 0.26))
+            } else {
+                let r = ((u - 0.44) / 0.56).clamp(0.0, 1.0);
+                let sr = r * r * (3.0 - 2.0 * r);
+                (1.0 - sr, 1.0)
+            };
+            pelvis_y = HIP_Y - 0.03 - 0.40 * crouch;
+            body_pitch = -0.08 - 0.74 * crouch;
+            head_pitch = 0.22 * crouch;
+            hip_l = 0.08 + 1.10 * crouch;
+            knee_l = 0.18 + 1.34 * crouch;
+            ankle_l = 0.34 * crouch;
+            hip_r = 0.08 + 0.04 * crouch;
+            knee_r = 0.18 + 1.54 * crouch;
+            ankle_r = -0.45 * crouch;
+            sh_l_pitch = 0.56 + 0.32 * crouch;
+            sh_r_pitch = 0.56 + 0.32 * crouch;
+            sh_l_roll = -0.18 - 0.04 * crouch;
+            sh_r_roll = 0.18 + 0.04 * crouch;
+            let scoop_elb = 0.22 + 0.34 * scoop;
+            elb_l = 1.38 * (1.0 - crouch) + scoop_elb * crouch;
+            elb_r = 1.38 * (1.0 - crouch) + scoop_elb * crouch;
+        }
+        PlayerAction::GkHolding => {
+            // 接球缓冲收胸 + 抱球迈步护球走动
+            let absorb = (action_timer / 0.36).clamp(0.0, 1.0);
+            let wf = (anim_speed / 2.2).clamp(0.0, 1.0);
+            pelvis_y = HIP_Y - 0.03 - absorb * 0.07 + c.abs() * 0.035 * wf + s * 0.012 * (1.0 - wf);
+            body_pitch = -0.08 - absorb * 0.08;
+            hip_yaw = s * 0.08 * wf;
+            spine_yaw = -s * 0.08 * wf;
+            hip_l = 0.08 + s * 0.45 * wf;
+            hip_r = 0.08 - s * 0.45 * wf;
+            knee_l = 0.18 + absorb * 0.24 + (-s).max(0.0) * 0.65 * wf;
+            knee_r = 0.18 + absorb * 0.24 + s.max(0.0) * 0.65 * wf;
+            ankle_l = -hip_l * 0.2 + knee_l * 0.2;
+            ankle_r = -hip_r * 0.2 + knee_r * 0.2;
+            sh_l_pitch = 0.56 + absorb * 0.68;
+            sh_r_pitch = 0.56 + absorb * 0.68;
+            sh_l_roll = -0.18;
+            sh_r_roll = 0.18;
+            elb_l = 1.38 - absorb * 0.75;
+            elb_r = 1.38 - absorb * 0.75;
+        }
+        PlayerAction::GkThrowing => {
+            // 门将手抛球：蓄力转身引臂 → 向前甩臂出手 → 跨步随摆
+            let t = (1.0 - (action_timer / 0.46).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            pelvis_y = HIP_Y - 0.05;
+            body_pitch = -0.10 - t * 0.18;
+            spine_yaw = 0.48 - t * 0.92;
+            hip_l = 0.45 * t;
+            knee_l = 0.42;
+            hip_r = -0.35 * t;
+            knee_r = 0.35;
+            sh_r_pitch = -0.95 + t * 2.85;
+            sh_r_roll = -0.35;
+            elb_r = 0.65 - t * 0.42;
+            sh_l_pitch = 0.75 - t * 0.85;
+            sh_l_roll = 0.45;
+            elb_l = 0.55;
+        }
+        PlayerAction::ThrowInHold => {
+            // 界外球双手举球过头蓄势：错步站稳，躯干微后仰
+            pelvis_y = HIP_Y - 0.03;
+            body_pitch = 0.14;
+            head_pitch = -0.06;
+            hip_l = 0.28;
+            knee_l = 0.36;
+            hip_r = -0.22;
+            knee_r = 0.26;
+            sh_l_pitch = 2.62;
+            sh_r_pitch = 2.62;
+            sh_l_roll = -0.18;
+            sh_r_roll = 0.18;
+            elb_l = 0.72;
+            elb_r = 0.72;
+        }
+        PlayerAction::ThrowInRelease => {
+            // 界外球双手过顶鞭甩出手随摆
+            let t = (1.0 - (action_timer / 0.36).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            pelvis_y = HIP_Y - 0.04;
+            body_pitch = 0.20 - t * 0.48;
+            hip_l = 0.36;
+            knee_l = 0.48;
+            hip_r = -0.32 - t * 0.15;
+            knee_r = 0.30 + t * 0.22;
+            sh_l_pitch = 2.80 - t * 1.95;
+            sh_r_pitch = 2.80 - t * 1.95;
+            sh_l_roll = -0.18;
+            sh_r_roll = 0.18;
+            elb_l = 0.65 - t * 0.40;
+            elb_r = 0.65 - t * 0.40;
+        }
+        PlayerAction::Stumbled => {
+            pelvis_y = HIP_Y - 0.16;
+            body_pitch = -0.58;
+            hip_l = 0.55;
+            knee_l = 0.72;
+            hip_r = -0.35;
+            knee_r = 0.68;
+            sh_l_pitch = 0.95;
+            sh_r_pitch = 0.45;
+            sh_l_roll = 0.48;
+            sh_r_roll = -0.48;
+            elb_l = 0.42;
+            elb_r = 0.62;
+        }
+        PlayerAction::Feint => {
+            pelvis_y = HIP_Y - 0.06;
+            body_pitch = -0.22;
+            hip_yaw = s * 0.24;
+            hip_l = 0.35 + s * 0.25;
+            knee_l = 0.55;
+            hip_r = 0.35 - s * 0.25;
+            knee_r = 0.55;
+            sh_l_pitch = -0.25;
+            sh_r_pitch = 0.35;
+            sh_l_roll = 0.42;
+            sh_r_roll = -0.42;
+            elb_l = 0.85;
+            elb_r = 0.85;
+        }
+        _ => {
+            if is_gk && run_f < 0.06 {
+                // 门将警觉半蹲待机姿态：脚尖微弹性起伏，双臂前抬准备扑救
+                pelvis_y = HIP_Y - 0.09 + s.abs() * 0.032;
+                body_pitch = -0.22;
+                head_pitch = 0.16;
+                hip_l = 0.32 + s * 0.05;
+                hip_r = 0.32 - s * 0.05;
+                knee_l = 0.56 + s * 0.06;
+                knee_r = 0.56 - s * 0.06;
+                ankle_l = -0.24;
+                ankle_r = -0.24;
+                sh_l_pitch = 0.62 + s * 0.08;
+                sh_r_pitch = 0.62 - s * 0.08;
+                sh_l_roll = 0.34;
+                sh_r_roll = -0.34;
+                elb_l = 1.05 + c * 0.09;
+                elb_r = 1.05 - c * 0.09;
+            } else if is_gk && lat_ratio.abs() > 0.45 {
+                // 门将侧滑步横移守门：压低重心、敏捷屈膝、双手高抬护角
+                let sf = (anim_speed / 4.2).clamp(0.25, 1.15);
+                pelvis_y = HIP_Y - 0.11 + c.abs() * 0.055 * sf;
+                body_pitch = -0.24;
+                body_roll = -lat_ratio.signum() * 0.12 * sf + lean_roll * 0.55;
+                head_pitch = 0.16;
+                hip_yaw = s * 0.14 * sf;
+                spine_yaw = -s * 0.10 * sf;
+                hip_l = 0.34 + s * 0.42 * sf;
+                hip_r = 0.34 - s * 0.42 * sf;
+                knee_l = 0.54 + (-s).max(0.0) * 0.65 * sf;
+                knee_r = 0.54 + s.max(0.0) * 0.65 * sf;
+                ankle_l = -0.18;
+                ankle_r = -0.18;
+                sh_l_pitch = 0.78 - s * 0.18 * sf;
+                sh_r_pitch = 0.78 + s * 0.18 * sf;
+                sh_l_roll = 0.38;
+                sh_r_roll = -0.38;
+                elb_l = 1.08;
+                elb_r = 1.08;
+            } else if run_f < 0.08 {
+                // 站立待机：微屈膝放松 + 轻微呼吸起伏
+                pelvis_y = HIP_Y - 0.015 + s * 0.012;
+                body_pitch = -0.05;
+                hip_l = 0.08;
+                hip_r = 0.08;
+                knee_l = 0.16;
+                knee_r = 0.16;
+                ankle_l = -0.08;
+                ankle_r = -0.08;
+                sh_l_pitch = 0.06;
+                sh_r_pitch = -0.06;
+                sh_l_roll = 0.14;
+                sh_r_roll = -0.14;
+                elb_l = 0.32;
+                elb_r = 0.32;
+            } else {
+                // 生物力学慢跑 → 全速冲刺步态
+                let rf = run_f.min(1.18);
+                pelvis_y = HIP_Y - 0.04 * rf + c.abs() * 0.078 * rf;
+                body_pitch = -(0.10 + 0.28 * rf); // 冲刺前倾
+                hip_yaw = s * 0.16 * rf;
+                spine_yaw = -s * 0.24 * rf; // 躯干与髋部反向扭转
+                head_pitch = 0.08 + 0.18 * rf; // 头部抬头看球
+
+                // 髋关节大幅前后摆动 + 膝关节非对称后折（前摆回收达最高点，蹬地接近伸直）
+                let swing = 0.50 + 0.48 * rf;
+                hip_l = s * swing;
+                hip_r = -s * swing;
+                let rec_l = (-s).max(0.0);
+                let rec_r = s.max(0.0);
+                knee_l = (0.20 + rec_l * (0.95 + 0.55 * rf) + (0.25 * c.max(0.0) * rf)).min(1.68);
+                knee_r = (0.20 + rec_r * (0.95 + 0.55 * rf) + (0.25 * (-c).max(0.0) * rf)).min(1.68);
+                ankle_l = -hip_l * 0.25 + knee_l * 0.32;
+                ankle_r = -hip_r * 0.25 + knee_r * 0.32;
+
+                // 双臂与腿反向摆动并保持屈肘（门将出击时双手更张开准备拦截）
+                let arm_sw = 0.48 + 0.52 * rf;
+                sh_l_pitch = if is_gk { 0.45 - s * arm_sw * 0.65 } else { -s * arm_sw };
+                sh_r_pitch = if is_gk { 0.45 + s * arm_sw * 0.65 } else { s * arm_sw };
+                sh_l_roll = if is_gk { 0.28 } else { 0.14 + 0.08 * rf };
+                sh_r_roll = if is_gk { -0.28 } else { -(0.14 + 0.08 * rf) };
+                elb_l = if is_gk { 0.96 } else { 0.78 + (-s).max(0.0) * 0.58 * rf };
+                elb_r = if is_gk { 0.96 } else { 0.78 + s.max(0.0) * 0.58 * rf };
+
+                // 惯性前倾/急停后仰/转弯向心压弯叠加
+                body_pitch += lean_pitch;
+                body_roll += lean_roll;
+                if lean_pitch > 0.08 && run_f > 0.12 {
+                    let brake_f = ((lean_pitch - 0.08) / 0.22).clamp(0.0, 1.0);
+                    pelvis_y -= 0.065 * brake_f;
+                    knee_l += 0.24 * brake_f;
+                    knee_r += 0.24 * brake_f;
+                    sh_l_roll += 0.18 * brake_f;
+                    sh_r_roll -= 0.18 * brake_f;
+                }
+                if !is_gk && dribble_kick_timer > 0.0 {
+                    // 离散带球脚背轻挑/拨球踢击动作
+                    let kt = (1.0 - (dribble_kick_timer / 0.16).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let flick = (kt * PI).sin();
+                    hip_r = hip_r * (1.0 - 0.65 * flick) + 0.82 * flick;
+                    knee_r = knee_r * (1.0 - 0.60 * flick) + 0.34 * flick;
+                    ankle_r = ankle_r * (1.0 - 0.50 * flick) - 0.25 * flick;
+                    spine_yaw -= 0.18 * flick;
+                }
+            }
+        }
+    }
+
+    let shirt_main = kit.primary;
+    let shirt_acc = match kit.pattern {
+        KitPattern::Solid => kit.primary,
+        _ => kit.secondary,
+    };
+    let shorts = kit.shorts;
+    let socks = kit.socks;
+    let boot = [0.09, 0.09, 0.11];
+    let sleeve_col = if matches!(kit.pattern, KitPattern::Sleeves) {
+        shirt_acc
+    } else {
+        shirt_main
+    };
+
+    // --- 根节点（骨盆）变换 ---
+    let root_pos = Vec3::new(pos.x, (pos.y + pelvis_y).max(0.24), pos.z);
+    let root_rot = Mat3::from_yaw(facing)
+        .mul(Mat3::rot_x(body_roll))
+        .mul(Mat3::rot_y(hip_yaw));
+
+    // 1. 骨盆/球裤
+    add_oriented_box(out, root_pos, Vec3::new(0.25, 0.22, 0.40), root_rot, shorts);
+
+    // --- 脊柱/胸腔变换 ---
+    let spine_rot = root_rot
+        .mul(Mat3::rot_y(spine_yaw))
+        .mul(Mat3::rot_z(body_pitch + spine_pitch));
+    let torso_center = root_pos.add(spine_rot.mul_vec(Vec3::new(0.0, 0.10 + TORSO_LEN * 0.5, 0.0)));
+    // 2. 躯干球衣
+    add_oriented_box(out, torso_center, Vec3::new(0.26, TORSO_LEN, 0.44), spine_rot, shirt_main);
+    // 3. 球衣装饰条纹/胸带
+    if kit.pattern != KitPattern::Solid || is_ref {
+        let band_c = torso_center.add(spine_rot.mul_vec(Vec3::new(0.0, 0.05, 0.0)));
+        add_oriented_box(out, band_c, Vec3::new(0.275, 0.17, 0.455), spine_rot, shirt_acc);
+    }
+
+    // --- 颈部/头部/发型 ---
+    let neck_pos = root_pos.add(spine_rot.mul_vec(Vec3::new(0.0, 0.12 + TORSO_LEN, 0.0)));
+    let head_rot = spine_rot.mul(Mat3::rot_z(head_pitch));
+    let head_center = neck_pos.add(head_rot.mul_vec(Vec3::new(0.0, 0.15, 0.0)));
+    // 4. 头部
+    add_oriented_box(out, head_center, Vec3::new(0.23, 0.25, 0.22), head_rot, skin);
+    // 5. 发型
+    let hair_center = head_center.add(head_rot.mul_vec(Vec3::new(-0.015, 0.10, 0.0)));
+    add_oriented_box(out, hair_center, Vec3::new(0.245, 0.11, 0.24), head_rot, hair);
+
+    // --- 双臂（肩 -> 上臂袖子 -> 肘 -> 前臂皮肤） ---
+    for &(side, sp, sr, elb) in &[
+        (-1.0f32, sh_l_pitch, sh_l_roll, elb_l),
+        (1.0f32, sh_r_pitch, sh_r_roll, elb_r),
+    ] {
+        let sh_pos = root_pos.add(spine_rot.mul_vec(Vec3::new(0.0, 0.04 + TORSO_LEN, side * SHOULDER_HALF_Z)));
+        let uarm_rot = spine_rot.mul(Mat3::rot_x(sr)).mul(Mat3::rot_z(sp));
+        let uarm_c = sh_pos.add(uarm_rot.mul_vec(Vec3::new(0.0, -UPPER_ARM_LEN * 0.5, 0.0)));
+        // 6/7. 上臂袖子
+        add_oriented_box(out, uarm_c, Vec3::new(0.135, UPPER_ARM_LEN, 0.135), uarm_rot, sleeve_col);
+
+        let elb_pos = sh_pos.add(uarm_rot.mul_vec(Vec3::new(0.0, -UPPER_ARM_LEN, 0.0)));
+        let farm_rot = uarm_rot.mul(Mat3::rot_z(elb));
+        let farm_c = elb_pos.add(farm_rot.mul_vec(Vec3::new(0.0, -FOREARM_LEN * 0.5, 0.0)));
+        // 8/9. 前臂与手
+        add_oriented_box(out, farm_c, Vec3::new(0.108, FOREARM_LEN, 0.108), farm_rot, skin);
+        // 门将白色手套
+        if is_gk {
+            let glove_c = elb_pos.add(farm_rot.mul_vec(Vec3::new(0.0, -FOREARM_LEN - 0.03, 0.0)));
+            add_oriented_box(out, glove_c, Vec3::new(0.132, 0.12, 0.132), farm_rot, [0.95, 0.97, 0.99]);
+        }
+    }
+
+    // --- 双腿（髋 -> 短裤大腿 -> 大腿皮肤/膝盖 -> 小腿球袜 -> 踝 -> 球鞋） ---
+    for &(side, hip_a, knee_a, ank_a) in &[
+        (-1.0f32, hip_l, knee_l, ankle_l),
+        (1.0f32, hip_r, knee_r, ankle_r),
+    ] {
+        let hip_pos = root_pos.add(root_rot.mul_vec(Vec3::new(0.0, -0.04, side * HIP_HALF_Z)));
+        let thigh_rot = root_rot.mul(Mat3::rot_z(hip_a));
+        // 10/11. 上大腿（短裤裤管）
+        let shorts_c = hip_pos.add(thigh_rot.mul_vec(Vec3::new(0.0, -THIGH_LEN * 0.28, 0.0)));
+        add_oriented_box(out, shorts_c, Vec3::new(0.19, THIGH_LEN * 0.58, 0.19), thigh_rot, shorts);
+        // 12/13. 下大腿与膝盖（皮肤）
+        let knee_seg_c = hip_pos.add(thigh_rot.mul_vec(Vec3::new(0.0, -THIGH_LEN * 0.78, 0.0)));
+        add_oriented_box(out, knee_seg_c, Vec3::new(0.155, THIGH_LEN * 0.48, 0.155), thigh_rot, skin);
+
+        let knee_pos = hip_pos.add(thigh_rot.mul_vec(Vec3::new(0.0, -THIGH_LEN, 0.0)));
+        // knee_a >= 0 向后屈膝 => rot_z(-knee_a)
+        let shin_rot = thigh_rot.mul(Mat3::rot_z(-knee_a));
+        // 14/15. 小腿球袜
+        let shin_c = knee_pos.add(shin_rot.mul_vec(Vec3::new(0.0, -SHIN_LEN * 0.5, 0.0)));
+        add_oriented_box(out, shin_c, Vec3::new(0.135, SHIN_LEN, 0.135), shin_rot, socks);
+
+        let ankle_pos = knee_pos.add(shin_rot.mul_vec(Vec3::new(0.0, -SHIN_LEN, 0.0)));
+        let foot_rot = shin_rot.mul(Mat3::rot_z(ank_a));
+        // 16/17. 球鞋（鞋尖向前伸出）
+        let foot_c = ankle_pos.add(foot_rot.mul_vec(Vec3::new(0.075, -0.045, 0.0)));
+        add_oriented_box(out, foot_c, Vec3::new(0.26, 0.105, 0.13), foot_rot, boot);
+    }
+}
+
+fn add_box_col(out: &mut MeshBuf<ColVert>, center: Vec3, size: Vec3, yaw: f32, col: [f32; 3]) {
+    let hx = size.x * 0.5;
+    let hy = size.y * 0.5;
+    let hz = size.z * 0.5;
+    let (sy, cy) = yaw.sin_cos();
+    let rot = |x: f32, y: f32, z: f32| -> [f32; 3] {
+        [center.x + x * cy - z * sy, center.y + y, center.z + x * sy + z * cy]
+    };
+    let rotn = |x: f32, y: f32, z: f32| -> [f32; 3] {
+        [x * cy - z * sy, y, x * sy + z * cy]
+    };
+
+    let p000 = rot(-hx, -hy, -hz);
+    let p100 = rot(hx, -hy, -hz);
+    let p101 = rot(hx, -hy, hz);
+    let p001 = rot(-hx, -hy, hz);
+    let p010 = rot(-hx, hy, -hz);
+    let p110 = rot(hx, hy, -hz);
+    let p111 = rot(hx, hy, hz);
+    let p011 = rot(-hx, hy, hz);
+
+    let v = |p: [f32; 3], n: [f32; 3]| ColVert { pos: p, norm: n, col };
+    let n_top = [0.0, 1.0, 0.0];
+    let n_front = rotn(1.0, 0.0, 0.0);
+    let n_back = rotn(-1.0, 0.0, 0.0);
+    let n_left = rotn(0.0, 0.0, -1.0);
+    let n_right = rotn(0.0, 0.0, 1.0);
+
+    // 顶面 + 四侧面（底面紧贴地面无需绘制以省顶点）
+    out.push_quad(v(p010, n_top), v(p110, n_top), v(p111, n_top), v(p011, n_top));
+    out.push_quad(v(p100, n_front), v(p101, n_front), v(p111, n_front), v(p110, n_front));
+    out.push_quad(v(p001, n_back), v(p000, n_back), v(p010, n_back), v(p011, n_back));
+    out.push_quad(v(p000, n_left), v(p100, n_left), v(p110, n_left), v(p010, n_left));
+    out.push_quad(v(p101, n_right), v(p001, n_right), v(p011, n_right), v(p111, n_right));
+}
+
+fn append_goal_net(out: &mut MeshBuf<AlphaVert>, side: f32, ripple_pos: Vec3, ripple_amp: f32, ripple_t: f32) {
+    let gx = side * PITCH_HALF_X;
+    let bx = side * (PITCH_HALF_X + GOAL_DEPTH);
+    let net_col = [0.94, 0.96, 0.98, 0.42];
+    let seg_z = 12;
+    let seg_y = 6;
+    let displace = |x: f32, y: f32, z: f32| -> [f32; 3] {
+        if ripple_amp < 0.005 {
+            return [x, y, z];
+        }
+        let d = ((x - ripple_pos.x).powi(2) + (y - ripple_pos.y).powi(2) + (z - ripple_pos.z).powi(2)).sqrt();
+        let wave = (d * 2.2 - ripple_t * 16.0).sin() * (-d * 0.42).exp() * ripple_amp;
+        [x + side * wave * 0.55, y + wave * 0.14, z]
+    };
+
+    // 后网网格线（细条）
+    let thick = 0.032;
+    for iz in 0..=seg_z {
+        let z = -GOAL_HALF_Z + (iz as f32 / seg_z as f32) * GOAL_HALF_Z * 2.0;
+        let p0 = displace(bx, 0.0, z - thick);
+        let p1 = displace(bx, 0.0, z + thick);
+        let p2 = displace(bx, GOAL_HEIGHT, z + thick);
+        let p3 = displace(bx, GOAL_HEIGHT, z - thick);
+        out.push_quad(
+            AlphaVert { pos: p0, col: net_col },
+            AlphaVert { pos: p1, col: net_col },
+            AlphaVert { pos: p2, col: net_col },
+            AlphaVert { pos: p3, col: net_col },
+        );
+    }
+    for iy in 0..=seg_y {
+        let y = (iy as f32 / seg_y as f32) * GOAL_HEIGHT;
+        let p0 = displace(bx, y - thick, -GOAL_HALF_Z);
+        let p1 = displace(bx, y - thick, GOAL_HALF_Z);
+        let p2 = displace(bx, y + thick, GOAL_HALF_Z);
+        let p3 = displace(bx, y + thick, -GOAL_HALF_Z);
+        out.push_quad(
+            AlphaVert { pos: p0, col: net_col },
+            AlphaVert { pos: p1, col: net_col },
+            AlphaVert { pos: p2, col: net_col },
+            AlphaVert { pos: p3, col: net_col },
+        );
+    }
+    // 两侧网 + 顶网半透明底面
+    let sheen = [0.92, 0.96, 1.0, 0.13];
+    out.push_quad(
+        AlphaVert { pos: [gx, 0.0, -GOAL_HALF_Z], col: sheen },
+        AlphaVert { pos: [bx, 0.0, -GOAL_HALF_Z], col: sheen },
+        AlphaVert { pos: [bx, GOAL_HEIGHT, -GOAL_HALF_Z], col: sheen },
+        AlphaVert { pos: [gx, GOAL_HEIGHT, -GOAL_HALF_Z], col: sheen },
+    );
+    out.push_quad(
+        AlphaVert { pos: [gx, 0.0, GOAL_HALF_Z], col: sheen },
+        AlphaVert { pos: [bx, 0.0, GOAL_HALF_Z], col: sheen },
+        AlphaVert { pos: [bx, GOAL_HEIGHT, GOAL_HALF_Z], col: sheen },
+        AlphaVert { pos: [gx, GOAL_HEIGHT, GOAL_HALF_Z], col: sheen },
+    );
+    out.push_quad(
+        AlphaVert { pos: [gx, GOAL_HEIGHT, -GOAL_HALF_Z], col: sheen },
+        AlphaVert { pos: [bx, GOAL_HEIGHT, -GOAL_HALF_Z], col: sheen },
+        AlphaVert { pos: [bx, GOAL_HEIGHT, GOAL_HALF_Z], col: sheen },
+        AlphaVert { pos: [gx, GOAL_HEIGHT, GOAL_HALF_Z], col: sheen },
+    );
+}
+
+fn add_shadow_disc(out: &mut MeshBuf<AlphaVert>, cx: f32, cz: f32, r: f32, alpha: f32) {
+    let segs = 10;
+    let base = out.verts.len() as u16;
+    out.verts.push(AlphaVert {
+        pos: [cx, 0.02, cz],
+        col: [0.02, 0.05, 0.02, alpha],
+    });
+    for i in 0..=segs {
+        let a = i as f32 / segs as f32 * TAU;
+        out.verts.push(AlphaVert {
+            pos: [cx + a.cos() * r, 0.02, cz + a.sin() * r * 0.85],
+            col: [0.02, 0.05, 0.02, 0.0],
+        });
+    }
+    for i in 1..=segs {
+        out.indices.extend_from_slice(&[base, base + i as u16, base + (i + 1) as u16]);
+    }
+}
+
+fn add_ring(out: &mut MeshBuf<AlphaVert>, cx: f32, cz: f32, r_in: f32, r_out: f32, col: [f32; 4], segs: usize) {
+    let base = out.verts.len() as u16;
+    for i in 0..=segs {
+        let a = i as f32 / segs as f32 * TAU;
+        let (sa, ca) = a.sin_cos();
+        out.verts.push(AlphaVert {
+            pos: [cx + ca * r_in, 0.04, cz + sa * r_in],
+            col,
+        });
+        out.verts.push(AlphaVert {
+            pos: [cx + ca * r_out, 0.04, cz + sa * r_out],
+            col,
+        });
+    }
+    for i in 0..segs {
+        let k = base + (i * 2) as u16;
+        out.indices.extend_from_slice(&[k, k + 1, k + 3, k, k + 3, k + 2]);
+    }
+}
+
+fn add_billboard_glow(out: &mut MeshBuf<AlphaVert>, pos: Vec3, eye: Vec3, size: f32, col: [f32; 4]) {
+    let fwd = eye.sub(pos).normalize_or(Vec3::Z);
+    let right = Vec3::Y.cross(fwd).normalize_or(Vec3::X).scale(size);
+    let up = fwd.cross(right).normalize_or(Vec3::Y).scale(size);
+    let p0 = pos.sub(right).sub(up);
+    let p1 = pos.add(right).sub(up);
+    let p2 = pos.add(right).add(up);
+    let p3 = pos.sub(right).add(up);
+    let c0 = [col[0], col[1], col[2], col[3] * 0.45];
+    out.push_quad(
+        AlphaVert { pos: [p0.x, p0.y, p0.z], col: c0 },
+        AlphaVert { pos: [p1.x, p1.y, p1.z], col: c0 },
+        AlphaVert { pos: [p2.x, p2.y, p2.z], col: c0 },
+        AlphaVert { pos: [p3.x, p3.y, p3.z], col: c0 },
+    );
+}
+
+// ============================================================================
+// 静态体育场几何
+// ============================================================================
+
+fn build_stadium_meshes() -> (MeshBuf<TexVert>, MeshBuf<TexVert>, MeshBuf<TexVert>, MeshBuf<ColVert>) {
+    // 1) 草坪 (含四周缓冲草皮)
+    let mut pitch = MeshBuf::new();
+    let ox = PITCH_HALF_X + 6.5;
+    let oz = PITCH_HALF_Z + 5.5;
+    pitch.push_quad(
+        TexVert { pos: [-ox, 0.0, -oz], norm: [0.0, 1.0, 0.0], uv: [0.0, 0.0] },
+        TexVert { pos: [ox, 0.0, -oz], norm: [0.0, 1.0, 0.0], uv: [1.0, 0.0] },
+        TexVert { pos: [ox, 0.0, oz], norm: [0.0, 1.0, 0.0], uv: [1.0, 1.0] },
+        TexVert { pos: [-ox, 0.0, oz], norm: [0.0, 1.0, 0.0], uv: [0.0, 1.0] },
+    );
+
+    // 2) 四周观众看台（双层斜坡）
+    let mut crowd = MeshBuf::new();
+    let add_stand = |m: &mut MeshBuf<TexVert>, p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], n: [f32; 3], u_rep: f32| {
+        m.push_quad(
+            TexVert { pos: p0, norm: n, uv: [0.0, 1.0] },
+            TexVert { pos: p1, norm: n, uv: [u_rep, 1.0] },
+            TexVert { pos: p2, norm: n, uv: [u_rep, 0.0] },
+            TexVert { pos: p3, norm: n, uv: [0.0, 0.0] },
+        );
+    };
+    let ix = ox + 2.5;
+    let iz = oz + 2.5;
+    let ox2 = ix + 18.0;
+    let oz2 = iz + 18.0;
+    let h = 15.5;
+    // 北看台 (-Z)
+    add_stand(&mut crowd, [-ix, 1.4, -iz], [ix, 1.4, -iz], [ox2, h, -oz2], [-ox2, h, -oz2], [0.0, 0.65, 0.76], 4.0);
+    // 南看台 (+Z)
+    add_stand(&mut crowd, [ix, 1.4, iz], [-ix, 1.4, iz], [-ox2, h, oz2], [ox2, h, oz2], [0.0, 0.65, -0.76], 4.0);
+    // 西看台 (-X)
+    add_stand(&mut crowd, [-ix, 1.4, iz], [-ix, 1.4, -iz], [-ox2, h, -oz2], [-ox2, h, oz2], [0.76, 0.65, 0.0], 3.0);
+    // 东看台 (+X)
+    add_stand(&mut crowd, [ix, 1.4, -iz], [ix, 1.4, iz], [ox2, h, oz2], [ox2, h, -oz2], [-0.76, 0.65, 0.0], 3.0);
+
+    // 3) 场边赞助商广告牌
+    let mut ads = MeshBuf::new();
+    let ax = ox + 0.8;
+    let az = oz + 0.8;
+    let ah = 1.25;
+    let add_ad = |m: &mut MeshBuf<TexVert>, p0: [f32; 3], p1: [f32; 3], n: [f32; 3], rep: f32| {
+        m.push_quad(
+            TexVert { pos: p0, norm: n, uv: [0.0, 1.0] },
+            TexVert { pos: p1, norm: n, uv: [rep, 1.0] },
+            TexVert { pos: [p1[0], ah, p1[2]], norm: n, uv: [rep, 0.0] },
+            TexVert { pos: [p0[0], ah, p0[2]], norm: n, uv: [0.0, 0.0] },
+        );
+    };
+    add_ad(&mut ads, [-ax, 0.0, -az], [ax, 0.0, -az], [0.0, 0.2, 1.0], 3.0);
+    add_ad(&mut ads, [ax, 0.0, az], [-ax, 0.0, az], [0.0, 0.2, -1.0], 3.0);
+    add_ad(&mut ads, [-ax, 0.0, az], [-ax, 0.0, -az], [1.0, 0.2, 0.0], 2.0);
+    add_ad(&mut ads, [ax, 0.0, -az], [ax, 0.0, az], [-1.0, 0.2, 0.0], 2.0);
+
+    // 4) 静态纯色几何：塑胶跑道底面、双球门框架、雨棚屋顶、4 座四角泛光灯塔
+    let mut scol = MeshBuf::new();
+    let track_col = [0.22, 0.24, 0.28];
+    let n_up = [0.0, 1.0, 0.0];
+    scol.push_quad(
+        ColVert { pos: [-ox2 - 8.0, -0.08, -oz2 - 8.0], norm: n_up, col: track_col },
+        ColVert { pos: [ox2 + 8.0, -0.08, -oz2 - 8.0], norm: n_up, col: track_col },
+        ColVert { pos: [ox2 + 8.0, -0.08, oz2 + 8.0], norm: n_up, col: track_col },
+        ColVert { pos: [-ox2 - 8.0, -0.08, oz2 + 8.0], norm: n_up, col: track_col },
+    );
+
+    // 两侧球门白色金属框架
+    let white = [0.96, 0.97, 0.98];
+    for side in [-1.0f32, 1.0f32] {
+        let gx = side * PITCH_HALF_X;
+        let bx = side * (PITCH_HALF_X + GOAL_DEPTH);
+        // 左右门柱
+        add_box_col(&mut scol, Vec3::new(gx, GOAL_HEIGHT * 0.5, -GOAL_HALF_Z), Vec3::new(0.16, GOAL_HEIGHT, 0.16), 0.0, white);
+        add_box_col(&mut scol, Vec3::new(gx, GOAL_HEIGHT * 0.5, GOAL_HALF_Z), Vec3::new(0.16, GOAL_HEIGHT, 0.16), 0.0, white);
+        // 横梁
+        add_box_col(&mut scol, Vec3::new(gx, GOAL_HEIGHT, 0.0), Vec3::new(0.16, 0.16, GOAL_HALF_Z * 2.0 + 0.16), 0.0, white);
+        // 后支架
+        add_box_col(&mut scol, Vec3::new(bx, GOAL_HEIGHT * 0.5, -GOAL_HALF_Z), Vec3::new(0.10, GOAL_HEIGHT, 0.10), 0.0, white);
+        add_box_col(&mut scol, Vec3::new(bx, GOAL_HEIGHT * 0.5, GOAL_HALF_Z), Vec3::new(0.10, GOAL_HEIGHT, 0.10), 0.0, white);
+        add_box_col(&mut scol, Vec3::new((gx + bx) * 0.5, GOAL_HEIGHT, -GOAL_HALF_Z), Vec3::new(GOAL_DEPTH, 0.09, 0.09), 0.0, white);
+        add_box_col(&mut scol, Vec3::new((gx + bx) * 0.5, GOAL_HEIGHT, GOAL_HALF_Z), Vec3::new(GOAL_DEPTH, 0.09, 0.09), 0.0, white);
+        add_box_col(&mut scol, Vec3::new(bx, 0.06, 0.0), Vec3::new(0.10, 0.10, GOAL_HALF_Z * 2.0), 0.0, white);
+    }
+
+    // 体育场雨棚环顶
+    let roof = [0.76, 0.78, 0.84];
+    add_box_col(&mut scol, Vec3::new(0.0, h + 1.2, -oz2 - 2.0), Vec3::new(ox2 * 2.0, 0.9, 12.0), 0.0, roof);
+    add_box_col(&mut scol, Vec3::new(0.0, h + 1.2, oz2 + 2.0), Vec3::new(ox2 * 2.0, 0.9, 12.0), 0.0, roof);
+    add_box_col(&mut scol, Vec3::new(-ox2 - 2.0, h + 1.2, 0.0), Vec3::new(12.0, 0.9, oz2 * 2.0), 0.0, roof);
+    add_box_col(&mut scol, Vec3::new(ox2 + 2.0, h + 1.2, 0.0), Vec3::new(12.0, 0.9, oz2 * 2.0), 0.0, roof);
+
+    // 4 座四角高耸灯塔
+    for sx in [-1.0f32, 1.0f32] {
+        for sz in [-1.0f32, 1.0f32] {
+            let tx = sx * 68.0;
+            let tz = sz * 50.0;
+            add_box_col(&mut scol, Vec3::new(tx, 14.0, tz), Vec3::new(1.4, 28.0, 1.4), 0.0, [0.58, 0.62, 0.68]);
+            add_box_col(&mut scol, Vec3::new(tx, 28.5, tz), Vec3::new(6.8, 3.2, 2.2), (-tz).atan2(-tx), [0.98, 0.96, 0.86]);
+        }
+    }
+
+    (pitch, crowd, ads, scol)
+}
+
+fn build_sphere_mesh(lon_seg: usize, lat_seg: usize) -> MeshBuf<TexVert> {
+    let mut mesh = MeshBuf::new();
+    for iy in 0..=lat_seg {
+        let v = iy as f32 / lat_seg as f32;
+        let lat = (0.5 - v) * PI;
+        let (slat, clat) = lat.sin_cos();
+        for ix in 0..=lon_seg {
+            let u = ix as f32 / lon_seg as f32;
+            let lon = (u - 0.5) * TAU;
+            let (slon, clon) = lon.sin_cos();
+            let x = clat * clon;
+            let y = slat;
+            let z = clat * slon;
+            mesh.verts.push(TexVert {
+                pos: [x, y, z],
+                norm: [x, y, z],
+                uv: [u, v],
+            });
+        }
+    }
+    let ring = lon_seg + 1;
+    for iy in 0..lat_seg {
+        for ix in 0..lon_seg {
+            let a = (iy * ring + ix) as u16;
+            let b = ((iy + 1) * ring + ix) as u16;
+            mesh.indices.extend_from_slice(&[a, a + 1, b, b, a + 1, b + 1]);
+        }
+    }
+    mesh
+}
+
+// ============================================================================
+// 程序化纹理生成
+// ============================================================================
+
+fn make_pitch_texture(w: usize, h: usize) -> Vec<u8> {
+    let mut data = vec![0u8; w * h * 4];
+    let ox = PITCH_HALF_X + 6.5;
+    let oz = PITCH_HALF_Z + 5.5;
+    let mut rng = Rng::new(0x2002_F007);
+
+    for y in 0..h {
+        let wz = ((y as f32 + 0.5) / h as f32 * 2.0 - 1.0) * oz;
+        for x in 0..w {
+            let wx = ((x as f32 + 0.5) / w as f32 * 2.0 - 1.0) * ox;
+
+            // 草坪修剪宽条纹 + 细腻颗粒噪点
+            let stripe_x = ((wx + 60.0) / 5.25).floor() as i32;
+            let stripe = if stripe_x % 2 == 0 { 1.0f32 } else { 0.0f32 };
+            let noise = (rng.f32() - 0.5) * 0.045;
+            let mut r = 0.09 + stripe * 0.032 + noise;
+            let mut g = 0.37 + stripe * 0.095 + noise * 1.1;
+            let mut b = 0.11 + stripe * 0.025 + noise * 0.7;
+
+            // 门前略微磨损的土黄草色
+            let d_gm = ((wx.abs() - (PITCH_HALF_X - 2.0)).powi(2) + wz.powi(2)).sqrt();
+            if d_gm < 6.0 && wx.abs() < PITCH_HALF_X + 0.5 {
+                let wear = ((6.0 - d_gm) / 6.0).powi(2) * 0.25;
+                r = r * (1.0 - wear) + 0.34 * wear;
+                g = g * (1.0 - wear) + 0.36 * wear;
+                b = b * (1.0 - wear) + 0.16 * wear;
+            }
+
+            // 国际足联白色场地划线
+            let lw = 0.17;
+            let in_pitch_x = wx.abs() <= PITCH_HALF_X + lw;
+            let in_pitch_z = wz.abs() <= PITCH_HALF_Z + lw;
+            let mut white = false;
+
+            if in_pitch_x && in_pitch_z {
+                // 边线 & 底线
+                if (wx.abs() - PITCH_HALF_X).abs() < lw || (wz.abs() - PITCH_HALF_Z).abs() < lw {
+                    white = true;
+                }
+                // 中线
+                if wx.abs() < lw * 0.9 {
+                    white = true;
+                }
+                // 中圈 (半径 9.15m) & 中点
+                let cr = (wx * wx + wz * wz).sqrt();
+                if (cr - 9.15).abs() < lw || cr < 0.38 {
+                    white = true;
+                }
+                // 左右禁区、小禁区、点球点、大禁区弧
+                let ax = wx.abs();
+                let az = wz.abs();
+                let pb_x = PITCH_HALF_X - PENALTY_BOX_X;
+                let gb_x = PITCH_HALF_X - GOAL_BOX_X;
+                if ax >= pb_x - lw && ax <= PITCH_HALF_X + lw && az <= PENALTY_BOX_HALF_Z + lw {
+                    if (ax - pb_x).abs() < lw || (az - PENALTY_BOX_HALF_Z).abs() < lw {
+                        white = true;
+                    }
+                }
+                if ax >= gb_x - lw && ax <= PITCH_HALF_X + lw && az <= GOAL_BOX_HALF_Z + lw {
+                    if (ax - gb_x).abs() < lw || (az - GOAL_BOX_HALF_Z).abs() < lw {
+                        white = true;
+                    }
+                }
+                let ps_d = ((ax - PENALTY_SPOT_X).powi(2) + wz.powi(2)).sqrt();
+                if ps_d < 0.30 || ((ps_d - 9.15).abs() < lw && ax < pb_x) {
+                    white = true;
+                }
+                // 四角角球弧
+                let corner_d = ((ax - PITCH_HALF_X).powi(2) + (az - PITCH_HALF_Z).powi(2)).sqrt();
+                if (corner_d - 1.2).abs() < lw {
+                    white = true;
+                }
+            }
+
+            if white {
+                r = 0.94;
+                g = 0.95;
+                b = 0.93;
+            } else if wx.abs() > PITCH_HALF_X + 1.0 || wz.abs() > PITCH_HALF_Z + 1.0 {
+                // 场外草皮略深
+                r *= 0.80;
+                g *= 0.82;
+                b *= 0.80;
+            }
+
+            let idx = (y * w + x) * 4;
+            data[idx] = (r.clamp(0.0, 1.0) * 255.0) as u8;
+            data[idx + 1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
+            data[idx + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
+            data[idx + 3] = 255;
+        }
+    }
+    data
+}
+
+fn make_crowd_texture(w: usize, h: usize) -> Vec<u8> {
+    let mut data = vec![0u8; w * h * 4];
+    let mut rng = Rng::new(0xC00D_1234);
+    let palette: [[u8; 3]; 8] = [
+        [210, 48, 48],
+        [240, 200, 44],
+        [44, 96, 210],
+        [235, 238, 244],
+        [48, 170, 78],
+        [238, 128, 36],
+        [140, 70, 195],
+        [52, 58, 72],
+    ];
+    for y in 0..h {
+        let row = y / 12;
+        let in_row = y % 12;
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            if in_row < 3 {
+                // 水泥台阶间隔
+                data[idx] = 48;
+                data[idx + 1] = 52;
+                data[idx + 2] = 60;
+            } else {
+                let seat = x / 7;
+                if (row + seat) % 19 == 0 && (x % 7) > 2 {
+                    data[idx] = 62;
+                    data[idx + 1] = 68;
+                    data[idx + 2] = 78;
+                } else {
+                    let c = palette[(rng.next_u32() as usize) % palette.len()];
+                    let jitter = ((rng.f32() - 0.5) * 32.0) as i32;
+                    data[idx] = (c[0] as i32 + jitter).clamp(20, 255) as u8;
+                    data[idx + 1] = (c[1] as i32 + jitter).clamp(20, 255) as u8;
+                    data[idx + 2] = (c[2] as i32 + jitter).clamp(20, 255) as u8;
+                }
+            }
+            data[idx + 3] = 255;
+        }
+    }
+    data
+}
+
+fn make_adboard_texture(w: usize, h: usize) -> Vec<u8> {
+    let mut data = vec![0u8; w * h * 4];
+    let panels: [([u8; 3], [u8; 3]); 5] = [
+        ([18, 46, 118], [250, 212, 48]),
+        ([178, 22, 34], [250, 250, 252]),
+        ([20, 92, 48], [244, 248, 232]),
+        ([232, 162, 18], [18, 24, 38]),
+        ([28, 34, 48], [76, 182, 255]),
+    ];
+    for y in 0..h {
+        for x in 0..w {
+            let pid = (x * panels.len()) / w;
+            let (bg, fg) = panels[pid.min(panels.len() - 1)];
+            let px = x % (w / panels.len());
+            let pw = w / panels.len();
+            let border = y < 8 || y > h - 9 || px < 5 || px > pw - 6;
+            let stripe = (y > h / 2 - 14 && y < h / 2 + 14) && ((px / 18) % 2 == 0) && px > 18 && px < pw - 18;
+            let c = if border || stripe { fg } else { bg };
+            let idx = (y * w + x) * 4;
+            data[idx] = c[0];
+            data[idx + 1] = c[1];
+            data[idx + 2] = c[2];
+            data[idx + 3] = 255;
+        }
+    }
+    data
+}
+
+fn make_ball_texture(w: usize, h: usize) -> Vec<u8> {
+    let mut data = vec![0u8; w * h * 4];
+    let phi = (1.0 + 5.0f32.sqrt()) * 0.5;
+    let raw: [[f32; 3]; 12] = [
+        [0.0, 1.0, phi], [0.0, -1.0, phi], [0.0, 1.0, -phi], [0.0, -1.0, -phi],
+        [1.0, phi, 0.0], [-1.0, phi, 0.0], [1.0, -phi, 0.0], [-1.0, -phi, 0.0],
+        [phi, 0.0, 1.0], [-phi, 0.0, 1.0], [phi, 0.0, -1.0], [-phi, 0.0, -1.0],
+    ];
+    let pents: Vec<[f32; 3]> = raw
+        .iter()
+        .map(|d| {
+            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            [d[0] / l, d[1] / l, d[2] / l]
+        })
+        .collect();
+
+    for y in 0..h {
+        let v = (y as f32 + 0.5) / h as f32;
+        let lat = (0.5 - v) * PI;
+        let (slat, clat) = lat.sin_cos();
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let lon = (u - 0.5) * TAU;
+            let (slon, clon) = lon.sin_cos();
+            let dir = [clat * clon, slat, clat * slon];
+            let max_d = pents
+                .iter()
+                .map(|p| dir[0] * p[0] + dir[1] * p[1] + dir[2] * p[2])
+                .fold(-1.0f32, f32::max);
+            let is_black = max_d > 0.86;
+            let c = if is_black { 24u8 } else { 242u8 };
+            let idx = (y * w + x) * 4;
+            data[idx] = c;
+            data[idx + 1] = c;
+            data[idx + 2] = if is_black { 28 } else { 246 };
+            data[idx + 3] = 255;
+        }
+    }
+    data
+}
+
+// ============================================================================
+// GL 辅助函数
+// ============================================================================
+
+fn as_bytes<T>(slice: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
+}
+
+unsafe fn upload_static_mesh<V>(
+    gl: &glow::Context,
+    verts: &[V],
+    indices: &[u16],
+) -> Result<(glow::Buffer, glow::Buffer, i32), String> {
+    let vbo = gl.create_buffer()?;
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(verts), glow::STATIC_DRAW);
+    let ebo = gl.create_buffer()?;
+    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+    gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, as_bytes(indices), glow::STATIC_DRAW);
+    gl.bind_buffer(glow::ARRAY_BUFFER, None);
+    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+    Ok((vbo, ebo, indices.len() as i32))
+}
+
+unsafe fn upload_tex(
+    gl: &glow::Context,
+    pixels: &[u8],
+    w: usize,
+    h: usize,
+    wrap_s: u32,
+    wrap_t: u32,
+) -> Result<glow::Texture, String> {
+    let tex = gl.create_texture()?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap_s as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap_t as i32);
+    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::RGBA as i32,
+        w as i32,
+        h as i32,
+        0,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+        glow::PixelUnpackData::Slice(Some(pixels)),
+    );
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    Ok(tex)
+}
+
+unsafe fn compile_program(gl: &glow::Context, vert: &str, frag: &str) -> Result<glow::Program, String> {
+    let vs = gl.create_shader(glow::VERTEX_SHADER)?;
+    gl.shader_source(vs, vert);
+    gl.compile_shader(vs);
+    if !gl.get_shader_compile_status(vs) {
+        let log = gl.get_shader_info_log(vs);
+        gl.delete_shader(vs);
+        return Err(format!("vs compile failed: {log}"));
+    }
+    let fs = gl.create_shader(glow::FRAGMENT_SHADER)?;
+    gl.shader_source(fs, frag);
+    gl.compile_shader(fs);
+    if !gl.get_shader_compile_status(fs) {
+        let log = gl.get_shader_info_log(fs);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        return Err(format!("fs compile failed: {log}"));
+    }
+    let prog = gl.create_program()?;
+    gl.attach_shader(prog, vs);
+    gl.attach_shader(prog, fs);
+    gl.link_program(prog);
+    gl.detach_shader(prog, vs);
+    gl.detach_shader(prog, fs);
+    gl.delete_shader(vs);
+    gl.delete_shader(fs);
+    if !gl.get_program_link_status(prog) {
+        let log = gl.get_program_info_log(prog);
+        gl.delete_program(prog);
+        return Err(format!("link failed: {log}"));
+    }
+    Ok(prog)
+}
+
+fn supports_vao(gl: &glow::Context) -> bool {
+    let version = unsafe { gl.get_parameter_string(glow::VERSION) };
+    if version.contains("OpenGL ES") {
+        if version.contains("2.0") {
+            let exts = gl.supported_extensions();
+            exts.iter().any(|e| e == "GL_OES_vertex_array_object" || e == "OES_vertex_array_object")
+        } else {
+            true
+        }
+    } else if version.starts_with('2') {
+        let exts = gl.supported_extensions();
+        exts.iter().any(|e| e == "GL_ARB_vertex_array_object" || e == "ARB_vertex_array_object")
+    } else {
+        true
+    }
+}

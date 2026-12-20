@@ -1,0 +1,1705 @@
+//! 现代足球战术 AI：动态紧凑阵型线、四角色防守（逼抢/协防保护/封堵传球线/混合盯人）、
+//! 无球进攻跑位（接应三角/反越位斜插/禁区包抄）、效用函数持球决策与多方向避障盘带，
+//! 同时保留守门员 100% 自主扑救/抱球/出击逻辑。
+
+use crate::math::{lerp, Vec2, Vec3};
+use crate::sim::{
+    MatchSim, PlayerAction, GOAL_HALF_Z, PENALTY_BOX_HALF_Z, PENALTY_BOX_X, PITCH_HALF_X,
+    PITCH_HALF_Z,
+};
+use crate::teams::PlayerRole;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefRole {
+    Zone,
+    Press,
+    Cover,
+    Screen(usize),
+    Mark(usize),
+    Intercept,
+}
+
+#[derive(Clone, Copy)]
+enum AtkRole {
+    Zone,
+    Support(i8),
+    ChannelRun(f32),
+    BoxCrash(i8),
+}
+
+#[derive(Clone, Copy)]
+struct TeamBlock {
+    atk: f32,
+    def_line_u: f32,
+    block_len: f32,
+    min_ax: f32,
+    max_ax: f32,
+    has_team_ball: bool,
+    opp_offside_u: f32,
+}
+
+impl TeamBlock {
+    fn zonal_anchor(&self, home_anchor: (f32, f32), role: PlayerRole, bp: Vec3) -> Vec3 {
+        let depth_t = ((home_anchor.0 - self.min_ax) / (self.max_ax - self.min_ax).max(0.1))
+            .clamp(0.0, 1.0);
+        let mut u = self.def_line_u + depth_t * self.block_len;
+        let mut width_scale = if self.has_team_ball { 0.92 } else { 0.76 };
+
+        // 边后卫攻守切换：进攻同侧套上助攻，防守弱侧内收保护后点
+        if role == PlayerRole::Def && home_anchor.1.abs() > 0.45 {
+            let flank_prod = (home_anchor.1 * self.atk) * bp.z;
+            if self.has_team_ball && flank_prod > 0.0 {
+                u += 8.0;
+            } else if !self.has_team_ball && flank_prod < -4.0 {
+                width_scale *= 0.78;
+            }
+        }
+
+        if self.has_team_ball && role != PlayerRole::Def && u > 0.0 {
+            u = u.min((self.opp_offside_u - 1.0).max(0.0));
+        }
+        let tx = (u * self.atk).clamp(-PITCH_HALF_X + 4.5, PITCH_HALF_X - 4.5);
+        let tz = (home_anchor.1 * self.atk * PITCH_HALF_Z * width_scale + bp.z * 0.34)
+            .clamp(-PITCH_HALF_Z + 2.5, PITCH_HALF_Z - 2.5);
+        Vec3::new(tx, 0.0, tz)
+    }
+}
+
+/// 点 p 到线段 ab 在 XZ 平面上的最短距离。
+#[inline]
+pub fn point_to_segment_dist_xz(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let abx = b.x - a.x;
+    let abz = b.z - a.z;
+    let len2 = abx * abx + abz * abz;
+    if len2 < 1e-6 {
+        return p.dist_xz(a);
+    }
+    let t = (((p.x - a.x) * abx + (p.z - a.z) * abz) / len2).clamp(0.0, 1.0);
+    let cx = a.x + abx * t;
+    let cz = a.z + abz * t;
+    let dx = p.x - cx;
+    let dz = p.z - cz;
+    (dx * dx + dz * dz).sqrt()
+}
+
+/// 计算己方防线在进攻归一化 X 轴（u = x * atk，己方底线=-52.5，中线=0，对方底线=+52.5）上的合理高度。
+pub fn compute_defensive_line_u(
+    ball_u: f32,
+    has_team_ball: bool,
+    mentality_shift: f32,
+    deepest_opp_u: f32,
+) -> f32 {
+    let ment_m = mentality_shift * 38.0;
+    if has_team_ball {
+        let base = (ball_u - 25.0).clamp(-26.0, 6.0) + ment_m;
+        return base.clamp(-30.0, 11.0);
+    }
+
+    let base = if ball_u >= 4.0 {
+        (-15.0 + (ball_u - 4.0) * 0.28).clamp(-16.0, -3.0)
+    } else if ball_u >= -32.0 {
+        (ball_u - 13.0).clamp(-34.5, -15.0)
+    } else {
+        (-34.5 + (ball_u + 32.0) * 0.45).clamp(-41.0, -34.5)
+    };
+    let mut line = base + ment_m * 0.75;
+    if deepest_opp_u < -18.0 && deepest_opp_u > -44.0 {
+        line = line.min((deepest_opp_u - 1.5).max(-41.5));
+    }
+    line.clamp(-42.0, -2.0)
+}
+
+/// 计算进攻方看到的对手倒数第二名防守球员越位线（至少 >= 0.0，己方半场不越位）。
+fn compute_offside_line_u(sim: &MatchSim, attacking_team: usize) -> f32 {
+    let atk = sim.attack_dir(attacking_team);
+    let opp = 1 - attacking_team;
+    let mut max1 = -PITCH_HALF_X;
+    let mut max2 = -PITCH_HALF_X;
+    for s in 0..11 {
+        let j = opp * 11 + s;
+        if sim.players[j].red_card {
+            continue;
+        }
+        let u = sim.players[j].pos.x * atk;
+        if u > max1 {
+            max2 = max1;
+            max1 = u;
+        } else if u > max2 {
+            max2 = u;
+        }
+    }
+    max2.max(0.0)
+}
+
+fn build_team_block(sim: &MatchSim, team: usize, has_team_ball: bool) -> TeamBlock {
+    let atk = sim.attack_dir(team);
+    let opp = 1 - team;
+    let ball_u = sim.ball.pos.x * atk;
+    let ment = if team == 0 {
+        sim.home_mentality.x_shift()
+    } else {
+        sim.away_mentality.x_shift()
+    };
+
+    let mut deepest_opp_u = PITCH_HALF_X;
+    for s in 1..11 {
+        let j = opp * 11 + s;
+        if sim.players[j].red_card {
+            continue;
+        }
+        let u = sim.players[j].pos.x * atk;
+        if u < deepest_opp_u {
+            deepest_opp_u = u;
+        }
+    }
+
+    let mut min_ax = 1.0f32;
+    let mut max_ax = -1.0f32;
+    for s in 1..11 {
+        let i = team * 11 + s;
+        let ax = sim.players[i].home_anchor.0;
+        if ax < min_ax {
+            min_ax = ax;
+        }
+        if ax > max_ax {
+            max_ax = ax;
+        }
+    }
+
+    let def_line_u = compute_defensive_line_u(ball_u, has_team_ball, ment, deepest_opp_u);
+    let block_len = if has_team_ball { 41.0 } else { 27.5 };
+    let opp_offside_u = compute_offside_line_u(sim, team);
+
+    TeamBlock {
+        atk,
+        def_line_u,
+        block_len,
+        min_ax,
+        max_ax,
+        has_team_ball,
+        opp_offside_u,
+    }
+}
+
+fn assign_def_roles(
+    sim: &MatchSim,
+    team: usize,
+    block: &TeamBlock,
+    anchors: &[Vec3; 11],
+) -> [DefRole; 11] {
+    let mut roles = [DefRole::Zone; 11];
+    let bp = sim.ball.pos;
+    let owner = sim.ball.owner;
+    let atk = block.atk;
+    let ball_u = bp.x * atk;
+    let opp = 1 - team;
+
+    let is_eligible = |slot: usize| -> bool {
+        let i = team * 11 + slot;
+        !sim.players[i].red_card && !(team == 0 && !sim.cfg.ai_home && i == sim.active_home)
+    };
+
+    // 1) 机会拦截者：无主球/对方传球飞行中，最快到达拦截点的球员全速冲抢
+    if owner.is_none() && sim.ball.vel.xz_len() > 2.0 {
+        let mut best_slot = None;
+        let mut best_t = 1.36f32;
+        for slot in 1..11 {
+            if !is_eligible(slot) {
+                continue;
+            }
+            let i = team * 11 + slot;
+            let spd = sim.players[i].move_speed_cap(true, false);
+            let (ip, t) = sim.predict_ball_intercept(sim.players[i].pos, spd);
+            let d = sim.players[i].pos.dist_xz(ip);
+            if t <= 1.35 && d <= spd * t + 0.65 && t < best_t {
+                best_t = t;
+                best_slot = Some(slot);
+            }
+        }
+        if let Some(s) = best_slot {
+            roles[s] = DefRole::Intercept;
+        }
+    }
+
+    // 2) 主逼抢者（优先选择门侧球员，避免前锋从背后无效回追而中卫退守底线）
+    let human_pressing = team == 0
+        && !sim.cfg.ai_home
+        && sim.active_home != 0
+        && !sim.players[sim.active_home].red_card
+        && sim.players[sim.active_home].pos.dist_xz(bp) < 8.5
+        && sim.players[sim.active_home].pos.x * atk <= ball_u + 2.0;
+
+    if !human_pressing {
+        let mut best_slot = None;
+        let mut best_cost = f32::MAX;
+        for slot in 1..11 {
+            if !is_eligible(slot) || roles[slot] != DefRole::Zone {
+                continue;
+            }
+            let i = team * 11 + slot;
+            let p = &sim.players[i];
+            let p_u = p.pos.x * atk;
+            let d = p.pos.dist_xz(bp);
+            let wrong_side_pen = if p_u > ball_u + 1.5 {
+                (p_u - ball_u) * 1.15 + 5.0
+            } else {
+                0.0
+            };
+            let role_pen = if ball_u < 0.0 && matches!(p.role, PlayerRole::Def | PlayerRole::Mid) {
+                -1.5
+            } else {
+                0.0
+            };
+            let cost = d + wrong_side_pen + role_pen;
+            if cost < best_cost {
+                best_cost = cost;
+                best_slot = Some(slot);
+            }
+        }
+        if let Some(s) = best_slot {
+            roles[s] = DefRole::Press;
+        }
+    }
+
+    // 手动第二协防（按住 □）
+    if team == 0 {
+        if let Some(sp) = sim.second_press_idx {
+            if sp > 0 && sp < 11 && is_eligible(sp) {
+                roles[sp] = DefRole::Press;
+            }
+        }
+    }
+
+    // 3) 协防保护者（Cover）：第二名门侧中卫/后腰，封堵突破与射门路线
+    let mut cover_slot = None;
+    let mut cover_d = 22.0f32;
+    for slot in 1..11 {
+        if !is_eligible(slot) || roles[slot] != DefRole::Zone {
+            continue;
+        }
+        let i = team * 11 + slot;
+        let p = &sim.players[i];
+        if !matches!(p.role, PlayerRole::Def | PlayerRole::Mid) {
+            continue;
+        }
+        let p_u = p.pos.x * atk;
+        if p_u > ball_u + 1.5 {
+            continue;
+        }
+        let d = p.pos.dist_xz(bp);
+        if d < cover_d {
+            cover_d = d;
+            cover_slot = Some(slot);
+        }
+    }
+    if let Some(s) = cover_slot {
+        roles[s] = DefRole::Cover;
+    }
+
+    // 4) 封堵传球线（Screen）：对方持球时切入持球人与最危险接球点之间
+    let mut screened_opp = None;
+    if let Some(oi) = owner {
+        let mut best_opp = None;
+        let mut best_threat = -1e9f32;
+        for os in 1..11 {
+            let j = opp * 11 + os;
+            if j == oi || sim.players[j].red_card {
+                continue;
+            }
+            let op = sim.players[j].pos;
+            let d = op.dist_xz(bp);
+            if !(7.0..=26.0).contains(&d) {
+                continue;
+            }
+            let opp_u = op.x * atk;
+            if opp_u >= ball_u + 6.0 {
+                continue;
+            }
+            let threat = -opp_u - op.z.abs() * 0.45 - d * 0.12;
+            if threat > best_threat {
+                best_threat = threat;
+                best_opp = Some(j);
+            }
+        }
+        if let Some(target_opp) = best_opp {
+            let mid = bp.lerp(sim.players[target_opp].pos, 0.42);
+            let mut best_s = None;
+            let mut best_sd = 16.0f32;
+            for slot in 1..11 {
+                if !is_eligible(slot) || roles[slot] != DefRole::Zone {
+                    continue;
+                }
+                let i = team * 11 + slot;
+                if !matches!(sim.players[i].role, PlayerRole::Mid | PlayerRole::Wing) {
+                    continue;
+                }
+                let d = sim.players[i].pos.dist_xz(mid);
+                if d < best_sd {
+                    best_sd = d;
+                    best_s = Some(slot);
+                }
+            }
+            if let Some(s) = best_s {
+                roles[s] = DefRole::Screen(target_opp);
+                screened_opp = Some(target_opp);
+            }
+        }
+    }
+
+    // 5) 区域+人盯人混合（Mark）：锁定己方半场最多 3 名危险无球进攻球员
+    let mut marked_opps = [usize::MAX; 3];
+    let mut marked_n = 0usize;
+    for _ in 0..3 {
+        let mut best_opp = None;
+        let mut best_threat = -1e9f32;
+        for os in 1..11 {
+            let j = opp * 11 + os;
+            if Some(j) == owner || Some(j) == screened_opp || sim.players[j].red_card {
+                continue;
+            }
+            if marked_opps[..marked_n].contains(&j) {
+                continue;
+            }
+            let op = sim.players[j].pos;
+            let opp_u = op.x * atk;
+            if opp_u >= 4.0 {
+                continue;
+            }
+            let threat = -opp_u - op.z.abs() * 0.45;
+            if threat > best_threat {
+                best_threat = threat;
+                best_opp = Some(j);
+            }
+        }
+        let Some(target_opp) = best_opp else {
+            break;
+        };
+        marked_opps[marked_n] = target_opp;
+        marked_n += 1;
+
+        let opp_pos = sim.players[target_opp].pos;
+        let mut best_marker = None;
+        let mut best_md = 16.0f32;
+        for prefer_def in [true, false] {
+            if best_marker.is_some() {
+                break;
+            }
+            for slot in 1..11 {
+                if !is_eligible(slot) || roles[slot] != DefRole::Zone {
+                    continue;
+                }
+                let i = team * 11 + slot;
+                let is_def = sim.players[i].role == PlayerRole::Def;
+                if prefer_def != is_def || (!prefer_def && sim.players[i].role != PlayerRole::Mid) {
+                    continue;
+                }
+                let anchor_d = anchors[slot].dist_xz(opp_pos);
+                if anchor_d < best_md {
+                    best_md = anchor_d;
+                    best_marker = Some(slot);
+                }
+            }
+        }
+        if let Some(s) = best_marker {
+            roles[s] = DefRole::Mark(target_opp);
+        }
+    }
+
+    roles
+}
+
+fn assign_atk_roles(sim: &MatchSim, team: usize, block: &TeamBlock) -> [AtkRole; 11] {
+    let mut roles = [AtkRole::Zone; 11];
+    let bp = sim.ball.pos;
+    let owner = sim.ball.owner;
+    let atk = block.atk;
+    let ball_u = bp.x * atk;
+    let gx = sim.target_goal_x(team);
+
+    let is_eligible = |slot: usize| -> bool {
+        let i = team * 11 + slot;
+        !sim.players[i].red_card
+            && owner != Some(i)
+            && !(team == 0 && !sim.cfg.ai_home && i == sim.active_home)
+    };
+
+    // 1) 边路传中禁区包抄（近点/点球点/远点）
+    if ball_u > 18.0 && bp.z.abs() > 12.5 {
+        let targets: [i8; 3] = [-1, 0, 1];
+        for t in targets {
+            let mut best_slot = None;
+            let mut best_d = f32::MAX;
+            for slot in 1..11 {
+                if !is_eligible(slot) || !matches!(roles[slot], AtkRole::Zone) {
+                    continue;
+                }
+                let i = team * 11 + slot;
+                if !matches!(
+                    sim.players[i].role,
+                    PlayerRole::Fwd | PlayerRole::Wing | PlayerRole::Mid
+                ) {
+                    continue;
+                }
+                let d = (gx - sim.players[i].pos.x).abs() + sim.players[i].pos.z.abs() * 0.4;
+                if d < best_d {
+                    best_d = d;
+                    best_slot = Some(slot);
+                }
+            }
+            if let Some(s) = best_slot {
+                roles[s] = AtkRole::BoxCrash(t);
+            }
+        }
+    }
+
+    // 2) 反越位斜插通道（贴着对方越位线保持不越位并插入肋部空当）
+    if ball_u > -8.0 {
+        for _ in 0..2 {
+            let mut best_slot = None;
+            let mut best_u = -1e9f32;
+            for slot in 1..11 {
+                if !is_eligible(slot) || !matches!(roles[slot], AtkRole::Zone) {
+                    continue;
+                }
+                let i = team * 11 + slot;
+                if !matches!(sim.players[i].role, PlayerRole::Fwd | PlayerRole::Wing) {
+                    continue;
+                }
+                let u = sim.players[i].pos.x * atk;
+                if u >= ball_u - 4.0 && u > best_u {
+                    best_u = u;
+                    best_slot = Some(slot);
+                }
+            }
+            if let Some(s) = best_slot {
+                let i = team * 11 + s;
+                let lane_z = (sim.players[i].home_anchor.1 * atk * 22.0).clamp(-16.0, 16.0);
+                roles[s] = AtkRole::ChannelRun(lane_z);
+            }
+        }
+    }
+
+    // 3) 接应三角（持球人左右两侧各一名中场/边卫拉出清晰传球角度）
+    for side in [-1i8, 1i8] {
+        let mut best_slot = None;
+        let mut best_d = 28.0f32;
+        for slot in 1..11 {
+            if !is_eligible(slot) || !matches!(roles[slot], AtkRole::Zone) {
+                continue;
+            }
+            let i = team * 11 + slot;
+            if !matches!(sim.players[i].role, PlayerRole::Mid | PlayerRole::Def | PlayerRole::Wing) {
+                continue;
+            }
+            let dz = sim.players[i].pos.z - bp.z;
+            if side < 0 && dz > 4.0 {
+                continue;
+            }
+            if side > 0 && dz < -4.0 {
+                continue;
+            }
+            let d = sim.players[i].pos.dist_xz(bp);
+            if d < best_d {
+                best_d = d;
+                best_slot = Some(slot);
+            }
+        }
+        if let Some(s) = best_slot {
+            roles[s] = AtkRole::Support(side);
+        }
+    }
+
+    roles
+}
+
+pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
+    let diff = sim.cfg.difficulty.skill();
+    let bp = sim.ball.pos;
+    let owner = sim.ball.owner;
+
+    sim.ai_think_timer -= dt;
+    let can_decide = sim.ai_think_timer <= 0.0;
+    if can_decide {
+        sim.ai_think_timer = 0.38 + (1.0 - diff) * 0.22;
+    }
+
+    // 预计算两队整体战术块、阵型锚点与攻守角色分配（零堆分配）
+    let mut blocks = [TeamBlock {
+        atk: 1.0,
+        def_line_u: -20.0,
+        block_len: 27.5,
+        min_ax: -0.7,
+        max_ax: 0.3,
+        has_team_ball: false,
+        opp_offside_u: 0.0,
+    }; 2];
+    let mut anchors = [[Vec3::ZERO; 11]; 2];
+    let mut def_roles = [[DefRole::Zone; 11]; 2];
+    let mut atk_roles = [[AtkRole::Zone; 11]; 2];
+    // 无主松球（非传球飞行中）：每队派距球最近且来得及赶到的球员半自动上前拿球
+    let mut loose_chaser: [Option<usize>; 2] = [None, None];
+    let loose_ball = owner.is_none() && sim.ball.pass_team.is_none();
+
+    for team in 0..2 {
+        let has_team_ball =
+            owner.map(|o| o / 11 == team).unwrap_or(sim.ball.last_touch_team == team);
+        let blk = build_team_block(sim, team, has_team_ball);
+        for slot in 1..11 {
+            let p = &sim.players[team * 11 + slot];
+            anchors[team][slot] = blk.zonal_anchor(p.home_anchor, p.role, bp);
+        }
+        if has_team_ball {
+            atk_roles[team] = assign_atk_roles(sim, team, &blk);
+        } else {
+            def_roles[team] = assign_def_roles(sim, team, &blk, &anchors[team]);
+        }
+        blocks[team] = blk;
+
+        if loose_ball {
+            let mut best: Option<(usize, f32)> = None;
+            for slot in 1..11 {
+                let i = team * 11 + slot;
+                if sim.players[i].red_card {
+                    continue;
+                }
+                if team == 0 && !sim.cfg.ai_home && i == sim.active_home {
+                    continue;
+                }
+                if matches!(
+                    sim.players[i].action,
+                    PlayerAction::Sliding
+                        | PlayerAction::Stumbled
+                        | PlayerAction::GkDiveRecover
+                        | PlayerAction::ShotWindup
+                ) {
+                    continue;
+                }
+                let spd = sim.players[i].move_speed_cap(true, false).max(1.0);
+                let t = sim.players[i].pos.dist_xz(bp) / spd;
+                if t <= 1.10 && best.map_or(true, |(_, bt)| t < bt) {
+                    best = Some((i, t));
+                }
+            }
+            if team == 0 && !sim.cfg.ai_home {
+                let ah = sim.active_home;
+                if ah > 0 && ah < 11 && !sim.players[ah].red_card {
+                    let ah_spd = sim.players[ah].move_speed_cap(true, false).max(1.0);
+                    let ah_t = sim.players[ah].pos.dist_xz(bp) / ah_spd;
+                    // 光标球员（最近者）由半自动追球接管时，AI 队友不再扎堆同抢
+                    if best.map_or(false, |(_, bt)| ah_t <= bt + 0.10) {
+                        best = None;
+                    }
+                }
+            }
+            if let Some((i, _)) = best {
+                loose_chaser[team] = Some(i);
+            }
+        }
+    }
+
+    // 1) 持球 AI 效用决策与多方向避障盘带
+    if let Some(oi) = owner {
+        let team = oi / 11;
+        let is_ai = team == 1 || sim.cfg.ai_home;
+        if is_ai && sim.players[oi].role != PlayerRole::Gk {
+            ai_ball_carrier(sim, oi, dt, diff, can_decide);
+        }
+    }
+
+    // 2) 全场无球 AI 球员移动、逼抢、盯人、抢断与门将逻辑
+    for i in 0..22 {
+        let p_role = sim.players[i].role;
+        if sim.players[i].red_card {
+            continue;
+        }
+        let team = i / 11;
+        let slot = i % 11;
+        if team == 0 && !sim.cfg.ai_home && i == sim.active_home {
+            continue;
+        }
+        if owner == Some(i) {
+            continue;
+        }
+        if matches!(
+            sim.players[i].action,
+            PlayerAction::ShotWindup
+                | PlayerAction::Sliding
+                | PlayerAction::Stumbled
+                | PlayerAction::GkDiving
+                | PlayerAction::GkDiveRecover
+                | PlayerAction::GkThrowing
+                | PlayerAction::Kicking
+        ) {
+            continue;
+        }
+
+        if p_role == PlayerRole::Gk {
+            update_goalkeeper(sim, i, dt, diff);
+            continue;
+        }
+
+        let blk = &blocks[team];
+        let atk = blk.atk;
+        let own_gx = sim.own_goal_x(team);
+        let gx = sim.target_goal_x(team);
+        let p_pos = sim.players[i].pos;
+        let ball_u = bp.x * atk;
+        let has_team_ball = blk.has_team_ball;
+        let is_receiver =
+            owner.is_none() && sim.pass_receiver == Some(i) && sim.ball.pass_team == Some(team);
+        let is_loose_chaser = loose_chaser[team] == Some(i);
+        let def_role = def_roles[team][slot];
+        let atk_role = atk_roles[team][slot];
+
+        let target = if is_receiver {
+            let spr_spd = sim.players[i].move_speed_cap(true, false);
+            let (intercept, _t) = sim.predict_ball_intercept(p_pos, spr_spd);
+            intercept
+        } else if is_loose_chaser {
+            // 松球半自动追抢：直接奔向预测接球点（静止球即球位），无论当前处于进攻还是防守阵型
+            let spr_spd = sim.players[i].move_speed_cap(true, false);
+            let (intercept, _t) = sim.predict_ball_intercept(p_pos, spr_spd);
+            intercept
+        } else if sim.players[i].one_two_sprint > 0.0 {
+            Vec3::new(
+                (p_pos.x + atk * 14.0).clamp(-PITCH_HALF_X + 6.0, PITCH_HALF_X - 6.0),
+                0.0,
+                p_pos.z,
+            )
+        } else if !has_team_ball {
+            match def_role {
+                DefRole::Intercept => {
+                    let spr_spd = sim.players[i].move_speed_cap(true, false);
+                    let (ip, _t) = sim.predict_ball_intercept(p_pos, spr_spd);
+                    ip
+                }
+                DefRole::Press => {
+                    let to_own_goal = Vec3::new(own_gx - bp.x, 0.0, -bp.z * 0.25)
+                        .normalize_or(Vec3::new(-atk, 0.0, 0.0));
+                    let opp_vel = owner.map(|o| sim.players[o].vel).unwrap_or(sim.ball.vel);
+                    let d = p_pos.dist_xz(bp);
+                    if owner.is_some() && d > 1.5 {
+                        bp.add(opp_vel.scale(0.16)).add(to_own_goal.scale(0.45))
+                    } else if owner.is_some() {
+                        bp.add(opp_vel.scale(0.06)).add(to_own_goal.scale(0.14))
+                    } else {
+                        bp.add(sim.ball.vel.scale(0.14))
+                    }
+                }
+                DefRole::Cover => {
+                    let to_own_goal = Vec3::new(own_gx - bp.x, 0.0, bp.z * 0.25 - bp.z)
+                        .normalize_or(Vec3::new(-atk, 0.0, 0.0));
+                    let mut tp = bp.add(to_own_goal.scale(4.0));
+                    let min_u = -44.5;
+                    if tp.x * atk < min_u {
+                        tp.x = min_u * atk;
+                    }
+                    tp.z = tp.z.clamp(-PITCH_HALF_Z + 3.0, PITCH_HALF_Z - 3.0);
+                    tp
+                }
+                DefRole::Screen(target_opp) => {
+                    let op = sim.players[target_opp].pos;
+                    let mut tp = bp.lerp(op, 0.40);
+                    tp.x = (tp.x - atk * 1.0).clamp(-PITCH_HALF_X + 6.0, PITCH_HALF_X - 6.0);
+                    tp.z = tp.z.clamp(-PITCH_HALF_Z + 3.0, PITCH_HALF_Z - 3.0);
+                    tp
+                }
+                DefRole::Mark(target_opp) => {
+                    let opp_p = sim.players[target_opp].pos;
+                    let opp_v = sim.players[target_opp].vel;
+                    let opp_pred = opp_p.add(Vec3::new(opp_v.x * 0.14, 0.0, opp_v.z * 0.14));
+                    let opp_u = opp_pred.x * atk;
+                    let tightness = if opp_u < -26.0 { 1.45 } else { 2.35 };
+                    let to_goal = Vec3::new(own_gx - opp_pred.x, 0.0, -opp_pred.z)
+                        .normalize_or(Vec3::new(-atk, 0.0, 0.0));
+                    let to_ball = bp.sub(opp_pred).normalize_or_zero();
+                    let mut tp = opp_pred.add(to_goal.scale(tightness)).add(to_ball.scale(0.45));
+                    if tp.x * atk < -46.0 {
+                        tp.x = -46.0 * atk;
+                    }
+                    tp.x = tp.x.clamp(-PITCH_HALF_X + 4.5, PITCH_HALF_X - 4.5);
+                    tp.z = tp.z.clamp(-PITCH_HALF_Z + 2.5, PITCH_HALF_Z - 2.5);
+                    tp
+                }
+                DefRole::Zone => anchors[team][slot],
+            }
+        } else {
+            match atk_role {
+                AtkRole::BoxCrash(post_mode) => {
+                    let z = match post_mode {
+                        -1 => bp.z.signum() * 3.2,
+                        1 => -bp.z.signum() * 5.2,
+                        _ => 0.0,
+                    };
+                    let x_off = match post_mode {
+                        -1 => 7.0,
+                        1 => 8.0,
+                        _ => 11.5,
+                    };
+                    Vec3::new(gx - atk * x_off, 0.0, z)
+                }
+                AtkRole::ChannelRun(lane_z) => {
+                    let max_u = (blk.opp_offside_u - 1.1).clamp(4.0, 45.5);
+                    let target_u = (ball_u + 11.0).min(max_u);
+                    Vec3::new(target_u * atk, 0.0, lane_z)
+                }
+                AtkRole::Support(side) => {
+                    let side_f = side as f32;
+                    let is_ball_side = side_f * bp.z >= 0.0 || (bp.z.abs() < 4.0 && side < 0);
+                    let fwd_off = if is_ball_side {
+                        if ball_u < 34.0 { 8.5 } else { 2.5 }
+                    } else if ball_u < 24.0 {
+                        5.5
+                    } else {
+                        -1.0
+                    };
+                    let mut u = ball_u + fwd_off;
+                    if u > 0.0 {
+                        u = u.min((blk.opp_offside_u - 1.0).max(0.0));
+                    }
+                    let tx = (u * atk).clamp(-PITCH_HALF_X + 7.0, PITCH_HALF_X - 7.0);
+                    let mut tp = Vec3::new(
+                        tx,
+                        0.0,
+                        (bp.z + side_f * 13.0).clamp(-20.0, 20.0),
+                    );
+                    // 若传球线上有防守球员阻挡，向边侧平移让出清晰传球通道
+                    let opp = 1 - team;
+                    for os in 1..11 {
+                        let oi = opp * 11 + os;
+                        if !sim.players[oi].red_card
+                            && point_to_segment_dist_xz(sim.players[oi].pos, bp, tp) < 2.2
+                        {
+                            tp.z = (tp.z + side_f * 3.0)
+                                .clamp(-PITCH_HALF_Z + 3.0, PITCH_HALF_Z - 3.0);
+                            break;
+                        }
+                    }
+                    tp
+                }
+                AtkRole::Zone => anchors[team][slot],
+            }
+        };
+
+        // 错峰个人视觉反应延迟：接球人/主逼抢者反应快，远端无球球员存在真实反应滞后
+        let react_int = if is_receiver || is_loose_chaser {
+            0.06
+        } else if matches!(def_role, DefRole::Press | DefRole::Cover | DefRole::Intercept) {
+            0.10 + (1.0 - diff) * 0.08
+        } else {
+            0.20 + (1.0 - diff) * 0.14
+        };
+        if sim.players[i].ai_react_timer <= 0.0
+            || sim.players[i].ai_cached_target.xz_len() < 0.001
+            || (is_receiver && sim.players[i].ai_cached_target.dist_xz(target) > 6.0)
+        {
+            sim.players[i].ai_cached_target = target;
+            sim.players[i].ai_react_timer = react_int;
+        }
+        let eff_target = sim.players[i].ai_cached_target;
+
+        let delta = eff_target.sub(p_pos);
+        let dist = delta.xz_len();
+        let aggressive = is_receiver
+            || is_loose_chaser
+            || matches!(def_role, DefRole::Press | DefRole::Intercept)
+            || sim.players[i].one_two_sprint > 0.0
+            || matches!(atk_role, AtkRole::ChannelRun(_) | AtkRole::BoxCrash(_));
+        let sprint = (is_receiver && dist > 1.8)
+            || (aggressive && dist > 3.6)
+            || (matches!(def_role, DefRole::Mark(_) | DefRole::Cover) && dist > 5.5);
+        let speed_cap = if is_receiver {
+            sim.players[i].move_speed_cap(sprint, false)
+        } else {
+            sim.players[i].move_speed_cap(sprint, false) * (0.80 + 0.16 * diff)
+        };
+
+        let look = bp.sub(p_pos);
+        let look_ang = if look.xz_len() > 0.3 {
+            Some(look.z.atan2(look.x))
+        } else {
+            None
+        };
+        if aggressive {
+            if dist > 0.28 {
+                sim.players[i].steer_with_inertia(delta, speed_cap, dt, None);
+            } else {
+                sim.players[i].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_ang);
+            }
+        } else if dist > 0.45 {
+            let ramp = (dist / 1.5).clamp(0.28, 1.0);
+            let look_ov = if dist < 2.8 { look_ang } else { None };
+            sim.players[i].steer_with_inertia(delta, speed_cap * ramp, dt, look_ov);
+        } else {
+            sim.players[i].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_ang);
+        }
+
+        // 防守主动抢断与战术铲球（禁区内严禁 AI 盲目铲球送点）
+        if def_role == DefRole::Press && !has_team_ball && sim.players[i].kick_cd <= 0.0 {
+            if let Some(oi) = owner {
+                let carrier_pos = sim.players[oi].pos;
+                let d_carrier = p_pos.dist_xz(carrier_pos);
+                let d_ball = p_pos.dist_xz(bp);
+                let goal_side = p_pos.x * atk <= carrier_pos.x * atk + 0.6;
+                if d_ball < 0.92 && d_carrier < 1.25 {
+                    let bonus = if goal_side || sim.players[i].defense > 0.78 {
+                        1.25
+                    } else {
+                        1.0
+                    };
+                    let prob = ((4.2 + 5.8 * diff) * dt * bonus).clamp(0.05, 0.45);
+                    if sim.rng.f32() < prob {
+                        sim.attempt_standing_tackle(i);
+                    }
+                } else if diff >= 0.72
+                    && (1.15..=2.05).contains(&d_ball)
+                    && carrier_pos.x * atk < 2.0
+                    && sim.players[oi].vel.xz_len() > 4.2
+                    && goal_side
+                    && ((p_pos.x - own_gx).abs() > PENALTY_BOX_X + 1.5
+                        || p_pos.z.abs() > PENALTY_BOX_HALF_Z + 1.0)
+                {
+                    if sim.rng.f32() < 0.55 * diff * dt {
+                        let slide_dir = bp.sub(p_pos).normalize_or_zero();
+                        sim.attempt_slide_tackle(i, slide_dir);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 评估持球者所有队友的传球/直塞效用，返回 (最佳队友下标, 效用分, 是否倾向直塞)。
+pub fn evaluate_best_pass_target(sim: &MatchSim, oi: usize) -> Option<(usize, f32, bool)> {
+    let team = oi / 11;
+    let opp = 1 - team;
+    let atk = sim.attack_dir(team);
+    let pos = sim.players[oi].pos;
+    let carrier_u = pos.x * atk;
+    let opp_offside_u = compute_offside_line_u(sim, team);
+
+    let mut best: Option<(usize, f32, bool)> = None;
+    let mut best_score = -1e9f32;
+
+    for slot in 1..11 {
+        let m = team * 11 + slot;
+        if m == oi || sim.players[m].red_card {
+            continue;
+        }
+        let mp = sim.players[m].pos;
+        let dist = pos.dist_xz(mp);
+        if !(5.5..=42.0).contains(&dist) {
+            continue;
+        }
+
+        // 传球走廊净空 + 接球人周围空当
+        let mut lane_clear = f32::MAX;
+        let mut recv_space = f32::MAX;
+        for os in 1..11 {
+            let j = opp * 11 + os;
+            if sim.players[j].red_card {
+                continue;
+            }
+            let op = sim.players[j].pos;
+            let ld = point_to_segment_dist_xz(op, pos, mp);
+            if ld < lane_clear {
+                lane_clear = ld;
+            }
+            let rd = op.dist_xz(mp);
+            if rd < recv_space {
+                recv_space = rd;
+            }
+        }
+
+        let m_u = mp.x * atk;
+        let delta_u = m_u - carrier_u;
+        // 底线/肋部倒三角回敲禁区属于极具威胁的进攻配合，而非保守回传
+        let is_box_cutback =
+            carrier_u > 35.0 && m_u > 27.0 && mp.z.abs() < 13.5 && delta_u > -10.0;
+        let prog = if is_box_cutback {
+            0.90
+        } else if delta_u >= 0.0 {
+            (delta_u / 20.0).min(1.0) * 0.95
+        } else {
+            (delta_u / 14.0).max(-1.65)
+        };
+        let mut back_pen = 0.0f32;
+        if !is_box_cutback && carrier_u > 14.0 && delta_u < -4.0 {
+            back_pen -= 0.85;
+            if m_u < 6.0 {
+                back_pen -= 0.55;
+            }
+        }
+        if !is_box_cutback
+            && carrier_u > 12.0
+            && sim.players[m].role == PlayerRole::Def
+            && delta_u < -3.0
+        {
+            back_pen -= 0.65;
+        }
+        let xt_bonus = if m_u > 30.0 && mp.z.abs() < 16.0 {
+            0.68
+        } else if m_u > 16.0 && mp.z.abs() < 18.0 {
+            0.34
+        } else {
+            0.0
+        };
+        let switch_bonus = if carrier_u > 5.0
+            && delta_u >= -2.0
+            && (mp.z - pos.z).abs() > 12.0
+            && recv_space > 4.0
+        {
+            0.28
+        } else {
+            0.0
+        };
+        let lane_pen = if lane_clear < 1.25 { -1.55 } else { 0.0 };
+        let offside = m_u > opp_offside_u - 0.4 && m_u > 0.0;
+        let offside_pen = if offside { -2.0 } else { 0.0 };
+
+        // 前方空当适合直塞
+        let mut prefer_through = false;
+        let mut through_bonus = 0.0f32;
+        if m_u > carrier_u + 3.0 && !offside && m_u + 10.0 < PITCH_HALF_X - 6.0 {
+            let lead_pt = Vec3::new(mp.x + atk * 8.0, 0.0, mp.z);
+            let mut space_open = true;
+            for os in 1..11 {
+                let j = opp * 11 + os;
+                if !sim.players[j].red_card && sim.players[j].pos.dist_xz(lead_pt) < 5.0 {
+                    space_open = false;
+                    break;
+                }
+            }
+            if space_open {
+                prefer_through = true;
+                through_bonus = 0.42;
+            }
+        }
+
+        let fwd_link_bonus = if delta_u >= 1.5 && lane_clear >= 1.5 && !offside {
+            0.28
+        } else {
+            0.0
+        };
+        let score = prog
+            + recv_space.min(6.0) * 0.085
+            + lane_clear.min(3.2) * 0.14
+            + xt_bonus
+            + switch_bonus
+            + through_bonus
+            + fwd_link_bonus
+            + lane_pen
+            + offside_pen
+            + back_pen;
+        if score > best_score {
+            best_score = score;
+            best = Some((m, score, prefer_through));
+        }
+    }
+
+    best
+}
+
+fn ai_ball_carrier(sim: &mut MatchSim, oi: usize, dt: f32, diff: f32, can_decide: bool) {
+    // 若已进入射门蓄力引腿阶段，交由 step_pending_shot 推进击球
+    if sim.players[oi].action == PlayerAction::ShotWindup {
+        return;
+    }
+    let team = oi / 11;
+    let opp = 1 - team;
+    let atk = sim.attack_dir(team);
+    let gx = sim.target_goal_x(team);
+    let pos = sim.players[oi].pos;
+    // 停球缓冲阶段先稳住重心并顺势带出一小步，禁止零延迟秒传秒射
+    if sim.players[oi].action == PlayerAction::Trapping {
+        let carry = Vec3::new(gx - pos.x, 0.0, -pos.z * 0.3).normalize_or(Vec3::new(atk, 0.0, 0.0));
+        let spd = sim.players[oi].move_speed_cap(false, true) * 0.55;
+        sim.players[oi].steer_with_inertia(carry, spd, dt, None);
+        return;
+    }
+    let hold_t = sim.players[oi].possession_time;
+    let carrier_u = pos.x * atk;
+    let dist_to_goal = ((gx - pos.x).powi(2) + pos.z.powi(2)).sqrt();
+
+    let mut nearest_opp = f32::MAX;
+    for s in 0..11 {
+        let j = opp * 11 + s;
+        if sim.players[j].red_card {
+            continue;
+        }
+        let d = sim.players[j].pos.dist_xz(pos);
+        if d < nearest_opp {
+            nearest_opp = d;
+        }
+    }
+
+    let best_pass = evaluate_best_pass_target(sim, oi);
+    let best_pass_score = best_pass.map(|(_, sc, _)| sc).unwrap_or(-10.0);
+
+    // 1) 己方禁区深处遇紧逼且无安全传球点：立即大脚解围
+    if carrier_u < -33.0
+        && nearest_opp < 2.8
+        && best_pass_score < 0.35
+        && sim.players[oi].kick_cd <= 0.0
+    {
+        let side = if pos.z.abs() > 1.0 {
+            pos.z.signum()
+        } else {
+            1.0
+        };
+        sim.perform_long_pass(oi, Vec2::new(atk, side * 0.45), 0.78, true);
+        return;
+    }
+
+    let sudden_pressure =
+        hold_t >= 0.38 && nearest_opp < 2.1 && sim.players[oi].kick_cd <= 0.0 && sim.rng.f32() < 0.08;
+
+    if can_decide || sudden_pressure {
+        // 2) 射门效用评估（需先停球站稳 >= 0.32s）
+        if hold_t >= 0.32 && dist_to_goal < 28.0 && pos.z.abs() < 19.5 {
+            let gk_pos = sim.players[opp * 11].pos;
+            let corner_sign = if gk_pos.z.abs() > 0.35 {
+                -gk_pos.z.signum()
+            } else if sim.rng.f32() < 0.5 {
+                1.0
+            } else {
+                -1.0
+            };
+            let gz = corner_sign * sim.rng.range(0.46, 0.72);
+            let corner_pos = Vec3::new(gx, 0.0, gz * GOAL_HALF_Z);
+            let mut shot_lane_clear = f32::MAX;
+            for os in 1..11 {
+                let j = opp * 11 + os;
+                if sim.players[j].red_card {
+                    continue;
+                }
+                let op = sim.players[j].pos;
+                if op.dist_xz(pos) < dist_to_goal {
+                    let ld = point_to_segment_dist_xz(op, pos, corner_pos);
+                    if ld < shot_lane_clear {
+                        shot_lane_clear = ld;
+                    }
+                }
+            }
+            let shoot_acc = sim.players[oi].shoot_acc;
+            let u_shoot = (1.15 - dist_to_goal / 28.0) * 1.15
+                + 0.28 * shoot_acc
+                + if shot_lane_clear > 1.75 {
+                    0.35
+                } else if shot_lane_clear > 1.15 {
+                    -0.30
+                } else {
+                    -0.62
+                }
+                - (pos.z.abs() / 22.0) * 0.45;
+            let threshold = if dist_to_goal < 14.5 { 0.54 } else { 0.68 };
+            if u_shoot > threshold {
+                let power = (0.46 + dist_to_goal * 0.014).clamp(0.46, 0.80);
+                let chip = (gk_pos.x - gx).abs() > 4.5 && dist_to_goal < 14.5;
+                let finesse = pos.z.abs() > 4.5 && dist_to_goal > 11.0;
+                sim.begin_shot_windup(oi, Vec2::new(atk, gz), power, chip, finesse, false);
+                return;
+            }
+        }
+
+        // 3) 边路深入进攻三区且禁区内有队友包抄 -> 果断传中（除非禁区内已有绝佳倒三角/直传点）
+        if hold_t >= 0.45 && pos.z.abs() > 13.5 && (gx - pos.x).abs() < 24.0 {
+            let mut box_mates = 0usize;
+            for s in 1..11 {
+                let m = team * 11 + s;
+                if m == oi || sim.players[m].red_card {
+                    continue;
+                }
+                let mp = sim.players[m].pos;
+                if (gx - mp.x).abs() < 18.0 && mp.z.abs() < 13.0 {
+                    box_mates += 1;
+                }
+            }
+            let best_pass_is_box_attack = best_pass
+                .map(|(mi, _, _)| {
+                    let mp = sim.players[mi].pos;
+                    let mu = mp.x * atk;
+                    mu > 30.0 && mp.z.abs() < 13.5 && mu >= carrier_u - 8.0
+                })
+                .unwrap_or(false);
+            if box_mates > 0 && !(best_pass_is_box_attack && best_pass_score > 1.25) {
+                sim.perform_long_pass(oi, Vec2::new(atk * 0.35, -pos.z.signum()), 0.62, true);
+                return;
+            }
+        }
+
+        // 4) 选择最佳效用队友进行短传 / 直塞 / 长传转移（前场严禁无压迫回传，后场/开球允许安全出球）
+        let min_pass_hold = if nearest_opp < 4.0 {
+            0.42
+        } else {
+            0.58 + (1.0 - diff) * 0.18
+        };
+        if let Some((mi, sc, prefer_through)) = best_pass {
+            let m_pos = sim.players[mi].pos;
+            let m_u = m_pos.x * atk;
+            let delta_u = m_u - carrier_u;
+            let is_cutback = carrier_u > 35.0 && m_u > 27.0 && m_pos.z.abs() < 13.5;
+            let is_backpass = !is_cutback && delta_u < -4.0;
+            let block_backpass = is_backpass
+                && carrier_u > 10.0
+                && ((carrier_u > 16.0 && nearest_opp > 2.3) || nearest_opp > 3.2);
+            let should_pass = if block_backpass {
+                false
+            } else if is_backpass {
+                if carrier_u <= 10.0 {
+                    hold_t >= min_pass_hold && sc > 0.10
+                } else {
+                    hold_t >= min_pass_hold && nearest_opp < 2.8 && sc > 0.45
+                }
+            } else {
+                (hold_t >= min_pass_hold
+                    && ((nearest_opp < 6.5 && delta_u >= 1.0 && sc > 0.45)
+                        || (nearest_opp < 5.0 && sc > 0.18)
+                        || sc > 0.58))
+                    || (sudden_pressure && sc > -0.1)
+            };
+            if should_pass {
+                let mp = m_pos;
+                let to_m = mp.sub(pos);
+                let dist = to_m.xz_len();
+                let dir2 = Vec2::new(to_m.x, to_m.z).normalize_or_zero();
+                let pwr = ((dist - 6.0) / 36.0).clamp(0.24, 0.80);
+                if dist > 26.0 && !prefer_through {
+                    sim.perform_long_pass(oi, dir2, pwr, true);
+                } else {
+                    sim.perform_pass(oi, dir2, pwr, prefer_through, false);
+                }
+                return;
+            }
+        }
+    }
+
+    // 5) 多方向 Context-Steering 避障盘带：主动绕开前方防守者冲向空当与球门
+    let to_goal = Vec2::new(gx - pos.x, -pos.z * 0.45).normalize_or_zero();
+    let base_ang = to_goal.y.atan2(to_goal.x);
+    let cand_degs: [f32; 9] = [-90.0, -65.0, -42.0, -20.0, 0.0, 20.0, 42.0, 65.0, 90.0];
+
+    let mut best_dir = Vec3::new(to_goal.x, 0.0, to_goal.y);
+    let mut best_sc = -1e9f32;
+    for deg in cand_degs {
+        let ang = base_ang + deg.to_radians();
+        let dx = ang.cos();
+        let dz = ang.sin();
+        let prog_w = if carrier_u > 12.0 { 1.28 } else { 1.15 };
+        let mut sc = (dx * to_goal.x + dz * to_goal.y) * prog_w;
+        if carrier_u > 12.0 && dx * atk < 0.0 {
+            sc -= 0.45;
+        }
+
+        // 边线/底线安全惩罚
+        let probe_x = pos.x + dx * 4.5;
+        let probe_z = pos.z + dz * 4.5;
+        if probe_x.abs() > PITCH_HALF_X - 3.5 {
+            sc -= (probe_x.abs() - (PITCH_HALF_X - 3.5)) * 0.65;
+        }
+        if probe_z.abs() > PITCH_HALF_Z - 3.5 {
+            sc -= (probe_z.abs() - (PITCH_HALF_Z - 3.5)) * 0.65;
+        }
+
+        // 防守球员斥力避让
+        for os in 0..11 {
+            let j = opp * 11 + os;
+            if sim.players[j].red_card {
+                continue;
+            }
+            let rel_x = sim.players[j].pos.x - pos.x;
+            let rel_z = sim.players[j].pos.z - pos.z;
+            let dist = (rel_x * rel_x + rel_z * rel_z).sqrt();
+            if dist < 8.5 && dist > 0.05 {
+                let align = (rel_x * dx + rel_z * dz) / dist;
+                if rel_x * dx + rel_z * dz > -0.5 {
+                    let prox = 1.0 - dist / 8.5;
+                    sc -= prox * prox * (0.4 + 0.8 * align.max(0.0)) * 2.1;
+                }
+            }
+        }
+
+        // 边路进入进攻三区时略微鼓励内切射门或下底传中
+        if carrier_u > 28.0 && pos.z.abs() > 14.0 {
+            let inward = -pos.z.signum() * dz;
+            sc += inward * 0.14;
+        }
+
+        if sc > best_sc {
+            best_sc = sc;
+            best_dir = Vec3::new(dx, 0.0, dz);
+        }
+    }
+
+    let sprint = nearest_opp > 4.2 && dist_to_goal > 16.0;
+    let spd = sim.players[oi].move_speed_cap(sprint, true) * (0.80 + 0.16 * diff);
+    sim.players[oi].steer_with_inertia(best_dir, spd, dt, None);
+}
+
+pub(crate) fn update_goalkeeper(sim: &mut MatchSim, gk_idx: usize, dt: f32, diff: f32) {
+    if matches!(
+        sim.players[gk_idx].action,
+        PlayerAction::GkDiving
+            | PlayerAction::GkDiveRecover
+            | PlayerAction::GkPickup
+            | PlayerAction::GkThrowing
+            | PlayerAction::Kicking
+            | PlayerAction::Jumping
+    ) {
+        return;
+    }
+
+    let team = gk_idx / 11;
+    let own_gx = sim.own_goal_x(team);
+    let atk = sim.attack_dir(team);
+    let bp = sim.ball.pos;
+    let bv = sim.ball.vel;
+
+    // 面对射门预测落点并飞身侧扑/跃起高球抱球
+    let heading_to_goal = bv.x * atk < -5.0 && (bp.x - own_gx).abs() < 28.0;
+    if heading_to_goal && sim.ball.owner.is_none() {
+        let t = ((own_gx - bp.x) / bv.x).clamp(0.05, 1.4);
+        let pred_z = (bp.z + bv.z * t).clamp(-GOAL_HALF_Z, GOAL_HALF_Z);
+        let pred_y = (bp.y + bv.y * t - 0.5 * 13.0 * t * t).clamp(0.2, 3.0);
+        let dz = pred_z - sim.players[gk_idx].pos.z;
+        if (bp.x - own_gx).abs() < 16.5 && t <= 0.72 && sim.players[gk_idx].action == PlayerAction::Normal {
+            if dz.abs() > 0.42 {
+                let dive_dir = dz.signum();
+                sim.players[gk_idx].action = PlayerAction::GkDiving;
+                sim.players[gk_idx].action_timer = 0.68;
+                sim.players[gk_idx].dive_dir = dive_dir;
+                let dive_spd = (5.0 + sim.players[gk_idx].gk * 2.6) * (0.82 + 0.20 * diff);
+                let dive_vy = 1.9 + (pred_y - 0.7).clamp(0.0, 1.3);
+                sim.players[gk_idx].vel = Vec3::new(0.0, dive_vy, dive_dir * dive_spd);
+                return;
+            } else if pred_y > 1.55 {
+                sim.players[gk_idx].action = PlayerAction::Jumping;
+                sim.players[gk_idx].action_timer = 0.56;
+                sim.players[gk_idx].vel = Vec3::new(0.0, 3.4, dz * 2.2);
+                return;
+            }
+        }
+        let target = Vec3::new(own_gx + atk * 1.4, 0.0, pred_z);
+        move_gk_toward(sim, gk_idx, target, 5.0 + diff * 1.4, dt);
+        return;
+    }
+
+    // 2) 禁区内无人控制滚地球：若无队友更近，守门员主动出击抱球/解围
+    let in_own_box = (bp.x - own_gx).abs() < 14.0 && bp.z.abs() < 12.5;
+    if sim.ball.owner.is_none() && in_own_box {
+        let gk_d = sim.players[gk_idx].pos.dist_xz(bp);
+        let mut mate_closer = false;
+        for slot in 1..11 {
+            let mi = team * 11 + slot;
+            if !sim.players[mi].red_card && sim.players[mi].pos.dist_xz(bp) + 1.5 < gk_d {
+                mate_closer = true;
+                break;
+            }
+        }
+        if !mate_closer {
+            let spd = sim.players[gk_idx].move_speed_cap(true, false);
+            move_gk_toward(sim, gk_idx, Vec3::new(bp.x, 0.0, bp.z), spd, dt);
+            return;
+        }
+    }
+
+    // 3) 对方持球突入禁区：主动缩小射门角度
+    if let Some(o) = sim.ball.owner {
+        if o / 11 != team && (bp.x - own_gx).abs() < 12.5 && bp.z.abs() < 10.0 {
+            let dist_b = (bp.x - own_gx).abs();
+            let step_out = (dist_b * 0.45).clamp(2.2, 6.2);
+            let gz = (bp.z * 0.45).clamp(-GOAL_HALF_Z, GOAL_HALF_Z);
+            let target = Vec3::new(own_gx + atk * step_out, 0.0, gz);
+            move_gk_toward(sim, gk_idx, target, 5.0 + diff * 1.1, dt);
+            return;
+        }
+    }
+
+    // 常规角平分线站位
+    let gx_off = if (bp.x - own_gx).abs() < 22.0 { 3.2 } else { 1.8 };
+    let gz = (bp.z * 0.28).clamp(-GOAL_HALF_Z * 0.78, GOAL_HALF_Z * 0.78);
+    let target = Vec3::new(own_gx + atk * gx_off, 0.0, gz);
+    move_gk_toward(sim, gk_idx, target, 4.2, dt);
+}
+
+/// 界外球目标评估：FIFA 第 15 条规则界外球无越位，优先选择球道畅通、摆脱盯防、向前的接应点。
+pub fn select_best_throw_in_target(
+    sim: &MatchSim,
+    team: usize,
+    taker: usize,
+    aim_dir: Option<Vec3>,
+) -> Option<usize> {
+    let throw_pos = sim.set_piece_pos;
+    let atk = sim.attack_dir(team);
+    let opp = 1 - team;
+    let side_sign = if throw_pos.z >= 0.0 { 1.0 } else { -1.0 };
+    let inbound = -side_sign;
+    let aim_norm = aim_dir.map(|d| Vec3::new(d.x, 0.0, d.z).normalize_or_zero());
+
+    let mut best = None;
+    let mut best_score = -1e9f32;
+    for slot in 1..11 {
+        let i = team * 11 + slot;
+        if i == taker || sim.players[i].red_card {
+            continue;
+        }
+        let mp = sim.players[i].pos;
+        if (mp.z - throw_pos.z) * inbound < 1.2 {
+            continue;
+        }
+        let delta = Vec3::new(mp.x - throw_pos.x, 0.0, mp.z - throw_pos.z);
+        let dist = delta.xz_len();
+        if !(3.0..=26.0).contains(&dist) {
+            continue;
+        }
+        let dir = delta.scale(1.0 / dist);
+        let mut align_bonus = 0.0f32;
+        if let Some(ad) = aim_norm {
+            if ad.xz_len() > 0.1 {
+                let align = dir.dot(ad);
+                if align < 0.45 {
+                    continue;
+                }
+                align_bonus = align * 2.4;
+            }
+        }
+
+        let mut recv_space = f32::MAX;
+        let mut lane_clear = f32::MAX;
+        for os in 0..11 {
+            let j = opp * 11 + os;
+            if sim.players[j].red_card {
+                continue;
+            }
+            let op = sim.players[j].pos;
+            let d_recv = op.dist_xz(mp);
+            if d_recv < recv_space {
+                recv_space = d_recv;
+            }
+            if op.dist_xz(throw_pos) < dist + 1.5 {
+                let ld = point_to_segment_dist_xz(op, throw_pos, mp);
+                if ld < lane_clear {
+                    lane_clear = ld;
+                }
+            }
+        }
+
+        let lane_pen = if lane_clear < 1.3 { -1.3 } else { 0.0 };
+        let prog = ((mp.x - throw_pos.x) * atk / 18.0).clamp(-0.35, 0.75) * 0.65;
+        let score = recv_space.min(6.5) * 0.24
+            + lane_clear.min(3.0) * 0.16
+            + lane_pen
+            - (dist - 11.0).abs() * 0.04
+            + prog
+            + align_bonus;
+
+        if score > best_score {
+            best_score = score;
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// 界外球期间的实时战术 AI：进攻方 4 名附近队友主动跑位拉扯接应（短接/沿边前插/内线支点/后方保护），
+/// 防守方同步紧逼盯人、封堵发球线路并遵守 2m 退距规则，其余球员向球侧紧凑横移。
+pub fn update_throw_in_ai(sim: &mut MatchSim, dt: f32) {
+    let team = sim.set_piece_team;
+    let opp = 1 - team;
+    let taker = sim.set_piece_taker;
+    let throw_pos = sim.set_piece_pos;
+    let side_sign = if throw_pos.z >= 0.0 { 1.0 } else { -1.0 };
+    let inbound = -side_sign;
+    let atk = sim.attack_dir(team);
+    let diff = sim.cfg.difficulty.skill();
+    let t_wave = sim.frame_count as f32 * (1.0 / 60.0) * 2.1;
+
+    // 1) 进攻方选出距离发球点最近的 4 名外场队友（零堆分配）
+    let mut recv_slots = [None; 4];
+    let mut recv_dists = [f32::MAX; 4];
+    let mut is_recv = [false; 11];
+    for slot in 1..11 {
+        let i = team * 11 + slot;
+        if i == taker || sim.players[i].red_card {
+            continue;
+        }
+        let d = sim.players[i].pos.dist_xz(throw_pos);
+        for k in 0..4 {
+            if d < recv_dists[k] {
+                for m in (k + 1..4).rev() {
+                    recv_dists[m] = recv_dists[m - 1];
+                    recv_slots[m] = recv_slots[m - 1];
+                }
+                recv_dists[k] = d;
+                recv_slots[k] = Some(slot);
+                break;
+            }
+        }
+    }
+
+    let recv_targets = [
+        // 0: 短距离拉边接应（左右轻摆晃开盯人）
+        Vec3::new(
+            (throw_pos.x + atk * (2.5 + 2.8 * t_wave.sin()))
+                .clamp(-PITCH_HALF_X + 3.5, PITCH_HALF_X - 3.5),
+            0.0,
+            (throw_pos.z + inbound * (6.2 + 1.5 * (t_wave * 0.85).cos()))
+                .clamp(-PITCH_HALF_Z + 2.2, PITCH_HALF_Z - 2.2),
+        ),
+        // 1: 沿边前插（利用界外球无越位规则拉开纵深）
+        Vec3::new(
+            (throw_pos.x + atk * (12.5 + 3.2 * (t_wave * 0.9 + 1.1).sin()))
+                .clamp(-PITCH_HALF_X + 3.0, PITCH_HALF_X - 3.0),
+            0.0,
+            (throw_pos.z + inbound * (4.6 + 1.5 * (t_wave * 0.75).cos()))
+                .clamp(-PITCH_HALF_Z + 2.0, PITCH_HALF_Z - 2.0),
+        ),
+        // 2: 内线三角支点
+        Vec3::new(
+            (throw_pos.x + atk * (5.2 + 2.2 * (t_wave * 0.75 + 2.3).cos()))
+                .clamp(-PITCH_HALF_X + 4.5, PITCH_HALF_X - 4.5),
+            0.0,
+            (throw_pos.z + inbound * (12.2 + 1.8 * (t_wave * 0.8).sin()))
+                .clamp(-PITCH_HALF_Z + 2.5, PITCH_HALF_Z - 2.5),
+        ),
+        // 3: 后侧安全接应/回做点
+        Vec3::new(
+            (throw_pos.x - atk * (7.8 + 1.8 * (t_wave * 0.7).sin()))
+                .clamp(-PITCH_HALF_X + 5.0, PITCH_HALF_X - 5.0),
+            0.0,
+            (throw_pos.z + inbound * (8.2 + 1.4 * (t_wave * 0.65).cos()))
+                .clamp(-PITCH_HALF_Z + 2.5, PITCH_HALF_Z - 2.5),
+        ),
+    ];
+
+    for k in 0..4 {
+        if let Some(slot) = recv_slots[k] {
+            is_recv[slot] = true;
+            let idx = team * 11 + slot;
+            let target = recv_targets[k];
+            let p_pos = sim.players[idx].pos;
+            let delta = target.sub(p_pos);
+            let dist = delta.xz_len();
+            let spd = sim.players[idx].move_speed_cap(dist > 6.5, false)
+                * if dist > 5.0 { 0.92 } else { 0.76 };
+            let look_throw = if dist < 2.2 {
+                let to_t = throw_pos.sub(p_pos);
+                if to_t.xz_len() > 0.2 {
+                    Some(to_t.z.atan2(to_t.x))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if dist > 0.25 {
+                sim.players[idx].steer_with_inertia(delta, spd, dt, look_throw);
+            } else {
+                sim.players[idx].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_throw);
+            }
+        }
+    }
+
+    // 进攻方其余外场队友整体向球侧紧凑移动
+    let atk_block = build_team_block(sim, team, true);
+    let bp = sim.ball.pos;
+    for slot in 1..11 {
+        let idx = team * 11 + slot;
+        if idx == taker || is_recv[slot] || sim.players[idx].red_card {
+            continue;
+        }
+        let anchor = atk_block.zonal_anchor(sim.players[idx].home_anchor, sim.players[idx].role, bp);
+        let target = Vec3::new(
+            lerp(anchor.x, throw_pos.x, 0.16).clamp(-PITCH_HALF_X + 4.5, PITCH_HALF_X - 4.5),
+            0.0,
+            lerp(anchor.z, throw_pos.z + inbound * 16.0, 0.28)
+                .clamp(-PITCH_HALF_Z + 2.5, PITCH_HALF_Z - 2.5),
+        );
+        let p_pos = sim.players[idx].pos;
+        let delta = target.sub(p_pos);
+        let dist = delta.xz_len();
+        let look_throw = if dist < 1.8 {
+            let to_t = throw_pos.sub(p_pos);
+            if to_t.xz_len() > 0.2 {
+                Some(to_t.z.atan2(to_t.x))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let spd = sim.players[idx].move_speed_cap(false, false) * 0.80;
+        if dist > 0.35 {
+            sim.players[idx].steer_with_inertia(delta, spd, dt, look_throw);
+        } else {
+            sim.players[idx].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_throw);
+        }
+    }
+    update_goalkeeper(sim, team * 11, dt, diff);
+
+    // 2) 防守方紧盯前 3 名接应点，另派 1 人封堵发球线路（严格遵守 >= 2m 退距规则）
+    let mut used = [false; 11];
+    let opp_own_goal = Vec3::new(sim.own_goal_x(opp), 0.0, 0.0);
+    for k in 0..3 {
+        let Some(r_slot) = recv_slots[k] else {
+            continue;
+        };
+        let r_idx = team * 11 + r_slot;
+        let recv_pos = sim.players[r_idx].pos;
+        let mut best_slot = None;
+        let mut best_d = f32::MAX;
+        for d_slot in 1..11 {
+            if used[d_slot] {
+                continue;
+            }
+            let d_idx = opp * 11 + d_slot;
+            if sim.players[d_idx].red_card {
+                continue;
+            }
+            let d = sim.players[d_idx].pos.dist_xz(recv_pos);
+            if d < best_d {
+                best_d = d;
+                best_slot = Some(d_slot);
+            }
+        }
+        if let Some(d_slot) = best_slot {
+            used[d_slot] = true;
+            let d_idx = opp * 11 + d_slot;
+            let to_goal = opp_own_goal.sub(recv_pos).normalize_or(Vec3::new(-atk, 0.0, 0.0));
+            let to_throw = throw_pos.sub(recv_pos).normalize_or(Vec3::new(0.0, 0.0, -inbound));
+            let mut mark_pos = recv_pos.add(to_goal.scale(1.15)).add(to_throw.scale(0.85));
+            mark_pos.x = mark_pos.x.clamp(-PITCH_HALF_X + 2.0, PITCH_HALF_X - 2.0);
+            mark_pos.z = mark_pos.z.clamp(-PITCH_HALF_Z + 1.8, PITCH_HALF_Z - 1.8);
+            if mark_pos.dist_xz(throw_pos) < 2.6 {
+                let away = mark_pos.sub(throw_pos).normalize_or(Vec3::new(0.0, 0.0, inbound));
+                mark_pos = throw_pos.add(away.scale(2.75));
+                mark_pos.x = mark_pos.x.clamp(-PITCH_HALF_X + 2.0, PITCH_HALF_X - 2.0);
+                mark_pos.z = mark_pos.z.clamp(-PITCH_HALF_Z + 1.8, PITCH_HALF_Z - 1.8);
+            }
+            mark_pos.y = 0.0;
+            let p_pos = sim.players[d_idx].pos;
+            let delta = mark_pos.sub(p_pos);
+            let dist = delta.xz_len();
+            let spd = sim.players[d_idx].move_speed_cap(dist > 4.5, false) * 0.90;
+            let look_throw = if dist < 2.2 {
+                let to_t = throw_pos.sub(p_pos);
+                if to_t.xz_len() > 0.2 {
+                    Some(to_t.z.atan2(to_t.x))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if dist > 0.25 {
+                sim.players[d_idx].steer_with_inertia(delta, spd, dt, look_throw);
+            } else {
+                sim.players[d_idx].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_throw);
+            }
+        }
+    }
+
+    // 1 名发球线封堵者（距离发球点 >= 3.0m）
+    let screen_pos = Vec3::new(
+        (throw_pos.x + atk * 2.0).clamp(-PITCH_HALF_X + 3.0, PITCH_HALF_X - 3.0),
+        0.0,
+        (throw_pos.z + inbound * 3.6).clamp(-PITCH_HALF_Z + 2.2, PITCH_HALF_Z - 2.2),
+    );
+    let mut best_screen = None;
+    let mut best_sd = f32::MAX;
+    for d_slot in 1..11 {
+        if used[d_slot] {
+            continue;
+        }
+        let d_idx = opp * 11 + d_slot;
+        if sim.players[d_idx].red_card {
+            continue;
+        }
+        let d = sim.players[d_idx].pos.dist_xz(screen_pos);
+        if d < best_sd {
+            best_sd = d;
+            best_screen = Some(d_slot);
+        }
+    }
+    if let Some(d_slot) = best_screen {
+        used[d_slot] = true;
+        let d_idx = opp * 11 + d_slot;
+        let p_pos = sim.players[d_idx].pos;
+        let delta = screen_pos.sub(p_pos);
+        let dist = delta.xz_len();
+        let spd = sim.players[d_idx].move_speed_cap(dist > 4.5, false) * 0.88;
+        let to_t = throw_pos.sub(p_pos);
+        let look_throw = if dist < 2.2 && to_t.xz_len() > 0.2 {
+            Some(to_t.z.atan2(to_t.x))
+        } else {
+            None
+        };
+        if dist > 0.25 {
+            sim.players[d_idx].steer_with_inertia(delta, spd, dt, look_throw);
+        } else {
+            sim.players[d_idx].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_throw);
+        }
+    }
+
+    // 防守方其余队员向发球侧紧凑保护并维持防线高度
+    let def_block = build_team_block(sim, opp, false);
+    for d_slot in 1..11 {
+        if used[d_slot] {
+            continue;
+        }
+        let d_idx = opp * 11 + d_slot;
+        if sim.players[d_idx].red_card {
+            continue;
+        }
+        let anchor = def_block.zonal_anchor(sim.players[d_idx].home_anchor, sim.players[d_idx].role, bp);
+        let mut target = Vec3::new(
+            anchor.x,
+            0.0,
+            lerp(anchor.z, throw_pos.z + inbound * 18.0, 0.30)
+                .clamp(-PITCH_HALF_Z + 2.5, PITCH_HALF_Z - 2.5),
+        );
+        if target.dist_xz(throw_pos) < 2.6 {
+            let away = target.sub(throw_pos).normalize_or(Vec3::new(0.0, 0.0, inbound));
+            target = throw_pos.add(away.scale(2.75));
+            target.x = target.x.clamp(-PITCH_HALF_X + 2.5, PITCH_HALF_X - 2.5);
+            target.z = target.z.clamp(-PITCH_HALF_Z + 2.5, PITCH_HALF_Z - 2.5);
+        }
+        target.y = 0.0;
+        let p_pos = sim.players[d_idx].pos;
+        let delta = target.sub(p_pos);
+        let dist = delta.xz_len();
+        let look_throw = if dist < 1.8 {
+            let to_t = throw_pos.sub(p_pos);
+            if to_t.xz_len() > 0.2 {
+                Some(to_t.z.atan2(to_t.x))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let spd = sim.players[d_idx].move_speed_cap(false, false) * 0.80;
+        if dist > 0.35 {
+            sim.players[d_idx].steer_with_inertia(delta, spd, dt, look_throw);
+        } else {
+            sim.players[d_idx].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_throw);
+        }
+    }
+    update_goalkeeper(sim, opp * 11, dt, diff);
+}
+
+fn move_gk_toward(sim: &mut MatchSim, gk_idx: usize, target: Vec3, speed: f32, dt: f32) {
+    let delta = target.sub(sim.players[gk_idx].pos);
+    let dist = delta.xz_len();
+    let look = sim.ball.pos.sub(sim.players[gk_idx].pos);
+    let look_ang = if look.xz_len() > 0.2 {
+        Some(look.z.atan2(look.x))
+    } else {
+        None
+    };
+    if dist > 0.15 {
+        sim.players[gk_idx].steer_with_inertia(delta, speed, dt, look_ang);
+    } else {
+        sim.players[gk_idx].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_ang);
+    }
+}

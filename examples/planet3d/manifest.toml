@@ -1,0 +1,8 @@
+id = "planet3d"
+name = "3D 星球"
+version = "1.0.0"
+description = "用鼠标拖拽旋转、滚轮缩放的 3D 星球"
+author = "KidBox"
+runtime = "native"
+entry = "bin/planet3d"
+icon = "icon.png"

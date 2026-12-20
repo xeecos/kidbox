@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/kidbox-host", "crates/boxctl", "examples/planet3d", "examples/ps1", "examples/soccer"]
+exclude = ["vendor/psoxide"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# PS1 模拟器核心是纯计算热点：单独开 O3，避免 workspace 的 opt-level="s" 拖慢帧率
+[profile.release.package.emulator-core]
+opt-level = 3
+[profile.release.package.psx-gte-core]
+opt-level = 3
+[profile.release.package.psx-math]
+opt-level = 3
+[profile.release.package.psx-hw]
+opt-level = 3
+[profile.release.package.psoxide-jit]
+opt-level = 3
+
+[profile.release.package.kidbox-soccer]
+opt-level = 3

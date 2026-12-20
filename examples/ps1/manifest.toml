@@ -1,0 +1,8 @@
+id = "ps1"
+name = "PS1 模拟器"
+version = "0.1.0"
+description = "Rust 移植的 PlayStation 1 模拟器（PSoXide 核心 / 免 BIOS），支持实况足球等 PS1 游戏"
+author = "KidBox"
+runtime = "native"
+entry = "bin/ps1"
+icon = "icon.png"

@@ -1,0 +1,19 @@
+[package]
+name = "boxctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KidBox 开发端 CLI：mDNS 发现、打包热部署、Cargo Runner、实时日志"
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+futures-util = "0.3"
+mdns-sd = "0.23"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "sync"] }
+tokio-tungstenite = "0.30"
+toml = "1"
