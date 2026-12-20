@@ -455,16 +455,15 @@ pub fn draw_match_hud(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, vp: Mat4, s
     let hc = ht.home_kit.primary;
     let ac = sim.away_kit.primary;
 
-    // 1) 3D 投影头顶游标与球员名字
+    // 1) 3D 投影头顶游标（默认只显示倒三角，不显示球员姓名，保持画面干净）
     if !sim.title_demo && matches!(sim.phase, MatchPhase::Playing | MatchPhase::KickOff | MatchPhase::FreeKick | MatchPhase::CornerKick | MatchPhase::ThrowIn) {
         let ap = &sim.players[sim.active_home];
         if let Some((sx, sy, _)) = world_to_screen(vp, ap.pos.add(Vec3::new(0.0, 2.28, 0.0)), full.width(), full.height()) {
             let cx = full.left() + sx;
             let cy = full.top() + sy;
-            // 倒三角 P1 游标
+            // 倒三角游标
             let tri = vec![pos2(cx - 8.0, cy - 12.0), pos2(cx + 8.0, cy - 12.0), pos2(cx, cy - 2.0)];
             p.add(egui::Shape::convex_polygon(tri, Color32::from_rgb(255, 212, 48), Stroke::new(1.2, Color32::BLACK)));
-            p.text(pos2(cx, cy - 22.0), Align2::CENTER_CENTER, format!("P1  {}", ap.name), FontId::proportional(12.5), Color32::from_rgb(255, 240, 150));
             // 球员头顶悬浮蓄力条（射门/传球蓄力时目光无需离开球场）
             let head_charge = if let Some(ps) = sim.pending_shot {
                 if ps.shooter == sim.active_home {
@@ -480,7 +479,7 @@ pub fn draw_match_hud(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, vp: Mat4, s
             if let Some(val) = head_charge {
                 let bw = 58.0;
                 let bh = 7.0;
-                let bg = Rect::from_center_size(pos2(cx, cy - 35.0), vec2(bw, bh));
+                let bg = Rect::from_center_size(pos2(cx, cy - 22.0), vec2(bw, bh));
                 p.rect_filled(bg, CornerRadius::same(2), Color32::from_rgba_unmultiplied(10, 16, 28, 225));
                 p.rect_stroke(bg, CornerRadius::same(2), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 160)), StrokeKind::Inside);
                 let fill_col = if val < 0.55 {
