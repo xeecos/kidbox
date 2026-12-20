@@ -3336,4 +3336,82 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn short_pass_power_soft_near_and_strong_far() {
+        use crate::math::Vec2;
+        use crate::sim::BALL_RADIUS;
+        let make = |seed: u32| -> MatchSim {
+            let mut cfg = MatchConfig::default();
+            cfg.ai_home = false;
+            cfg.offside_enabled = false;
+            let mut sim = MatchSim::new(cfg, seed);
+            sim.phase = MatchPhase::Playing;
+            for i in 0..22 {
+                sim.players[i].pos = Vec3::new(-30.0, 0.0, -20.0 + (i as f32) * 2.0);
+                sim.players[i].vel = Vec3::ZERO;
+                sim.players[i].action = PlayerAction::Normal;
+                sim.players[i].action_timer = 0.0;
+                sim.players[i].kick_cd = 0.0;
+            }
+            sim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+            sim.players[10].facing = 0.0;
+            sim.players[10].has_ball = true;
+            sim.players[8].pos = Vec3::new(6.5, 0.0, 0.0); // 近距 6m
+            sim.players[9].pos = Vec3::new(30.0, 0.0, 0.0); // 远距 ~29.5m
+            sim.active_home = 10;
+            sim.ball.owner = Some(10);
+            sim.ball.pos = Vec3::new(0.5, BALL_RADIUS, 0.0);
+            sim.ball.vel = Vec3::ZERO;
+            sim.ball.last_touch_team = 0;
+            sim
+        };
+        let roll_until = |sim: &mut MatchSim, d: f32| -> f32 {
+            let start = sim.ball.pos;
+            let mut spd = sim.ball.vel.xz_len();
+            for _ in 0..300 {
+                sim.step_ball_physics(FIXED_DT, true);
+                spd = sim.ball.vel.xz_len();
+                if sim.ball.pos.dist_xz(start) >= d {
+                    break;
+                }
+            }
+            spd
+        };
+
+        // 轻点蓄力（0.12）自动选近距 6m 队友：出球柔和，到脚仍有可控球速
+        let mut near = make(921);
+        near.perform_pass(10, Vec2::new(1.0, 0.0), 0.12, false, false);
+        assert_eq!(near.pass_receiver, Some(8), "轻点短传应锁定近距队友 8 号");
+        let near_v0 = near.ball.vel.xz_len();
+        let near_arrive = roll_until(&mut near, 5.4);
+        assert!(
+            (7.5..15.5).contains(&near_v0),
+            "近距离短传出速应柔和（不再动辄 17+ m/s）: v0={near_v0:.1}"
+        );
+        assert!(
+            (4.0..9.5).contains(&near_arrive),
+            "近距离短传到脚速度应适中可控: v={near_arrive:.1}"
+        );
+
+        // 重蓄力（0.85）自动选远距 30m 队友：初速足够大，能带速度送到脚下
+        let mut far = make(922);
+        far.perform_pass(10, Vec2::new(1.0, 0.0), 0.85, false, false);
+        assert_eq!(far.pass_receiver, Some(9), "重蓄力短传应锁定远距队友 9 号");
+        let far_v0 = far.ball.vel.xz_len();
+        let far_arrive = roll_until(&mut far, 28.8);
+        assert!(
+            far_v0 > 32.0,
+            "远距离短传初速应明显加强（旧上限 26 m/s 会中途滚停）: v0={far_v0:.1}"
+        );
+        assert!(
+            far_arrive >= 5.0 && far.ball.pos.dist_xz(Vec3::new(30.0, 0.0, 0.0)) < 3.0,
+            "远距离短传应带速度到达队友附近: v={far_arrive:.1}, pos={:?}",
+            far.ball.pos
+        );
+        assert!(
+            far_v0 > near_v0 + 12.0,
+            "短传力度应随距离显著增强: near_v0={near_v0:.1}, far_v0={far_v0:.1}"
+        );
+    }
 }

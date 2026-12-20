@@ -3149,9 +3149,8 @@ impl MatchSim {
             } else {
                 raw_dir
             };
-            let dist = target
-                .map(|ti| self.players[ti].pos.dist_xz(self.ball.pos))
-                .unwrap_or(14.0 + power * 24.0);
+            let target_dist = target.map(|ti| self.players[ti].pos.dist_xz(self.ball.pos));
+            let dist = target_dist.unwrap_or(14.0 + power * 24.0);
             let err = (1.0 - acc) * match mode {
                 PassMode::Manual => 0.08,
                 PassMode::SemiAuto => 0.10,
@@ -3160,8 +3159,14 @@ impl MatchSim {
             let a = dir.z.atan2(dir.x) + self.rng.range(-err, err);
             let v0 = if mode == PassMode::Manual {
                 14.5 + power * 15.0
+            } else if let Some(d_t) = target_dist {
+                // 短传力度按「目标距离 + 期望到达速度」反推草皮/空气阻尼：近距离卸力柔和，
+                // 远距离提高初速仍能带速度送到脚下（不再被 26 m/s 旧上限卡死在 26m 内）。
+                let arrive_v = (5.0 + d_t * 0.075 + power * 2.5).clamp(5.0, 12.0);
+                ground_pass_v0_for(d_t.max(1.2), arrive_v).clamp(7.0, 48.0)
             } else {
-                (13.2 + dist * 0.40 + power * 8.5).clamp(14.0, 26.0)
+                // 方向锥内无人（空当传球）：按蓄力想送出的距离把球滚到落点附近自然停住
+                ground_pass_v0_for((dist + 2.0).max(4.0), 1.2).clamp(7.0, 48.0)
             };
             let v_y = if lofted { 6.2 + power * 4.4 } else { 0.35 };
             (a, v0, v_y)
@@ -5412,6 +5417,57 @@ impl MatchSim {
 
 /// 3D 点到线段 [a, b] 的最近点。
 #[inline]
+/// 反推地滚短传初速：给定目标距离与期望到达球速，按与 `step_ball_physics`
+/// 一致的空气阻尼 + 草皮滚阻模型二分求解，使短传近距离柔和、远距离仍带速度到位。
+pub(crate) fn ground_pass_v0_for(dist: f32, arrive_v: f32) -> f32 {
+    let step = 1.0 / 60.0;
+    let (mut lo, mut hi) = (1.0f32, 64.0f32);
+    for _ in 0..18 {
+        let mid = 0.5 * (lo + hi);
+        let mut x = 0.0f32;
+        let mut y = BALL_RADIUS;
+        let mut vx = mid;
+        let mut vy = 0.35f32;
+        let mut ok = false;
+        for _ in 0..480 {
+            let spd = (vx * vx + vy * vy).sqrt();
+            let drag = (-0.016 * spd * step).max(-0.45);
+            vx += vx * drag;
+            vy += vy * drag;
+            vy -= GRAVITY * step;
+            x += vx * step;
+            y += vy * step;
+            if y < BALL_RADIUS {
+                y = BALL_RADIUS;
+                if vy < -1.1 {
+                    vy = -vy * 0.58;
+                    vx *= 0.90;
+                } else {
+                    vy = 0.0;
+                    vx *= (-step * 0.72).exp();
+                    let hs = vx.abs();
+                    if hs > 0.01 {
+                        vx *= (hs - 0.45 * step).max(0.0) / hs;
+                    }
+                }
+            }
+            if x >= dist {
+                ok = vx.abs() >= arrive_v;
+                break;
+            }
+            if vx.abs() < 0.03 {
+                break;
+            }
+        }
+        if ok {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 fn closest_point_on_segment_3d(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     let ab = b.sub(a);
     let len2 = ab.dot(ab);
