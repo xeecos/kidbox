@@ -2756,17 +2756,42 @@ impl MatchSim {
                     self.players[idx].stamina = (self.players[idx].stamina - dt * 0.042).max(0.0);
                 }
             } else if !has_ball && !team_has_or_receiving && input.pass.held {
-                // 防守按住 × 自动上抢逼防持球人
-                let bp = self.ball.pos;
+                // 防守按住 × 自动上抢逼防持球人：全速扑向球的预测点
+                let bp = self.ball.pos.add(self.ball.vel.scale(0.10));
                 let dir = bp.sub(self.players[idx].pos).normalize_or_zero();
-                let spd = self.players[idx].move_speed_cap(sprinting, false);
+                let spd = self.players[idx].move_speed_cap(true, false);
                 self.players[idx].steer_with_inertia(dir, spd, dt, None);
-                // 靠近自动伸脚抢断
-                if self.players[idx].pos.dist_xz(bp) < 0.92 && self.players[idx].kick_cd <= 0.0 {
-                    self.attempt_standing_tackle(idx);
-                }
             } else if !is_kicking {
                 self.players[idx].steer_with_inertia(Vec3::ZERO, 0.0, dt, None);
+            }
+        }
+
+        // 按住 × 自动抢断：不论是否推摇杆追防，只要贴上持球对手就按球员防守水平自动伸脚。
+        // 覆盖范围、出脚频率与成功率均随 defense 属性提升，低防守球员更难断下高盘带球员。
+        if !has_ball
+            && !team_has_or_receiving
+            && input.pass.held
+            && !super_cancel
+            && self.players[idx].action == PlayerAction::Normal
+            && self.players[idx].kick_cd <= 0.0
+            && self.ball.pos.y < 1.15
+        {
+            if let Some(owner) = self.ball.owner {
+                if owner / 11 != 0
+                    && !matches!(
+                        self.players[owner].action,
+                        PlayerAction::GkHolding | PlayerAction::GkPickup | PlayerAction::GkDiveRecover
+                    )
+                {
+                    let def = self.players[idx].defense;
+                    let reach_ball = 0.86 + def * 0.42;
+                    let reach_owner = 1.08 + def * 0.40;
+                    let d_ball = self.players[idx].pos.dist_xz(self.ball.pos);
+                    let d_owner = self.players[idx].pos.dist_xz(self.players[owner].pos);
+                    if d_ball <= reach_ball && d_owner <= reach_owner {
+                        self.attempt_standing_tackle(idx);
+                    }
+                }
             }
         }
 
@@ -3689,9 +3714,11 @@ impl MatchSim {
 
     pub fn attempt_standing_tackle(&mut self, tackler: usize) {
         let team = self.players[tackler].team;
+        let def = self.players[tackler].defense;
         let lunge = self.ball.pos.sub(self.players[tackler].pos).normalize_or(self.players[tackler].forward());
         self.players[tackler].vel = self.players[tackler].vel.scale(0.55).add(lunge.scale(2.8));
-        self.players[tackler].kick_cd = 0.45;
+        // 出脚后的收脚冷却随防守水平缩短（0.20~0.29s），贴住对手可连续尝试
+        self.players[tackler].kick_cd = (0.34 - def * 0.12).clamp(0.20, 0.30);
         self.players[tackler].action = PlayerAction::Kicking;
         self.players[tackler].action_timer = 0.2;
         let Some(owner) = self.ball.owner else {
@@ -3707,11 +3734,14 @@ impl MatchSim {
         }
         let d_ball = self.players[tackler].pos.dist_xz(self.ball.pos);
         let d_owner = self.players[tackler].pos.dist_xz(self.players[owner].pos);
-        if d_ball > 0.92 || d_owner > 1.25 {
+        // 抢断覆盖范围随防守水平增加：防守型球员伸脚更远（球 ~1.04~1.34m，人 ~1.25~1.54m）
+        if d_ball > 0.86 + def * 0.42 || d_owner > 1.08 + def * 0.40 {
             return;
         }
-        let win_prob = 0.45 + (self.players[tackler].defense - self.players[owner].dribble) * 0.65;
-        if self.rng.f32() < win_prob.clamp(0.2, 0.9) {
+        // 成功率由防守水平对位盘带水平决定；同等能力约五成，强防守对弱盘带可达九成
+        let owner_dribble = self.players[owner].dribble;
+        let win_prob = 0.46 + (def * 1.08 - owner_dribble) * 0.85;
+        if self.rng.f32() < win_prob.clamp(0.16, 0.92) {
             self.players[owner].has_ball = false;
             self.players[owner].action = PlayerAction::Stumbled;
             self.players[owner].action_timer = 0.42;
@@ -3723,8 +3753,8 @@ impl MatchSim {
             self.ball.last_touch_player = Some(tackler);
             self.stats[team].tackles += 1;
             self.sfx_queue.push(Sfx::KickSoft);
-        } else if self.rng.f32() < 0.09 && !self.cfg.practice_mode {
-            // 练习模式不吹罚犯规，避免打断训练节奏
+        } else if self.rng.f32() < (0.11 - def * 0.08).clamp(0.02, 0.08) && !self.cfg.practice_mode {
+            // 抢断未果的犯规率随防守水平降低；练习模式不吹罚犯规，避免打断训练节奏
             self.call_foul(tackler, owner, false);
         }
     }

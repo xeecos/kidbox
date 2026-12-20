@@ -3895,4 +3895,100 @@ mod tests {
             "广角下球员投影身高应约 40px（旧版约 55px），实际 {h_px:.1}px"
         );
     }
+
+    fn auto_press_tackle_setup(seed: u32, defense: f32, opp_dribble: f32, dist: f32) -> MatchSim {
+        use crate::sim::PracticeDrill;
+        let mut cfg = MatchConfig::default();
+        cfg.practice_mode = true;
+        cfg.offside_enabled = false;
+        cfg.ai_home = false;
+        let mut sim = MatchSim::new(cfg, seed);
+        sim.phase = MatchPhase::Playing;
+        sim.practice_drill = PracticeDrill::Dribble;
+        for i in 0..22 {
+            sim.players[i].red_card = !(i == 4 || i == 21);
+            sim.players[i].vel = Vec3::ZERO;
+            sim.players[i].action = PlayerAction::Normal;
+            sim.players[i].action_timer = 0.0;
+            sim.players[i].kick_cd = 0.0;
+            sim.players[i].has_ball = false;
+        }
+        // 客队 21 号（客队前锋）原地持球，主队 4 号为当前操控球员
+        sim.players[21].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[21].facing = 0.0;
+        sim.players[21].has_ball = true;
+        sim.players[21].dribble = opp_dribble;
+        sim.players[4].pos = Vec3::new(dist, 0.0, 0.0);
+        sim.players[4].facing = std::f32::consts::PI;
+        sim.players[4].defense = defense;
+        sim.active_home = 4;
+        sim.ball.owner = Some(21);
+        sim.ball.pos = Vec3::new(0.45, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+        sim.ball.pass_team = None;
+        sim.ball.last_touch_team = 1;
+        sim.ball.last_touch_player = Some(21);
+        sim
+    }
+
+    #[test]
+    fn auto_press_steals_while_steering_manually() {
+        // 按住 × 自动抢断 + 手动推摇杆追防（旧逻辑只在无摇杆输入时才会自动伸脚）：
+        // 贴近持球人后应按防守水平自动出脚断球。
+        let mut sim = auto_press_tackle_setup(1501, 0.85, 0.80, 2.4);
+        let mut inp = FrameInput::default();
+        inp.move_vec = crate::math::Vec2::new(-1.0, 0.0);
+        inp.pass.held = true;
+        let mut stolen = None;
+        for f in 0..120 {
+            sim.step(FIXED_DT, &inp);
+            if sim.ball.owner == Some(4) {
+                stolen = Some(f);
+                break;
+            }
+        }
+        let f = stolen.unwrap_or_else(|| {
+            panic!(
+                "按住 × 边追边防贴近持球人时应自动抢断: owner={:?}, d_ball={:.2}, d_owner={:.2}, active={}, p4={:?}, p10={:?}, ball={:?}, act4={:?}, phase={:?}",
+                sim.ball.owner,
+                sim.players[4].pos.dist_xz(sim.ball.pos),
+                sim.players[4].pos.dist_xz(sim.players[10].pos),
+                sim.active_home,
+                sim.players[4].pos,
+                sim.players[21].pos,
+                sim.ball.pos,
+                sim.players[4].action,
+                sim.phase
+            )
+        });
+        assert!(f <= 75, "贴近后应迅速断球: 用了 {f} 帧");
+    }
+
+    #[test]
+    fn auto_press_tackle_scales_with_defender_ability() {
+        // 同样按住 × 自动上抢：防守水平高的球员覆盖范围更大、出脚冷却更短、成功率更高，
+        // 应明显更快断下同一位持球人。
+        let frames_to_steal = |def: f32, seed: u32| -> Option<u32> {
+            let mut sim = auto_press_tackle_setup(seed, def, 0.85, 4.0);
+            let mut inp = FrameInput::default();
+            inp.pass.held = true;
+            for f in 0..300 {
+                sim.step(FIXED_DT, &inp);
+                if sim.ball.owner == Some(4) {
+                    return Some(f);
+                }
+            }
+            None
+        };
+        let hi = frames_to_steal(1.05, 1601).expect("高防守球员按住 × 自动上抢应能断球");
+        let lo = frames_to_steal(0.45, 1601).expect("低防守球员按住 × 自动上抢也应有机会断球");
+        assert!(
+            hi <= 80,
+            "高防守球员从 4m 扑上后应快速断球: {hi} 帧"
+        );
+        assert!(
+            hi + 8 <= lo,
+            "抢断效率应随防守水平明显提升: 高防守 {hi} 帧 vs 低防守 {lo} 帧"
+        );
+    }
 }
