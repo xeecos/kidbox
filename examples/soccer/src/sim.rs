@@ -2561,6 +2561,16 @@ impl MatchSim {
             && self.pending_shot.is_none();
         let is_trapping = self.players[idx].action == PlayerAction::Trapping;
         let is_kicking = self.players[idx].action == PlayerAction::Kicking;
+        if is_trapping && mv_len > 0.12 && self.ball.pos.y < 0.75 && !self.players[idx].trap_high {
+            // 停球缓冲中已给出转向/带球方向，且球不在该方向身前：提前收脚进入盘带，
+            // 让「接球后立即转身加速」不会先拖完整个停球动画、球被落在身后。
+            let mv_dir = Vec3::new(mv.x, 0.0, mv.y).normalize_or_zero();
+            let rel = self.ball.pos.sub(self.players[idx].pos);
+            if rel.x * mv_dir.x + rel.z * mv_dir.z < 0.05 {
+                self.players[idx].action = PlayerAction::Normal;
+                self.players[idx].action_timer = 0.0;
+            }
+        }
         if matches!(
             self.players[idx].action,
             PlayerAction::Normal
@@ -4542,18 +4552,33 @@ impl MatchSim {
                             };
                             let v_along = p_vel.dot(ctrl_dir);
                             let v_perp = p_vel.dot(right_dir);
-                            let p_spd_est = (v_along * 0.65 + p_spd * 0.35 * turn_align.max(0.0)).max(0.0);
+                            // 低速（刚接球停稳/刚转身）且球在身后或侧后：按冲刺加速预估 t_cut 内前移，
+                            // 把球拨到新方向身前；否则球会被踢在身后，随后被加速的身体追上顶在身后。
+                            let low_speed_turn = p_spd < 4.0 && (d_ahead < 0.10 || d_lat.abs() > 0.30);
+                            let p_spd_est = if low_speed_turn {
+                                let cap = self.players[owner].move_speed_cap(true, false);
+                                let reach = (p_spd + 13.0 * t_cut).min(cap);
+                                0.5 * (p_spd + reach)
+                            } else {
+                                (v_along * 0.65 + p_spd * 0.35 * turn_align.max(0.0)).max(0.0)
+                            };
                             // 计入玩家惯性制动期间的侧向滑移，避免 90° 转直后球落在弯道内侧形成平行滚偏
                             let lat_drift = (v_perp * 0.12).clamp(-0.40, 0.40);
                             let mut future_pt = Vec3::new(
-                                p_pos.x + ctrl_dir.x * (p_spd_est * t_cut + l_catch) + right_dir.x * lat_drift,
+                                p_pos.x
+                                    + ctrl_dir.x * (p_spd_est * t_cut + l_catch)
+                                    + right_dir.x * lat_drift,
                                 BALL_RADIUS,
-                                p_pos.z + ctrl_dir.z * (p_spd_est * t_cut + l_catch) + right_dir.z * lat_drift,
+                                p_pos.z
+                                    + ctrl_dir.z * (p_spd_est * t_cut + l_catch)
+                                    + right_dir.z * lat_drift,
                             );
                             if d_ahead < 0.16 && d_lat.abs() < 0.28 {
                                 let side = if d_lat >= 0.0 { 1.0 } else { -1.0 };
-                                future_pt.x += right_dir.x * side * 0.22;
-                                future_pt.z += right_dir.z * side * 0.22;
+                                // 球在正后方且刚转身：给一点体侧偏移绕开身体碰撞半径，不再被顶在身后
+                                let side_off = if low_speed_turn { 0.75 } else { 0.22 };
+                                future_pt.x += right_dir.x * side * side_off;
+                                future_pt.z += right_dir.z * side * side_off;
                             }
                             let disp = Vec3::new(
                                 future_pt.x - self.ball.pos.x,
@@ -4568,14 +4593,18 @@ impl MatchSim {
                                 kv = kv.add(ctrl_dir.scale(fwd_floor - kv_fwd));
                             }
                             let spd = kv.xz_len();
-                            let min_s = if turn_align < 0.50 {
+                            let min_s = if low_speed_turn {
+                                4.0
+                            } else if turn_align < 0.50 {
                                 2.8
                             } else if p_spd < 4.0 {
                                 4.2
                             } else {
                                 5.4
                             };
-                            let max_s = if turn_align < 0.25 {
+                            let max_s = if low_speed_turn {
+                                8.6
+                            } else if turn_align < 0.25 {
                                 5.6
                             } else if p_spd < 4.0 {
                                 6.6
@@ -5215,7 +5244,7 @@ impl MatchSim {
                         self.players[i].trap_high = incoming_y > 0.90;
                         self.players[i].kick_cd = (trap_dur * 0.85).clamp(0.18, 0.34);
                         // 停球缓冲结束后留出收脚站稳时间，避免刚停下脚就被推进盘带再踢飞
-                        self.players[i].dribble_touch_cd = (trap_dur + 0.20).clamp(0.36, 0.58);
+                        self.players[i].dribble_touch_cd = (trap_dur + 0.10).clamp(0.30, 0.52);
 
                         let touch_dir = if p_vel.xz_len() > 0.8 {
                             p_vel.normalize_or(p_fwd)
@@ -5251,7 +5280,7 @@ impl MatchSim {
                     self.players[i].trap_high = incoming_y > 0.90;
                     self.players[i].kick_cd = (trap_dur * 0.85).clamp(0.18, 0.34);
                     // 停球缓冲结束后留出收脚站稳时间，避免刚停下脚就被推进盘带再踢飞
-                    self.players[i].dribble_touch_cd = (trap_dur + 0.20).clamp(0.36, 0.58);
+                    self.players[i].dribble_touch_cd = (trap_dur + 0.10).clamp(0.30, 0.52);
 
                     let touch_dir = if p_vel.xz_len() > 0.8 {
                         p_vel.normalize_or(p_fwd)

@@ -3414,4 +3414,61 @@ mod tests {
             "短传力度应随距离显著增强: near_v0={near_v0:.1}, far_v0={far_v0:.1}"
         );
     }
+
+
+    #[test]
+    fn turn_after_reception_brings_ball_to_new_front_quickly() {
+        // 接球后立即转身加速：停球缓冲应提前收脚并一脚把球拨到新方向身前，
+        // 不能在转身启动阶段长时间把球拖在身后/体侧。
+        let (mut sim, _) = isolated_ground_pass(931);
+        sim.ball.pos = Vec3::new(-9.0, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::new(16.0, 0.0, 0.0);
+
+        let mut inp = FrameInput::default();
+        let mut touched_at: Option<i32> = None;
+        let mut input_start: Option<i32> = None;
+        let mut front_at: Option<i32> = None;
+        let mut lost = false;
+        let mut behind_at_input = false;
+        let mut max_d = 0.0f32;
+        for f in 0..130 {
+            if let Some(t0) = touched_at {
+                if f >= t0 + 5 && input_start.is_none() {
+                    input_start = Some(f);
+                    behind_at_input = sim.ball.pos.x - sim.players[9].pos.x < 0.0;
+                    inp.move_vec = crate::math::Vec2::new(1.0, 0.0);
+                }
+            }
+            sim.step(FIXED_DT, &inp);
+            if touched_at.is_none() && sim.ball.owner == Some(9) {
+                touched_at = Some(f);
+            }
+            if touched_at.is_some() {
+                if sim.ball.owner != Some(9) {
+                    lost = true;
+                }
+                max_d = max_d.max(sim.players[9].pos.dist_xz(sim.ball.pos));
+                if input_start.is_some()
+                    && front_at.is_none()
+                    && sim.ball.pos.x - sim.players[9].pos.x > 0.05
+                {
+                    front_at = Some(f);
+                }
+            }
+        }
+        assert!(touched_at.is_some(), "接球人应接到传球");
+        assert!(behind_at_input, "转身输入时球应位于身体后方（测试前提）");
+        assert!(!lost, "接球后转身带球不应丢球权");
+        let lag_frames = front_at.expect("转身后球应回到身体前方") - input_start.unwrap();
+        assert!(
+            lag_frames <= 14,
+            "接球后转身：球应在 ~0.25s 内从身后回到身前，实际用了 {lag_frames} 帧"
+        );
+        assert!(max_d <= 1.6, "转身带球期间球应保持在可控范围: max_d={max_d:.2}m");
+        let final_ahead = sim.ball.pos.x - sim.players[9].pos.x;
+        assert!(
+            final_ahead >= 0.35,
+            "转身加速后球应稳定在身前带球走廊: ahead={final_ahead:.2}m"
+        );
+    }
 }
