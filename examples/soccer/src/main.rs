@@ -3236,4 +3236,104 @@ mod tests {
         }
         assert!(picked, "光标被锁在远处时，最近的 AI 队友也应半自动上前拿松球，实际 owner={:?}", sim.ball.owner);
     }
+
+
+    fn isolated_ground_pass(seed: u32) -> (MatchSim, FrameInput) {
+        let mut cfg = MatchConfig::default();
+        cfg.offside_enabled = false;
+        cfg.ai_home = false;
+        let mut sim = MatchSim::new(cfg, seed);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].pos = Vec3::new(-34.0, 0.0, -25.0 + (i as f32) * 2.0);
+            sim.players[i].vel = Vec3::ZERO;
+            sim.players[i].action = PlayerAction::Normal;
+            sim.players[i].action_timer = 0.0;
+            sim.players[i].kick_cd = 0.0;
+            sim.players[i].has_ball = false;
+        }
+        sim.players[9].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[9].facing = std::f32::consts::PI;
+        sim.active_home = 9;
+        sim.ball.owner = None;
+        sim.ball.pass_team = Some(0);
+        sim.ball.was_shot = false;
+        sim.pass_receiver = Some(9);
+        sim.ball.last_touch_team = 0;
+        sim.pass_target_hint = None;
+        sim.cursor_lock_timer = 0.0;
+        (sim, FrameInput::default())
+    }
+
+    #[test]
+    fn ground_pass_first_touch_settles_at_feet_without_bounce() {
+        // 13~16 m/s 地滚球传到原地/迎球跑动的接球人脚下：第一脚触球应把球卸在脚前，
+        // 不再像撞墙一样弹开 1~2m 后脱离控制。
+        let (mut sim, empty) = isolated_ground_pass(911);
+        sim.ball.pos = Vec3::new(-9.0, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::new(16.0, 0.0, 0.0);
+
+        let mut touched = false;
+        let mut lost = false;
+        let mut max_d = 0.0f32;
+        for _ in 0..150 {
+            sim.step(FIXED_DT, &empty);
+            if sim.ball.owner == Some(9) {
+                touched = true;
+                let d = sim.players[9].pos.dist_xz(sim.ball.pos);
+                max_d = max_d.max(d);
+            } else if touched {
+                lost = true;
+            }
+        }
+        assert!(touched, "接球人应接到这脚地滚球");
+        assert!(!lost, "停球缓冲期间不应脱脚丢球");
+        let final_d = sim.players[9].pos.dist_xz(sim.ball.pos);
+        assert!(
+            max_d <= 1.0,
+            "第一脚触球后球不应弹开超过 1m: max_d={max_d:.2}m"
+        );
+        assert!(
+            final_d >= 0.35 && final_d <= 0.95 && sim.ball.vel.xz_len() < 0.05,
+            "停球后球应稳停在脚前可控范围: d={final_d:.2}m, v={:.2}",
+            sim.ball.vel.xz_len()
+        );
+    }
+
+    #[test]
+    fn running_reception_keeps_ball_in_dribble_range() {
+        // 按着方向迎球跑动接球：停球缓冲后球随重心一起收住，继续带球时球留在
+        // 可控盘带走廊内（不会被触球瞬间的冲量弹到 1.5m 开外）。
+        let (mut sim, _) = isolated_ground_pass(912);
+        sim.players[9].facing = 0.0;
+        sim.ball.pos = Vec3::new(9.0, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::new(-16.0, 0.0, 0.0);
+        let mut inp = FrameInput::default();
+        inp.move_vec = crate::math::Vec2::new(1.0, 0.0);
+
+        let mut touched = false;
+        let mut lost = false;
+        let mut max_d = 0.0f32;
+        for _ in 0..180 {
+            sim.step(FIXED_DT, &inp);
+            if sim.ball.owner == Some(9) {
+                touched = true;
+                max_d = max_d.max(sim.players[9].pos.dist_xz(sim.ball.pos));
+            } else if touched {
+                lost = true;
+            }
+        }
+        assert!(touched, "跑动迎球应接到传球");
+        assert!(!lost, "跑动接球后持续带球不应丢球权");
+        assert!(
+            max_d <= 1.6,
+            "跑动接球后球应保持在可控带球范围: max_d={max_d:.2}m"
+        );
+        assert!(
+            sim.players[9].pos.x > 5.0,
+            "接球后应能继续向前带球推进: x={:.2}",
+            sim.players[9].pos.x
+        );
+    }
+
 }

@@ -4365,7 +4365,14 @@ impl MatchSim {
             if p_action == PlayerAction::Trapping {
                 // 真实停球缓冲与高空回落过程（重力落体 + 草皮摩擦缓冲，不强制瞬移夹持）
                 self.ball.vel.y -= GRAVITY * dt;
-                let fric = (-dt * 3.8).exp();
+                // 脚部缓冲吸能：球的水平速度跟随球员重心同步减速（相对速度快速衰减），
+                // 球员收脚刹停时球也同步停住，不再带着惯性从脚边弹开。
+                let rel_x = self.ball.vel.x - p_vel.x;
+                let rel_z = self.ball.vel.z - p_vel.z;
+                let absorb = (-dt * 22.0).exp();
+                self.ball.vel.x = p_vel.x + rel_x * absorb;
+                self.ball.vel.z = p_vel.z + rel_z * absorb;
+                let fric = (-dt * 3.5).exp();
                 self.ball.vel.x *= fric;
                 self.ball.vel.z *= fric;
                 self.ball.pos = self.ball.pos.add(self.ball.vel.scale(dt));
@@ -5202,15 +5209,19 @@ impl MatchSim {
                         self.players[i].action_timer = trap_dur;
                         self.players[i].trap_high = incoming_y > 0.90;
                         self.players[i].kick_cd = (trap_dur * 0.85).clamp(0.18, 0.34);
+                        // 停球缓冲结束后留出收脚站稳时间，避免刚停下脚就被推进盘带再踢飞
+                        self.players[i].dribble_touch_cd = (trap_dur + 0.20).clamp(0.36, 0.58);
 
                         let touch_dir = if p_vel.xz_len() > 0.8 {
                             p_vel.normalize_or(p_fwd)
                         } else {
                             p_fwd
                         };
-                        let cushion_spd = (incoming_spd * (0.18 - p_dribble * 0.06)).clamp(0.45, 2.2);
+                        // 第一脚触球缓冲：只保留很小的相对前推（不再叠加球员全速冲量），
+                        // 配合 Trapping 阶段随脚减速，接球后球稳在脚前而不会弹开。
+                        let cushion_spd = (incoming_spd * (0.09 - p_dribble * 0.03)).clamp(0.12, 0.85);
                         let base_v = p_vel.xz_len();
-                        let vy = if incoming_y > 0.65 { -0.8 } else { 0.45 };
+                        let vy = if incoming_y > 0.65 { -0.8 } else { 0.18 };
                         self.ball.vel = Vec3::new(
                             touch_dir.x * (base_v + cushion_spd),
                             vy,
@@ -5234,15 +5245,19 @@ impl MatchSim {
                     self.players[i].action_timer = trap_dur;
                     self.players[i].trap_high = incoming_y > 0.90;
                     self.players[i].kick_cd = (trap_dur * 0.85).clamp(0.18, 0.34);
+                    // 停球缓冲结束后留出收脚站稳时间，避免刚停下脚就被推进盘带再踢飞
+                    self.players[i].dribble_touch_cd = (trap_dur + 0.20).clamp(0.36, 0.58);
 
                     let touch_dir = if p_vel.xz_len() > 0.8 {
                         p_vel.normalize_or(p_fwd)
                     } else {
                         p_fwd
                     };
-                    let cushion_spd = (incoming_spd * (0.18 - p_dribble * 0.06)).clamp(0.45, 2.2);
+                    // 第一脚触球缓冲：只保留很小的相对前推（不再叠加球员全速冲量），
+                    // 配合 Trapping 阶段随脚减速，接球后球稳在脚前而不会弹开。
+                    let cushion_spd = (incoming_spd * (0.09 - p_dribble * 0.03)).clamp(0.12, 0.85);
                     let base_v = p_vel.xz_len();
-                    let vy = if incoming_y > 0.65 { -0.8 } else { 0.45 };
+                    let vy = if incoming_y > 0.65 { -0.8 } else { 0.18 };
                     self.ball.vel = Vec3::new(
                         touch_dir.x * (base_v + cushion_spd),
                         vy,
