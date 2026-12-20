@@ -3669,4 +3669,121 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn lofted_long_pass_arc_height_and_landing_range() {
+        use crate::math::Vec2;
+        use crate::sim::PassMode;
+        for p in [0.2f32, 0.5, 0.85] {
+            let mut cfg = MatchConfig::default();
+            cfg.pass_mode = PassMode::Manual;
+            let mut sim = MatchSim::new(cfg, 1301 + (p * 100.0) as u32);
+            sim.phase = MatchPhase::Playing;
+            for i in 0..22 {
+                sim.players[i].red_card = i != 10;
+                sim.players[i].vel = Vec3::ZERO;
+            }
+            sim.players[10].pos = Vec3::new(-20.5, 0.0, 0.0);
+            sim.players[10].facing = 0.0;
+            sim.ball.owner = Some(10);
+            sim.ball.pos = Vec3::new(-20.0, BALL_RADIUS, 0.0);
+            sim.ball.vel = Vec3::ZERO;
+            sim.perform_long_pass(10, Vec2::new(1.0, 0.0), p, true);
+            let start_x = sim.ball.pos.x;
+            let mut apex = 0.0f32;
+            let mut land_x = None;
+            for _ in 0..240 {
+                let prev_y = sim.ball.pos.y;
+                sim.step_ball_physics(FIXED_DT, true);
+                apex = apex.max(sim.ball.pos.y);
+                if land_x.is_none()
+                    && prev_y > BALL_RADIUS + 0.01
+                    && sim.ball.pos.y <= BALL_RADIUS + 0.002
+                {
+                    land_x = Some(sim.ball.pos.x);
+                }
+            }
+            let min_apex = 3.2 + p * 2.8;
+            assert!(
+                apex >= min_apex,
+                "高球长传弧线应明显抬高: p={p:.2} apex={apex:.2}m (< {min_apex:.2}m)"
+            );
+            let target = 18.0 + 36.0 * p;
+            let lx = land_x.expect("高球长传应有落地时刻");
+            let landed = lx - start_x;
+            assert!(
+                (landed - target).abs() <= 3.0,
+                "高球长传落点应≈蓄力预期距离: p={p:.2} land={landed:.1}m target={target:.1}m"
+            );
+        }
+    }
+
+    #[test]
+    fn through_pass_power_scales_with_range_and_leads_ahead() {
+        use crate::math::Vec2;
+        let mut table = Vec::new();
+        for (d_recv, p) in [(4.0f32, 0.15f32), (14.0, 0.45), (30.0, 0.85)] {
+            let mut cfg = MatchConfig::default();
+            cfg.offside_enabled = false;
+            cfg.ai_home = false;
+            let mut sim = MatchSim::new(cfg, 1320 + d_recv as u32);
+            sim.phase = MatchPhase::Playing;
+            for i in 0..22 {
+                sim.players[i].red_card = i != 9 && i != 10;
+                sim.players[i].vel = Vec3::ZERO;
+                sim.players[i].action = PlayerAction::Normal;
+                sim.players[i].action_timer = 0.0;
+                sim.players[i].kick_cd = 0.0;
+            }
+            sim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+            sim.players[10].facing = 0.0;
+            sim.players[9].pos = Vec3::new(d_recv, 0.0, 0.0);
+            sim.players[9].vel = Vec3::new(4.0, 0.0, 0.0);
+            sim.active_home = 10;
+            sim.ball.owner = Some(10);
+            sim.ball.pos = Vec3::new(0.5, BALL_RADIUS, 0.0);
+            sim.ball.vel = Vec3::ZERO;
+            sim.ball.last_touch_team = 0;
+            sim.perform_pass(10, Vec2::new(1.0, 0.0), p, true, false);
+            assert_eq!(sim.pass_receiver, Some(9), "直传应锁定前方 9 号");
+            let v0 = sim.ball.vel.xz_len();
+            let lead_dist = 2.2 + p * 10.0;
+            let lead_x = d_recv + lead_dist;
+            let mut hit = None;
+            for f in 0..300 {
+                let prev_x = sim.ball.pos.x;
+                sim.step_ball_physics(FIXED_DT, true);
+                if hit.is_none() && prev_x < lead_x && sim.ball.pos.x >= lead_x {
+                    hit = Some(sim.ball.vel.xz_len());
+                }
+                let _ = f;
+            }
+            let v_lead = hit.unwrap_or_else(|| {
+                panic!(
+                    "d={d_recv} p={p}: 直传应滚到接球人身前提前点 {lead_x:.1}，实际停在 {:.1}",
+                    sim.ball.pos.x
+                )
+            });
+            assert!(
+                sim.ball.pos.x > lead_x + 0.5,
+                "d={d_recv} p={p}: 直传应传到进攻方向身前并越过提前点: stop={:.1} lead={lead_x:.1}",
+                sim.ball.pos.x
+            );
+            assert!(
+                (2.4..=7.0).contains(&v_lead),
+                "d={d_recv} p={p}: 到提前点球速应适中可接: v={v_lead:.1}"
+            );
+            table.push((d_recv, p, v0, v_lead));
+        }
+        let near_v0 = table[0].2;
+        let far_v0 = table[2].2;
+        assert!(
+            near_v0 < 10.8,
+            "近距离直传不应爆射: near_v0={near_v0:.1} m/s"
+        );
+        assert!(
+            far_v0 > 40.0 && far_v0 > near_v0 * 3.0,
+            "远距离直传应显著加力（旧上限 27.5）：near={near_v0:.1}, far={far_v0:.1}"
+        );
+    }
 }

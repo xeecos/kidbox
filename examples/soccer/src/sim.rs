@@ -3170,16 +3170,32 @@ impl MatchSim {
                 } else {
                     Vec3::new(atk, 0.0, 0.0)
                 };
-                let fwd_dir = Vec3::new(atk, 0.0, 0.0).scale(0.68).add(run_dir.scale(0.32)).normalize_or(Vec3::new(atk, 0.0, 0.0));
-                let lead_dist = 4.2 + power * 8.2;
-                let steer_z = input_dir.y * 3.5;
+                // 提前量始终以进攻方向为主：接球人前插跑动只小幅叠加，侧向/回撤跑动
+                // 不会把落点带到侧后方，保证直塞传到接球人进攻方向身前。
+                let fwd_dir = if recv_vel.xz_len() > 1.2 {
+                    let along = (run_dir.x * atk).max(0.0);
+                    Vec3::new(atk, 0.0, 0.0)
+                        .scale(0.86)
+                        .add(run_dir.scale(0.14 * along))
+                        .add(Vec3::new(0.0, 0.0, run_dir.z * 0.10))
+                        .normalize_or(Vec3::new(atk, 0.0, 0.0))
+                } else {
+                    Vec3::new(atk, 0.0, 0.0)
+                };
+                let lead_dist = 2.2 + power * 10.0;
+                let steer_z = input_dir.y * 2.2;
                 let mut lead_pos = recv_pos
                     .add(fwd_dir.scale(lead_dist))
                     .add(Vec3::new(0.0, 0.0, steer_z));
 
-                // 2) 安全场界钳位：避免直塞直接滚给对方门将或出边线
-                lead_pos.x = lead_pos.x.clamp(-PITCH_HALF_X + 6.5, PITCH_HALF_X - 6.5);
-                lead_pos.z = lead_pos.z.clamp(-PITCH_HALF_Z + 3.0, PITCH_HALF_Z - 3.0);
+                // 2) 安全场界钳位：避免直塞直接滚出底线/边线；若已贴近底线被钳回，
+                //    至少保证落点仍在接球人进攻方向身前
+                lead_pos.x = lead_pos.x.clamp(-PITCH_HALF_X + 2.0, PITCH_HALF_X - 2.0);
+                lead_pos.z = lead_pos.z.clamp(-PITCH_HALF_Z + 2.0, PITCH_HALF_Z - 2.0);
+                if (lead_pos.x - recv_pos.x) * atk < 1.4 {
+                    lead_pos.x = (recv_pos.x + atk * 1.6)
+                        .clamp(-PITCH_HALF_X + 1.0, PITCH_HALF_X - 1.0);
+                }
 
                 // 3) 轻量绕人微调：若中点附近有防守球员拦截线路，向空当侧偏转 2.2m
                 let mid = self.ball.pos.add(lead_pos).scale(0.5);
@@ -3188,15 +3204,12 @@ impl MatchSim {
                     let oi = opp * 11 + os;
                     if !self.players[oi].red_card && self.players[oi].pos.dist_xz(mid) < 1.8 {
                         let away_z = if self.players[oi].pos.z >= mid.z { -2.2 } else { 2.2 };
-                        lead_pos.z = (lead_pos.z + away_z).clamp(-PITCH_HALF_Z + 3.0, PITCH_HALF_Z - 3.0);
+                        lead_pos.z = (lead_pos.z + away_z).clamp(-PITCH_HALF_Z + 2.0, PITCH_HALF_Z - 2.0);
                         break;
                     }
                 }
 
-                // 4) 按接球人冲刺到达时间反推直塞初速度（与球场阻尼精确同步）
-                let d_recv = recv_pos.dist_xz(lead_pos);
-                let v_recv = self.players[ti].move_speed_cap(true, false).max(6.0);
-                let t_arrive = (d_recv / v_recv + 0.22).clamp(0.48, 2.45);
+                // 4) 按提前落点与真实球物理阻尼反推直塞初速
                 let to_lead = lead_pos.sub(self.ball.pos);
                 let d_ball = to_lead.xz_len().max(2.0);
                 let lead_dir = to_lead.normalize_or(raw_dir);
@@ -3209,14 +3222,17 @@ impl MatchSim {
                 let a = final_dir.z.atan2(final_dir.x) + self.rng.range(-err, err);
 
                 if lofted {
-                    let flight_t = t_arrive.clamp(0.70, 1.50);
-                    let v_h = (d_ball / flight_t * 1.06).clamp(12.5, 28.0);
-                    let v_y = (0.5 * GRAVITY * flight_t).clamp(4.8, 10.5);
+                    // 挑传直塞：按提前量与弧线飞行时间设定竖直初速，再反推带空气阻力的
+                    // 水平初速，让球落在提前点附近（旧公式越远越飞过头）
+                    let flight_t = ((d_ball / 17.0) + 0.42).clamp(0.62, 1.55);
+                    let v_y = (0.5 * GRAVITY * flight_t).clamp(6.0, 11.0);
+                    let v_h = air_pass_vh_for((d_ball - 1.0).max(1.5), v_y);
                     (a, v_h, v_y)
                 } else {
-                    let k_eff = 0.86f32;
-                    let denom = (1.0 - (-k_eff * t_arrive).exp()).max(0.18);
-                    let v0 = (d_ball * k_eff / denom * 0.94).clamp(11.5, 27.5);
+                    // 地滚直塞按真实空气+草皮阻尼反推初速：近距卸力不爆射、远距加大力度
+                    // 送到提前点（旧 clamp(11.5, 27.5) 远距球只滚 27m，停在接球人身后）
+                    let arrive_v = (2.8 + d_ball * 0.06 + power * 1.2).clamp(2.8, 6.2);
+                    let v0 = ground_pass_v0_for(d_ball.max(1.5), arrive_v).clamp(6.0, 56.0);
                     (a, v0, 0.30)
                 }
             } else {
@@ -3318,8 +3334,15 @@ impl MatchSim {
             raw_dir
         };
 
-        let speed = if lofted { 21.5 + power * 15.5 } else { 25.5 + power * 13.5 };
-        let vy = if lofted { 6.2 + power * 6.0 } else { 1.8 + power * 1.6 };
+        // 高球长传：抬高弧线（顶点约 3.5~9m）并按蓄力预期落点反推带空气阻力的水平初速，
+        // 落点与半自动目标距离一致；低平长传保持原力度。
+        let desired_long = 18.0 + power * 36.0;
+        let (speed, vy) = if lofted {
+            let vy = 9.8 + power * 5.6;
+            (air_pass_vh_for(desired_long, vy), vy)
+        } else {
+            (25.5 + power * 13.5, 1.8 + power * 1.6)
+        };
         let spin_y = if in_wing { self.ball.pos.z.signum() * 6.2 } else { 0.0 };
         self.record_offside_snapshot(team, passer);
         self.kick_ball(passer, Vec3::new(dir.x * speed, vy, dir.z * speed), Vec3::new(0.0, spin_y, 0.0), false, true);
@@ -5538,6 +5561,39 @@ impl MatchSim {
 
 /// 3D 点到线段 [a, b] 的最近点。
 #[inline]
+/// 反推带空气阻力的高球水平初速：给定落点水平距离与竖直初速，二分求解使球在该距离附近落地。
+pub(crate) fn air_pass_vh_for(dist: f32, vy0: f32) -> f32 {
+    let step = 1.0 / 60.0;
+    let (mut lo, mut hi) = (4.0f32, 48.0f32);
+    for _ in 0..18 {
+        let mid = 0.5 * (lo + hi);
+        let mut x = 0.0f32;
+        let mut y = BALL_RADIUS;
+        let mut vx = mid;
+        let mut vy = vy0;
+        let mut land = None;
+        for _ in 0..360 {
+            let spd = (vx * vx + vy * vy).sqrt();
+            let drag = (-0.016 * spd * step).max(-0.45);
+            vx += vx * drag;
+            vy += vy * drag;
+            vy -= GRAVITY * step;
+            x += vx * step;
+            y += vy * step;
+            if y <= BALL_RADIUS && vy < 0.0 {
+                land = Some(x);
+                break;
+            }
+        }
+        if land.map_or(false, |lx| lx >= dist) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 /// 反推地滚短传初速：给定目标距离与期望到达球速，按与 `step_ball_physics`
 /// 一致的空气阻尼 + 草皮滚阻模型二分求解，使短传近距离柔和、远距离仍带速度到位。
 pub(crate) fn ground_pass_v0_for(dist: f32, arrive_v: f32) -> f32 {
