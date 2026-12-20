@@ -2412,10 +2412,11 @@ mod tests {
         assert_eq!(sim.practice_cones.len(), 6);
         assert_eq!(sim.ball.owner, Some(10));
 
-        // 2) 短传练习：4 主队 + 1 客队门将
+        // 2) 短传练习：4 主队 + 1 客队门将 + 1 客队抢球者
         sim.setup_practice_drill(PracticeDrill::ShortPass);
         assert_eq!(active_home(&sim), 4);
-        assert_eq!(active_away(&sim), 1);
+        assert_eq!(active_away(&sim), 2);
+        assert!(!sim.players[crate::sim::PRACTICE_CHASER_IDX].red_card);
         sim.perform_pass(10, crate::math::Vec2::new(1.0, 0.0), 0.45, false, false);
         assert_eq!(sim.practice_short_passes, 1);
 
@@ -3471,4 +3472,56 @@ mod tests {
             "转身加速后球应稳定在身前带球走廊: ahead={final_ahead:.2}m"
         );
     }
+
+    #[test]
+    fn short_pass_practice_has_pressing_defender() {
+        use crate::sim::{PracticeDrill, PRACTICE_CHASER_IDX};
+        let mut cfg = MatchConfig::default();
+        cfg.practice_mode = true;
+        let mut sim = MatchSim::new(cfg, 1060);
+        sim.setup_practice_drill(PracticeDrill::ShortPass);
+        assert!(!sim.players[PRACTICE_CHASER_IDX].red_card, "短传练习应有客队抢球者");
+        assert_eq!(sim.ball.owner, Some(10));
+
+        // 玩家持球不动：抢球者应主动逼近并抢断得手
+        let empty = FrameInput::default();
+        let start_d = sim.players[PRACTICE_CHASER_IDX].pos.dist_xz(sim.ball.pos);
+        let mut stolen = false;
+        for _ in 0..480 {
+            sim.step(FIXED_DT, &empty);
+            if sim.ball.owner == Some(PRACTICE_CHASER_IDX) {
+                stolen = true;
+                break;
+            }
+        }
+        assert!(
+            stolen,
+            "持球不传时抢球者应上前抢断得手: owner={:?} dist={:.2}",
+            sim.ball.owner,
+            sim.players[PRACTICE_CHASER_IDX].pos.dist_xz(sim.ball.pos)
+        );
+        let d_to_spot = sim.players[PRACTICE_CHASER_IDX].pos.dist_xz(Vec3::new(-2.0, 0.0, 0.0));
+        assert!(
+            d_to_spot < start_d,
+            "抢球者应主动离开初始位置前压逼抢: d={d_to_spot:.2}, start={start_d:.2}"
+        );
+
+        // 被抢后按住 × 自动逼抢应能把球反抢回来
+        let mut press = FrameInput::default();
+        press.pass.held = true;
+        let mut regained = false;
+        for _ in 0..600 {
+            sim.step(FIXED_DT, &press);
+            if sim.ball.owner.map(|o| o / 11 == 0).unwrap_or(false) {
+                regained = true;
+                break;
+            }
+        }
+        assert!(
+            regained,
+            "按住 × 自动逼抢应能从抢球者脚下反抢回球权: owner={:?}, active_home={}",
+            sim.ball.owner, sim.active_home
+        );
+    }
+
 }

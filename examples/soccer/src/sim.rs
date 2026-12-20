@@ -24,6 +24,8 @@ pub const GRAVITY: f32 = 13.0;
 pub const PLAYER_RADIUS: f32 = 0.44;
 pub const GK_DIVE_RECOVER_DUR: f32 = 0.96;
 pub const MAX_REPLAY_FRAMES: usize = 300; // 5s @ 60Hz
+/// 短传练习中上抢的客队防守球员（客队 15 号，非门将）。
+pub const PRACTICE_CHASER_IDX: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Difficulty {
@@ -275,7 +277,7 @@ impl PracticeDrill {
     pub fn hint_zh(self) -> &'static str {
         match self {
             Self::Dribble => "绕橘色标志桶练习变速变向 · R1冲刺 / R2微操盘带 · □随时射门",
-            Self::ShortPass => "按 × 向三名队友三角短传配合 · L1点按重置球位",
+            Self::ShortPass => "按 × 在 1 名防守球员逼抢下三角短传 · L1点按重置球位",
             Self::ThroughBall => "看准队友前插按 △ 直塞身后 · L1+△ 挑传",
             Self::LongPass => "蓄力按 ○ 长传转移至远端队友 · L1+□ 吊射",
             Self::Shooting => "蓄力按 □ 射门 · R2+□ 弧线搓射 · L1+□ 挑射",
@@ -1038,6 +1040,10 @@ impl MatchSim {
                     self.players[idx].home_anchor = (pos.x / PITCH_HALF_X, pos.z / PITCH_HALF_Z);
                     self.players[idx].facing = PI;
                 }
+                // 加入一名客队抢球者：中路压迫传球线路、贴身抢断，得球后带开等玩家反抢
+                self.players[PRACTICE_CHASER_IDX].red_card = false;
+                self.players[PRACTICE_CHASER_IDX].pos = Vec3::new(8.0, 0.0, 0.0);
+                self.players[PRACTICE_CHASER_IDX].facing = PI;
             }
             PracticeDrill::ThroughBall => {
                 self.players[10].pos = Vec3::new(-4.0, 0.0, 0.0);
@@ -1081,6 +1087,13 @@ impl MatchSim {
     fn step_practice_ai(&mut self, dt: f32) {
         let diff = self.cfg.difficulty.skill();
         crate::ai::update_goalkeeper(self, 11, dt, diff);
+
+        // 短传练习的客队抢球者：追球压迫 / 贴身抢断 / 抢下后带开
+        if self.practice_drill == PracticeDrill::ShortPass
+            && !self.players[PRACTICE_CHASER_IDX].red_card
+        {
+            self.step_practice_chaser(PRACTICE_CHASER_IDX, dt, diff);
+        }
 
         let bp = self.ball.pos;
         let t_wave = self.frame_count as f32 * 0.03;
@@ -1158,6 +1171,70 @@ impl MatchSim {
                     self.players[i].steer_with_inertia(delta, spd, dt, look_ang);
                 } else {
                     self.players[i].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_ang);
+                }
+            }
+        }
+    }
+
+    /// 短传练习的客队抢球者：无球时追球/逼抢持球人并贴身抢断；抢下球后带开等玩家反抢。
+    fn step_practice_chaser(&mut self, ci: usize, dt: f32, diff: f32) {
+        self.players[ci].stamina = 1.0;
+        if !matches!(
+            self.players[ci].action,
+            PlayerAction::Normal | PlayerAction::Feint | PlayerAction::Trapping
+        ) {
+            return;
+        }
+        let p_pos = self.players[ci].pos;
+        let bp = self.ball.pos;
+        let owner = self.ball.owner;
+
+        if owner == Some(ci) {
+            // 已抢下球：朝客队进攻方向（-X）慢带几步，不传不射，等玩家按住 ×/○ 逼抢反抢
+            let dir = Vec3::new(-1.0, 0.0, (-p_pos.z * 0.10).clamp(-0.30, 0.30))
+                .normalize_or(Vec3::new(-1.0, 0.0, 0.0));
+            let target = Vec3::new(
+                (p_pos.x + dir.x * 3.0).clamp(-PITCH_HALF_X + 4.0, PITCH_HALF_X - 4.0),
+                0.0,
+                (p_pos.z + dir.z * 3.0).clamp(-PITCH_HALF_Z + 3.0, PITCH_HALF_Z - 3.0),
+            );
+            let delta = target.sub(p_pos);
+            let spd = self.players[ci].move_speed_cap(false, true) * 0.58;
+            if delta.xz_len() > 0.4 {
+                self.players[ci].steer_with_inertia(delta, spd, dt, None);
+            } else {
+                self.players[ci].steer_with_inertia(Vec3::ZERO, 0.0, dt, None);
+            }
+            return;
+        }
+
+        // 追球：有人持球则扑向持球人（预判一点跑动），无主球则奔向预测拦截点
+        let target = if let Some(o) = owner {
+            self.players[o].pos.add(self.players[o].vel.scale(0.10))
+        } else {
+            let spr = self.players[ci].move_speed_cap(true, false);
+            self.predict_ball_intercept(p_pos, spr).0
+        };
+        let delta = target.sub(p_pos);
+        let dist = delta.xz_len();
+        let spd = self.players[ci].move_speed_cap(true, false) * (0.80 + 0.16 * diff);
+        let look = bp.sub(p_pos);
+        let look_ang = if look.xz_len() > 0.2 {
+            Some(look.z.atan2(look.x))
+        } else {
+            None
+        };
+        if dist > 0.30 {
+            self.players[ci].steer_with_inertia(delta, spd, dt, None);
+        } else {
+            self.players[ci].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_ang);
+        }
+
+        // 贴身抢断（attempt_standing_tackle 自带 0.45s 冷却，避免每帧判定）
+        if self.players[ci].kick_cd <= 0.0 && p_pos.dist_xz(bp) < 0.86 {
+            if let Some(o) = owner {
+                if o / 11 == 0 && p_pos.dist_xz(self.players[o].pos) < 1.22 {
+                    self.attempt_standing_tackle(ci);
                 }
             }
         }
@@ -3621,7 +3698,8 @@ impl MatchSim {
             self.ball.last_touch_player = Some(tackler);
             self.stats[team].tackles += 1;
             self.sfx_queue.push(Sfx::KickSoft);
-        } else if self.rng.f32() < 0.09 {
+        } else if self.rng.f32() < 0.09 && !self.cfg.practice_mode {
+            // 练习模式不吹罚犯规，避免打断训练节奏
             self.call_foul(tackler, owner, false);
         }
     }
