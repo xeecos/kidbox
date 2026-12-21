@@ -733,6 +733,72 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
         if owner == Some(i) {
             continue;
         }
+
+        if p_role == PlayerRole::Gk {
+            if matches!(
+                sim.players[i].action,
+                PlayerAction::ShotWindup
+                    | PlayerAction::Sliding
+                    | PlayerAction::Stumbled
+                    | PlayerAction::GkDiving
+                    | PlayerAction::GkDiveRecover
+                    | PlayerAction::GkThrowing
+                    | PlayerAction::Kicking
+            ) {
+                continue;
+            }
+            update_goalkeeper(sim, i, dt, diff);
+            continue;
+        }
+
+        // 门将抱球规则优先于一切动作状态：对方球员（含玩家当前操控的光标球员）
+        // 必须立刻退出禁区、让开门将正面，不允许任何“上前”动作——
+        // 包括射门随摆（Kicking 仍带前冲惯性）、铲球滑行、踉跄、蓄力引腿等；
+        // 直接取消这些状态并剥离朝门将 / 朝球门深处的速度分量，再全速撤向出口。
+        if let Some(rt) = forced_retreat {
+            let g = gk_holding.expect("forced_retreat 仅来自门将抱球状态");
+            let gk_pos = sim.players[g].pos;
+            let inw = sim.attack_dir(sim.players[g].team);
+            let p = &mut sim.players[i];
+            if p.action != PlayerAction::Normal {
+                p.action = PlayerAction::Normal;
+                p.action_timer = 0.0;
+                p.shot_windup_frac = 0.0;
+                p.trap_high = false;
+            }
+            // 剥离朝门将方向的速度：否则射门/逼抢后惯性会让人继续往门将身上滑
+            let to_gk = gk_pos.sub(p.pos);
+            let d_gk = to_gk.xz_len();
+            if d_gk > 1e-4 {
+                let dir = Vec3::new(to_gk.x / d_gk, 0.0, to_gk.z / d_gk);
+                let v_toward = p.vel.x * dir.x + p.vel.z * dir.z;
+                if v_toward > 0.0 {
+                    p.vel.x -= dir.x * v_toward;
+                    p.vel.z -= dir.z * v_toward;
+                }
+            }
+            // 剥离朝球门线（更深进入禁区）的速度分量（inw 由球门指向场内，v_in<0 即朝球门）
+            let v_in = p.vel.x * inw;
+            if v_in < 0.0 {
+                p.vel.x -= inw * v_in;
+            }
+            let p_pos = p.pos;
+            let delta = rt.sub(p_pos);
+            if delta.xz_len() > 0.12 {
+                let spd = p.move_speed_cap(true, false);
+                p.steer_with_inertia(delta, spd, dt, None);
+            } else {
+                let look = sim.ball.pos.sub(p_pos);
+                let look_ang = if look.xz_len() > 0.25 {
+                    Some(look.z.atan2(look.x))
+                } else {
+                    None
+                };
+                p.steer_with_inertia(Vec3::ZERO, 0.0, dt, look_ang);
+            }
+            continue;
+        }
+
         if matches!(
             sim.players[i].action,
             PlayerAction::ShotWindup
@@ -743,30 +809,6 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
                 | PlayerAction::GkThrowing
                 | PlayerAction::Kicking
         ) {
-            continue;
-        }
-
-        if p_role == PlayerRole::Gk {
-            update_goalkeeper(sim, i, dt, diff);
-            continue;
-        }
-
-        // 门将抱球规则：对方球员（含玩家当前操控的光标球员）必须全速退出禁区并让开门将正面
-        if let Some(rt) = forced_retreat {
-            let p_pos = sim.players[i].pos;
-            let delta = rt.sub(p_pos);
-            if delta.xz_len() > 0.12 {
-                let spd = sim.players[i].move_speed_cap(true, false);
-                sim.players[i].steer_with_inertia(delta, spd, dt, None);
-            } else {
-                let look = sim.ball.pos.sub(p_pos);
-                let look_ang = if look.xz_len() > 0.25 {
-                    Some(look.z.atan2(look.x))
-                } else {
-                    None
-                };
-                sim.players[i].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_ang);
-            }
             continue;
         }
 

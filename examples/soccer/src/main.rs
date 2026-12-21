@@ -5284,4 +5284,106 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn gk_catch_immediately_stops_opponents_advancing_and_clears_them_out() {
+        use crate::sim::{PENALTY_BOX_HALF_Z, PENALTY_BOX_X};
+        let mut cfg = MatchConfig::default();
+        cfg.offside_enabled = false;
+        let mut sim = MatchSim::new(cfg, 9401);
+        sim.phase = MatchPhase::Playing;
+        let gx = -PITCH_HALF_X;
+        for i in 0..22 {
+            sim.players[i].pos = Vec3::new(22.0, 0.0, -28.0 + i as f32 * 2.5);
+            sim.players[i].vel = Vec3::ZERO;
+            sim.players[i].action = PlayerAction::Normal;
+            sim.players[i].action_timer = 0.0;
+        }
+        // 主队门将 0 已倒地抱住射门（GkDiveRecover，扑救后起身阶段）
+        sim.players[0].pos = Vec3::new(gx + 5.5, 0.0, -2.0);
+        sim.players[0].action = PlayerAction::GkDiveRecover;
+        sim.players[0].action_timer = 0.96;
+        sim.players[0].has_ball = true;
+        sim.ball.owner = Some(0);
+        sim.ball.pos = Vec3::new(gx + 5.5, 0.65, -2.0);
+        sim.ball.vel = Vec3::ZERO;
+        sim.gk_hold_timer = 0.0;
+        // 21 号刚完成射门（Kicking 随摆仍带朝门将的前冲惯性），距门将约 5.1m
+        sim.players[21].pos = Vec3::new(gx + 10.5, 0.0, -3.0);
+        sim.players[21].vel = Vec3::new(-4.0, 0.0, -1.0);
+        sim.players[21].action = PlayerAction::Kicking;
+        sim.players[21].action_timer = 0.28;
+        sim.players[21].has_ball = false;
+        // 12 号踉跄（Stumbled）在禁区内，同样必须立刻停止并撤出
+        sim.players[12].pos = Vec3::new(gx + 11.0, 0.0, 3.0);
+        sim.players[12].vel = Vec3::new(-3.0, 0.0, 0.0);
+        sim.players[12].action = PlayerAction::Stumbled;
+        sim.players[12].action_timer = 0.45;
+        sim.players[12].has_ball = false;
+
+        let empty = FrameInput::default();
+        let gk0 = sim.players[0].pos;
+        let start21 = sim.players[21].pos;
+        let start12 = sim.players[12].pos;
+        let d0_21 = start21.dist_xz(gk0);
+        let mut prev_d = d0_21;
+        let mut min_d = d0_21;
+
+        sim.step(FIXED_DT, &empty);
+        // 接球后的第一帧：射门随摆与踉跄立即被取消，朝门将的惯性被剥离
+        assert_eq!(
+            sim.players[21].action,
+            PlayerAction::Normal,
+            "门将抱球后射门随摆应立刻取消，不得继续上前"
+        );
+        assert_eq!(
+            sim.players[12].action,
+            PlayerAction::Normal,
+            "门将抱球后踉跄状态应立刻让位于退区"
+        );
+        let to_gk = gk0.sub(sim.players[21].pos);
+        let toward_dot = sim.players[21].vel.x * to_gk.x + sim.players[21].vel.z * to_gk.z;
+        assert!(
+            toward_dot <= 0.05,
+            "接球首帧后 21 号不得再有朝门将的速度分量: vel={:?} to_gk={:?}",
+            sim.players[21].vel,
+            to_gk
+        );
+        let mut cleared_at = None;
+        for f in 1..200 {
+            sim.step(FIXED_DT, &empty);
+            // 门将仍在控球期间：对手不得再向门将靠近（允许原地转向那一瞬）
+            if sim.gk_holding_ball().is_some() {
+                let d = sim.players[21].pos.dist_xz(sim.players[0].pos);
+                min_d = min_d.min(d);
+                assert!(
+                    d >= prev_d - 0.02,
+                    "门将持球期间 21 号不得上抢/靠近门将: f={f} d={d:.2} prev={prev_d:.2} pos={:?}",
+                    sim.players[21].pos
+                );
+                prev_d = d;
+                if !sim.opponents_in_gk_box(0, 0.6) && cleared_at.is_none() {
+                    cleared_at = Some(f);
+                }
+            }
+        }
+        assert!(
+            min_d >= d0_21 - 0.02,
+            "门将接球后对手到门将的距离不得缩短: start={d0_21:.2} min={min_d:.2}"
+        );
+        assert!(cleared_at.is_some(), "对手应在门将持球期间撤出禁区");
+        for oi in [21usize, 12] {
+            let p = sim.players[oi].pos;
+            let dx = (p.x - gx).abs();
+            assert!(
+                dx > PENALTY_BOX_X - 0.3 || p.z.abs() > PENALTY_BOX_HALF_Z - 0.3,
+                "对手 {oi} 未退出禁区: pos={p:?}"
+            );
+        }
+        let moved_out = sim.players[21].pos.x > start21.x + 4.0;
+        assert!(moved_out, "21 号应大幅向禁区外撤离: start={start21:?} now={:?}", sim.players[21].pos);
+        let _ = start12;
+    }
+
+
 }
