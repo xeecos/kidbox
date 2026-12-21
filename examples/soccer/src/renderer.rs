@@ -1320,36 +1320,75 @@ fn append_player_mesh(
                 elb_l = 0.32;
                 elb_r = 0.32;
             } else {
-                // 生物力学慢跑 → 全速冲刺步态
-                let rf = run_f.min(1.18);
-                pelvis_y = HIP_Y - 0.04 * rf + c.abs() * 0.078 * rf;
-                body_pitch = -(0.10 + 0.28 * rf); // 冲刺前倾
-                hip_yaw = s * 0.16 * rf;
-                spine_yaw = -s * 0.24 * rf; // 躯干与髋部反向扭转
-                head_pitch = 0.08 + 0.18 * rf; // 头部抬头看球
+                // 三档步态：走路(walk) / 慢跑(jog) / 冲刺(sprint)，按速度平滑混合；
+                // 加速蹬地时（惯性前倾 lean_pitch<0）切入加速跑驱动姿态，三档不再一个姿势。
+                let sm = |e0: f32, e1: f32, x: f32| {
+                    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                let speed_walk = 1.0 - sm(2.0, 3.2, anim_speed);
+                let speed_sprint = sm(5.0, 7.2, anim_speed);
+                let accel_f = (-lean_pitch).clamp(0.0, 0.24) / 0.24;
+                let drive = sm(0.35, 0.85, accel_f);
+                let walk_t = speed_walk * (1.0 - drive);
+                let sprint_t = (speed_sprint + 0.45 * drive * (1.0 - speed_sprint)).clamp(0.0, 1.0);
+                let jog_t = (1.0 - walk_t - sprint_t).clamp(0.0, 1.0);
 
-                // 髋关节大幅前后摆动 + 膝关节非对称后折（前摆回收达最高点，蹬地接近伸直）
-                let swing = 0.50 + 0.48 * rf;
+                // 风格参数：走路直立小步小幅摆臂；慢跑中等前倾屈肘；冲刺大前倾高抬腿大摆臂
+                let swing = 0.30 * walk_t + 0.64 * jog_t + 1.12 * sprint_t;
+                let knee_base = 0.10 * walk_t + 0.16 * jog_t + 0.20 * sprint_t;
+                let knee_lift = 0.40 * walk_t + 0.92 * jog_t + 1.32 * sprint_t;
+                let knee_swing = 0.10 * walk_t + 0.24 * jog_t + 0.30 * sprint_t;
+                let knee_cap = 1.20 * walk_t + 1.65 * jog_t + 1.75 * sprint_t;
+                let ankle_k = 0.20 * walk_t + 0.28 * jog_t + 0.36 * sprint_t;
+                let pelvis_base = -0.02 * walk_t - 0.035 * jog_t - 0.05 * sprint_t;
+                let bob = 0.015 * walk_t + 0.055 * jog_t + 0.085 * sprint_t;
+                let hip_yaw_a = 0.04 * walk_t + 0.12 * jog_t + 0.22 * sprint_t;
+                let spine_yaw_a = 0.06 * walk_t + 0.20 * jog_t + 0.34 * sprint_t;
+                let body_lean = 0.03 * walk_t + 0.12 * jog_t + 0.34 * sprint_t;
+                let head_base = 0.01 * walk_t + 0.10 * jog_t + 0.22 * sprint_t;
+                let arm_sw = 0.16 * walk_t + 0.55 * jog_t + 0.95 * sprint_t;
+                let arm_elb_base = 0.18 * walk_t + 0.70 * jog_t + 1.15 * sprint_t;
+                let arm_elb_swing = 0.05 * walk_t + 0.50 * jog_t + 0.70 * sprint_t;
+                let arm_roll = 0.05 * walk_t + 0.11 * jog_t + 0.20 * sprint_t;
+
+                pelvis_y = HIP_Y + pelvis_base + c.abs() * bob;
+                body_pitch = -body_lean; // 走路近直立 → 慢跑微倾 → 冲刺大幅前倾
+                hip_yaw = s * hip_yaw_a;
+                spine_yaw = -s * spine_yaw_a; // 躯干与髋部反向扭转
+                spine_pitch = -0.08 * sprint_t - 0.05 * drive; // 冲刺/加速时压肩含胸
+                head_pitch = head_base + 0.12 * drive; // 抬头看球
+
+                // 髋关节前后摆动 + 膝关节非对称后折（走路微屈小步，冲刺高抬腿后踢）
                 hip_l = s * swing;
                 hip_r = -s * swing;
                 let rec_l = (-s).max(0.0);
                 let rec_r = s.max(0.0);
-                knee_l = (0.20 + rec_l * (0.95 + 0.55 * rf) + (0.25 * c.max(0.0) * rf)).min(1.68);
-                knee_r = (0.20 + rec_r * (0.95 + 0.55 * rf) + (0.25 * (-c).max(0.0) * rf)).min(1.68);
-                ankle_l = -hip_l * 0.25 + knee_l * 0.32;
-                ankle_r = -hip_r * 0.25 + knee_r * 0.32;
+                let knee_lift_drive = knee_lift + 0.22 * drive;
+                knee_l = (knee_base + rec_l * knee_lift_drive + knee_swing * c.max(0.0)).min(knee_cap);
+                knee_r = (knee_base + rec_r * knee_lift_drive + knee_swing * (-c).max(0.0)).min(knee_cap);
+                ankle_l = -hip_l * 0.25 + knee_l * ankle_k;
+                ankle_r = -hip_r * 0.25 + knee_r * ankle_k;
 
-                // 双臂与腿反向摆动并保持屈肘（门将出击时双手更张开准备拦截）
-                let arm_sw = 0.48 + 0.52 * rf;
-                sh_l_pitch = if is_gk { 0.45 - s * arm_sw * 0.65 } else { -s * arm_sw };
-                sh_r_pitch = if is_gk { 0.45 + s * arm_sw * 0.65 } else { s * arm_sw };
-                sh_l_roll = if is_gk { 0.28 } else { 0.14 + 0.08 * rf };
-                sh_r_roll = if is_gk { -0.28 } else { -(0.14 + 0.08 * rf) };
-                elb_l = if is_gk { 0.96 } else { 0.78 + (-s).max(0.0) * 0.58 * rf };
-                elb_r = if is_gk { 0.96 } else { 0.78 + s.max(0.0) * 0.58 * rf };
+                // 手臂：走路近直臂小幅摆动 → 慢跑屈肘 → 冲刺 90°+ 屈肘猛摆（加速时幅度更大）
+                let arm_drive = 1.0 + 0.15 * drive;
+                sh_l_pitch = if is_gk { 0.45 - s * arm_sw * 0.65 } else { -s * arm_sw * arm_drive };
+                sh_r_pitch = if is_gk { 0.45 + s * arm_sw * 0.65 } else { s * arm_sw * arm_drive };
+                sh_l_roll = if is_gk { 0.28 } else { arm_roll + 0.05 * drive };
+                sh_r_roll = if is_gk { -0.28 } else { -(arm_roll + 0.05 * drive) };
+                elb_l = if is_gk {
+                    0.96
+                } else {
+                    arm_elb_base + 0.10 * drive + (-s).max(0.0) * arm_elb_swing
+                };
+                elb_r = if is_gk {
+                    0.96
+                } else {
+                    arm_elb_base + 0.10 * drive + s.max(0.0) * arm_elb_swing
+                };
 
-                // 惯性前倾/急停后仰/转弯向心压弯叠加
-                body_pitch += lean_pitch;
+                // 惯性前倾(加速蹬地)/急停后仰/转弯向心压弯叠加
+                body_pitch += lean_pitch - 0.08 * drive;
                 body_roll += lean_roll;
                 if lean_pitch > 0.08 && run_f > 0.12 {
                     let brake_f = ((lean_pitch - 0.08) / 0.22).clamp(0.0, 1.0);
@@ -2094,5 +2133,80 @@ mod tests {
             "白线边缘应有抗锯齿过渡像素（非二值硬边）: blend={blend_px} white={white_px}"
         );
     }
+    #[test]
+    fn walk_jog_sprint_and_accel_produce_distinct_poses() {
+        let kit = Kit {
+            primary: [0.8, 0.1, 0.1],
+            secondary: [1.0, 1.0, 1.0],
+            shorts: [0.1, 0.1, 0.2],
+            socks: [0.8, 0.1, 0.1],
+            pattern: KitPattern::Solid,
+        };
+        let pose = |speed: f32, lean_pitch: f32| -> (f32, f32, f32, f32, f32) {
+            let mut m = MeshBuf::<ColVert>::new();
+            append_player_mesh(
+                &mut m,
+                Vec3::ZERO,
+                0.0,
+                &kit,
+                [0.8, 0.6, 0.5],
+                [0.1, 0.08, 0.06],
+                PlayerAction::Normal,
+                0.0,
+                0.9,
+                speed,
+                0.0,
+                0.0,
+                lean_pitch,
+                0.0,
+                0.0,
+                false,
+                0.0,
+                false,
+                false,
+            );
+            let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+            let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
+            let mut sum_x = 0.0f32;
+            for v in &m.verts {
+                min_x = min_x.min(v.pos[0]);
+                max_x = max_x.max(v.pos[0]);
+                min_z = min_z.min(v.pos[2]);
+                max_z = max_z.max(v.pos[2]);
+                sum_x += v.pos[0];
+            }
+            (
+                max_x,
+                max_x - min_x,
+                sum_x / m.verts.len() as f32,
+                max_z - min_z,
+                min_x,
+            )
+        };
+        let walk = pose(1.4, 0.0);
+        let jog = pose(4.2, 0.0);
+        let sprint = pose(7.6, 0.0);
+        let accel = pose(4.2, -0.24);
+        // 前伸量（max_x）与重心（avg_x）：冲刺明显比走路/慢跑前倾
+        assert!(
+            sprint.0 > walk.0 + 0.10,
+            "冲刺前倾/摆臂应明显比走路前伸: sprint={sprint:?} walk={walk:?}"
+        );
+        assert!(
+            sprint.1 > walk.1 + 0.20,
+            "冲刺步幅前后跨度应明显大于走路: sprint={sprint:?} walk={walk:?}"
+        );
+        // 慢跑与走路、冲刺都不同
+        assert!(
+            jog.0 > walk.0 + 0.03 && jog.0 < sprint.0 - 0.03,
+            "慢跑姿态应介于走路与冲刺之间: walk={walk:?} jog={jog:?} sprint={sprint:?}"
+        );
+        // 加速跑（同速度下前倾加速）比匀速慢跑更前倾
+        assert!(
+            accel.0 > jog.0 + 0.08,
+            "加速跑应比匀速慢跑明显前倾: accel={accel:?} jog={jog:?}"
+        );
+    }
+
 }
 

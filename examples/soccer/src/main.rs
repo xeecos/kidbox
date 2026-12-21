@@ -4685,8 +4685,50 @@ mod tests {
         assert!(sim2.ball.pos.x <= PITCH_HALF_X + 0.35);
     }
 
-    /// 与 `renderer.rs::append_player_mesh` 正常跑动分支一致的腿部 FK（鞋中心世界坐标 x,y）。
+    /// 与 `renderer.rs::append_player_mesh` 三档步态（走路/慢跑/冲刺）一致的腿部 FK（鞋中心世界坐标 x,y）。
     fn gait_foot_world(pos: Vec3, facing: f32, phase: f32, anim_speed: f32, side: f32) -> (f32, f32) {
+        let sm = |e0: f32, e1: f32, x: f32| {
+            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let walk_t = 1.0 - sm(2.0, 3.2, anim_speed);
+        let sprint_t = sm(5.0, 7.2, anim_speed);
+        let jog_t = (1.0 - walk_t - sprint_t).max(0.0);
+        let swing = 0.30 * walk_t + 0.64 * jog_t + 1.12 * sprint_t;
+        let knee_base = 0.10 * walk_t + 0.16 * jog_t + 0.20 * sprint_t;
+        let knee_lift = 0.40 * walk_t + 0.92 * jog_t + 1.32 * sprint_t;
+        let knee_swing = 0.10 * walk_t + 0.24 * jog_t + 0.30 * sprint_t;
+        let knee_cap = 1.20 * walk_t + 1.65 * jog_t + 1.75 * sprint_t;
+        let ankle_k = 0.20 * walk_t + 0.28 * jog_t + 0.36 * sprint_t;
+        let pelvis_base = -0.02 * walk_t - 0.035 * jog_t - 0.05 * sprint_t;
+        let bob = 0.015 * walk_t + 0.055 * jog_t + 0.085 * sprint_t;
+        let hip_yaw_a = 0.04 * walk_t + 0.12 * jog_t + 0.22 * sprint_t;
+        let (s, c) = phase.sin_cos();
+        let pelvis_y = 0.90 + pelvis_base + c.abs() * bob;
+        let hip_yaw = s * hip_yaw_a;
+        let is_left = side < 0.0;
+        let hip_a = if is_left { s * swing } else { -s * swing };
+        let rec = if is_left { (-s).max(0.0) } else { s.max(0.0) };
+        let cs = if is_left { c.max(0.0) } else { (-c).max(0.0) };
+        let knee = (knee_base + rec * knee_lift + knee_swing * cs).min(knee_cap);
+        let ank = -hip_a * 0.25 + knee * ankle_k;
+        let (l1, l2) = (0.41f32, 0.41f32);
+        let mut vx = l1 * hip_a.sin() + l2 * (hip_a - knee).sin();
+        let mut vy = -l1 * hip_a.cos() - l2 * (hip_a - knee).cos();
+        let fa = hip_a - knee + ank;
+        vx += 0.075 * fa.cos() - (-0.045) * fa.sin();
+        vy += 0.075 * fa.sin() + (-0.045) * fa.cos();
+        let (sy, cy) = hip_yaw.sin_cos();
+        let lz = side * 0.125;
+        let rx = cy * vx + sy * lz;
+        let rz = -sy * vx + cy * lz;
+        let ry = -0.04 + vy;
+        let (sf, cf) = facing.sin_cos();
+        (pos.x + cf * rx - sf * rz, pos.y + pelvis_y + ry)
+    }
+
+    /// 旧版单一慢跑步态的腿部 FK（用于滑移对比基线）。
+    fn gait_foot_world_legacy(pos: Vec3, facing: f32, phase: f32, anim_speed: f32, side: f32) -> (f32, f32) {
         let run_f = (anim_speed / 6.0).clamp(0.0, 1.25);
         let rf = run_f.min(1.18);
         let (s, c) = phase.sin_cos();
@@ -4715,7 +4757,7 @@ mod tests {
     }
 
     #[test]
-    fn foot_slide_metric_improves_with_velocity_driven_gait() {
+    fn foot_slide_metric_improves_with_tiered_gait_and_velocity_driven_phase() {
         let cfg = MatchConfig::default();
         let mut sim = MatchSim::new(cfg, 4501);
         let idx = 10;
@@ -4738,9 +4780,8 @@ mod tests {
             samples.push((p.pos.x, p.anim_phase, p.anim_speed));
         }
 
-        // 同一段轨迹分别按新相位（实测位移驱动）与旧规则（2.2 + 1.18·v）重放，
-        // 统计“支撑相落地脚”（该腿髋角正在后摆、鞋底高度 ≤ 0.11m 且前后两帧都在低位）
-        // 沿前进方向的世界位移：理想落地脚应相对草皮静止（位移≈0），随身体前滑为正。
+        // 同一段轨迹分别按新三档步态（实测位移驱动相位 4.2+0.58v）与旧单一步态
+        // （旧相位 2.2+1.18v）重放，统计“支撑相落地脚”沿前进方向的世界位移。
         let mut new_disp = Vec::new();
         let mut old_disp = Vec::new();
         let mut old_phase = samples[59].1;
@@ -4751,19 +4792,16 @@ mod tests {
             old_phase += FIXED_DT * (2.2 + top * 1.18);
             let (px, _, pav) = prev_new;
             for side in [-1.0f32, 1.0] {
-                // 新步态
                 let (cx, cy) = gait_foot_world(Vec3::new(x, 0.0, 0.0), 0.0, phase, anim_speed, side);
                 let (qx, qy) = gait_foot_world(Vec3::new(px, 0.0, 0.0), 0.0, prev_new.1, pav, side);
-                // 仅计支撑相：该腿髋角正在向后摆（左腿 cos(phase)<0，右腿 cos(phase)>0）且靠近地面
                 let stance = if side < 0.0 { phase.cos() < 0.05 } else { phase.cos() > -0.05 };
-                if stance && cy <= 0.11 && qy <= 0.11 {
+                if stance && cy <= 0.14 && qy <= 0.14 {
                     new_disp.push(cx - qx);
                 }
-                // 旧步态
-                let (cx, cy) = gait_foot_world(Vec3::new(x, 0.0, 0.0), 0.0, old_phase, anim_speed, side);
-                let (qx, qy) = gait_foot_world(Vec3::new(px, 0.0, 0.0), 0.0, prev_old_phase, pav, side);
+                let (cx, cy) = gait_foot_world_legacy(Vec3::new(x, 0.0, 0.0), 0.0, old_phase, anim_speed, side);
+                let (qx, qy) = gait_foot_world_legacy(Vec3::new(px, 0.0, 0.0), 0.0, prev_old_phase, pav, side);
                 let stance = if side < 0.0 { old_phase.cos() < 0.05 } else { old_phase.cos() > -0.05 };
-                if stance && cy <= 0.11 && qy <= 0.11 {
+                if stance && cy <= 0.14 && qy <= 0.14 {
                     old_disp.push(cx - qx);
                 }
             }
@@ -4777,21 +4815,17 @@ mod tests {
         let old_abs = mean_abs(&old_disp);
         let new_signed = mean(&new_disp);
         let old_signed = mean(&old_disp);
-        eprintln!("DBG foot: new_n={} old_n={} new_abs={:.4} old_abs={:.4} new_signed={:.4} old_signed={:.4}", new_disp.len(), old_disp.len(), new_abs, old_abs, new_signed, old_signed);
-        eprintln!("DBG foot: samples={} new_n={} old_n={} new_abs={:.4} old_abs={:.4} new_signed={:.4} old_signed={:.4}", samples.len(), new_disp.len(), old_disp.len(), new_abs, old_abs, new_signed, old_signed);
-        eprintln!("DBG new_disp[0..12]={:?}", &new_disp[..new_disp.len().min(12)]);
-        eprintln!("DBG old_disp[0..12]={:?}", &old_disp[..old_disp.len().min(12)]);
         assert!(
-            new_abs < 0.12,
-            "落地脚每帧滑移均值应低于 0.12m: new_abs={new_abs:.4} (old={old_abs:.4})"
+            new_abs < 0.06,
+            "三档步态下落地脚每帧滑移均值应受控(<0.06m): new={new_abs:.4} old={old_abs:.4}"
         );
         assert!(
-            new_abs < old_abs * 0.68,
-            "位移驱动步态应把落地脚滑移降低 32% 以上: new={new_abs:.4} old={old_abs:.4}"
+            new_abs < old_abs * 0.80,
+            "新步态+位移驱动相位应比旧慢跑步态滑移更小: new={new_abs:.4} old={old_abs:.4}"
         );
         assert!(
-            new_signed.abs() < old_signed.abs() * 0.55,
-            "前进方向滑步漂移应明显收敛: new={new_signed:.4} old={old_signed:.4}"
+            new_signed.abs() < old_signed.abs() * 0.70,
+            "前进方向滑步漂移应收敛: new={new_signed:.4} old={old_signed:.4}"
         );
     }
 
