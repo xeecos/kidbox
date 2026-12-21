@@ -1335,6 +1335,53 @@ impl MatchSim {
         self.attack_dir(attacking_team) > 0.0
     }
 
+    /// 守门员是否已把球控制在手中（下蹲捡球 / 倒地抱球起身 / 站立抱球）。
+    /// 此期间对方球员必须快速退出禁区且不得挡在门将面前。
+    #[inline]
+    pub fn gk_holding_ball(&self) -> Option<usize> {
+        let o = self.ball.owner?;
+        let p = &self.players[o];
+        (p.role == PlayerRole::Gk
+            && matches!(
+                p.action,
+                PlayerAction::GkHolding | PlayerAction::GkPickup | PlayerAction::GkDiveRecover
+            ))
+        .then_some(o)
+    }
+
+    /// 对方是否还有人滞留在门将防守的禁区附近（含 `margin` 米缓冲带，排除被罚下球员与门将）。
+    /// 门将抱球后据此等待对手退出禁区再开球，避免把球直接发到堵在面前 / 禁区内的对手身上。
+    #[inline]
+    pub fn opponents_in_gk_box(&self, gk_team: usize, margin: f32) -> bool {
+        let gx = self.own_goal_x(gk_team);
+        let inw = self.attack_dir(gk_team);
+        self.players.iter().any(|p| {
+            let dx = (p.pos.x - gx) * inw;
+            p.team != gk_team
+                && !p.red_card
+                && p.role != PlayerRole::Gk
+                && dx > -1.0
+                && dx < PENALTY_BOX_X + margin
+                && p.pos.z.abs() < PENALTY_BOX_HALF_Z + margin
+        })
+    }
+
+    /// 门将发球通道是否畅通：身前 8.5m、横向 ±3.2m 走廊及 2.2m 贴身范围内没有对方球员。
+    #[inline]
+    pub fn gk_release_lane_clear(&self, gk_idx: usize) -> bool {
+        let gk = &self.players[gk_idx];
+        let gk_pos = gk.pos;
+        let inw = self.attack_dir(gk.team);
+        !self.players.iter().any(|p| {
+            if p.team == gk.team || p.red_card || p.role == PlayerRole::Gk {
+                return false;
+            }
+            let ahead = (p.pos.x - gk_pos.x) * inw;
+            let lateral = (p.pos.z - gk_pos.z).abs();
+            (ahead > -0.4 && ahead < 8.5 && lateral < 3.2) || p.pos.dist_xz(gk_pos) < 2.2
+        })
+    }
+
     pub fn take_sfx(&mut self) -> Vec<Sfx> {
         std::mem::take(&mut self.sfx_queue)
     }
@@ -2423,7 +2470,11 @@ impl MatchSim {
                         p.vel.x = 0.0;
                         p.vel.z = 0.0;
                     }
-                    if self.gk_hold_timer > 1.45 {
+                    // 对手必须快速退出禁区：若仍有人滞留/挡在门将面前，门将等其离开再发球
+                    // （最多多等 1.75s，极端情况兜底出球，不会无限拖延比赛）。
+                    let box_clear = !self.opponents_in_gk_box(team, 0.6)
+                        && self.gk_release_lane_clear(o);
+                    if self.gk_hold_timer > 1.45 && (box_clear || self.gk_hold_timer > 3.2) {
                         let long_kick = self.rng.f32() < 0.45;
                         let target = self.find_best_gk_target(team, long_kick);
                         self.ball.pos.y = if long_kick { 0.85 } else { 1.05 };
@@ -2657,6 +2708,16 @@ impl MatchSim {
         let idx = self.active_home;
         if idx == 0 || self.players[idx].red_card {
             return;
+        }
+        // 对方门将抱球时，光标球员若在禁区或挡在门将面前：本帧禁用玩家操控
+        // （包括移动/抢断/射门输入），改由 update_team_ai 的强制退区分支接管，
+        // 避免玩家输入与退区转向互相拉扯。
+        if let Some(g) = self.gk_holding_ball() {
+            if self.players[g].team != self.players[idx].team
+                && crate::ai::gk_retreat_target(self, idx, g).is_some()
+            {
+                return;
+            }
         }
         let has_ball = self.ball.owner == Some(idx);
         let mv = input.move_vec;
@@ -3844,6 +3905,17 @@ impl MatchSim {
     pub fn attempt_slide_tackle(&mut self, tackler: usize, dir: Vec3) {
         if self.players[tackler].action != PlayerAction::Normal || self.players[tackler].kick_cd > 0.0 {
             return;
+        }
+        // 门将已把球抱在手中：对方不得再铲球抢球（须退出禁区、不得干扰门将发球）
+        if let Some(o) = self.ball.owner {
+            if self.players[o].role == PlayerRole::Gk
+                && matches!(
+                    self.players[o].action,
+                    PlayerAction::GkHolding | PlayerAction::GkPickup | PlayerAction::GkDiveRecover
+                )
+            {
+                return;
+            }
         }
         let d = dir.normalize_or(self.players[tackler].forward());
         let team = self.players[tackler].team;

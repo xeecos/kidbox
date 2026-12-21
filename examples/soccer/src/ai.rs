@@ -513,10 +513,85 @@ fn assign_atk_roles(sim: &MatchSim, team: usize, block: &TeamBlock) -> [AtkRole;
     roles
 }
 
+/// 门将抱球期间对方球员的强制退区 / 让位目标（`None` = 该球员无需强制退让）。
+///
+/// 规则：门将控住球后，对方必须**快速离开罚球区**，且**不得站在门将正前方**阻挡发球：
+/// - 处于禁区（外扩 `MARGIN` 缓冲带）内的对手：奔向最近的出口（禁区前沿或两侧）；
+/// - 已在禁区外但挡在门将前方（身前 9.5m、横向 ±3.4m 走廊）或贴身 2.4m 内的对手：侧向让开 ≥4.2m；
+/// - 退区目标若仍落在门将正前方走廊内（从禁区前沿出去时常见），改为侧向让开，
+///   确保门将走到大禁区线附近发球时面前是空的。
+pub(crate) fn gk_retreat_target(sim: &MatchSim, i: usize, gk_idx: usize) -> Option<Vec3> {
+    let gk_team = sim.players[gk_idx].team;
+    let p = &sim.players[i];
+    if p.team == gk_team || p.role == PlayerRole::Gk {
+        return None;
+    }
+    let gk = sim.players[gk_idx].pos;
+    let pos = p.pos;
+    let gx = sim.own_goal_x(gk_team);
+    let inw = sim.attack_dir(gk_team); // 从门将防守球门指向场内
+    const MARGIN: f32 = 2.2;
+    const FRONT_CLEAR: f32 = 3.8; // 让位后与门将中线的横向净距
+    let edge_x = gx + inw * (PENALTY_BOX_X + MARGIN);
+    let edge_z = PENALTY_BOX_HALF_Z + MARGIN;
+    let inside_x = (edge_x - pos.x) * inw > 0.0;
+    let inside_zone = inside_x && pos.z.abs() < edge_z;
+
+    let ahead = (pos.x - gk.x) * inw;
+    let lateral = (pos.z - gk.z).abs();
+    let blocking = (ahead > -0.4 && ahead < 9.5 && lateral < 3.4) || pos.dist_xz(gk) < 2.4;
+    if !inside_zone && !blocking {
+        return None;
+    }
+
+    let z_side = if (pos.z - gk.z).abs() > 0.2 {
+        (pos.z - gk.z).signum()
+    } else if pos.z.abs() > 0.5 {
+        pos.z.signum()
+    } else if i % 2 == 0 {
+        1.0
+    } else {
+        -1.0
+    };
+
+    let mut target = if inside_zone {
+        // 最近出口：禁区前沿（向场内方向）或两侧边线外；都带 MARGIN 缓冲
+        let d_front = ((edge_x - pos.x) * inw).max(0.0);
+        let d_pos = (edge_z - pos.z).max(0.0);
+        let d_neg = (pos.z + edge_z).max(0.0);
+        if d_front <= d_pos && d_front <= d_neg {
+            // 当前正挡在门将面前：出区同时向侧面斜插让开，避免沿门将正前方直线退出去
+            let z = if blocking {
+                (gk.z + z_side * 12.0).clamp(-edge_z + 0.4, edge_z - 0.4)
+            } else {
+                pos.z
+            };
+            Vec3::new(edge_x, 0.0, z)
+        } else if d_pos <= d_neg {
+            Vec3::new(pos.x, 0.0, edge_z)
+        } else {
+            Vec3::new(pos.x, 0.0, -edge_z)
+        }
+    } else {
+        // 已在禁区外但挡在门将面前：原地侧向让开
+        let z = (gk.z + z_side * 4.2).clamp(-PITCH_HALF_Z + 1.5, PITCH_HALF_Z - 1.5);
+        Vec3::new(pos.x, 0.0, z)
+    };
+
+    // 出口若仍处于门将正前方阻挡走廊，侧向让开
+    let t_ahead = (target.x - gk.x) * inw;
+    let t_lat = (target.z - gk.z).abs();
+    if t_ahead > -0.4 && t_ahead < 9.5 && t_lat < FRONT_CLEAR {
+        target.z = (gk.z + z_side * 4.2).clamp(-PITCH_HALF_Z + 1.5, PITCH_HALF_Z - 1.5);
+    }
+    Some(target)
+}
+
 pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
     let diff = sim.cfg.difficulty.skill();
     let bp = sim.ball.pos;
     let owner = sim.ball.owner;
+    let gk_holding = sim.gk_holding_ball();
 
     sim.ai_think_timer -= dt;
     let can_decide = sim.ai_think_timer <= 0.0;
@@ -551,7 +626,9 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
         }
         if has_team_ball {
             atk_roles[team] = assign_atk_roles(sim, team, &blk);
-        } else {
+        } else if gk_holding.is_none() {
+            // 门将抱球期间：对方不做逼抢/封线/盯人分工，只保持阵型锚点，
+            // 滞留在禁区或挡在门将面前者由下方强制退区分支接管。
             def_roles[team] = assign_def_roles(sim, team, &blk, &anchors[team]);
         }
         blocks[team] = blk;
@@ -615,7 +692,8 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
         }
         let team = i / 11;
         let slot = i % 11;
-        if team == 0 && !sim.cfg.ai_home && i == sim.active_home {
+        let forced_retreat = gk_holding.and_then(|g| gk_retreat_target(sim, i, g));
+        if team == 0 && !sim.cfg.ai_home && i == sim.active_home && forced_retreat.is_none() {
             continue;
         }
         if owner == Some(i) {
@@ -636,6 +714,25 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
 
         if p_role == PlayerRole::Gk {
             update_goalkeeper(sim, i, dt, diff);
+            continue;
+        }
+
+        // 门将抱球规则：对方球员（含玩家当前操控的光标球员）必须全速退出禁区并让开门将正面
+        if let Some(rt) = forced_retreat {
+            let p_pos = sim.players[i].pos;
+            let delta = rt.sub(p_pos);
+            if delta.xz_len() > 0.12 {
+                let spd = sim.players[i].move_speed_cap(true, false);
+                sim.players[i].steer_with_inertia(delta, spd, dt, None);
+            } else {
+                let look = sim.ball.pos.sub(p_pos);
+                let look_ang = if look.xz_len() > 0.25 {
+                    Some(look.z.atan2(look.x))
+                } else {
+                    None
+                };
+                sim.players[i].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_ang);
+            }
             continue;
         }
 

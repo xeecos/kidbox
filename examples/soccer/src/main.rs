@@ -4919,4 +4919,156 @@ mod tests {
         assert!(parse(&["--unknown"]).is_err(), "未知参数应报错");
     }
 
+    #[test]
+    fn gk_possession_forces_opponents_out_of_penalty_area_and_clears_lane() {
+        use crate::sim::PENALTY_BOX_X;
+        let mut cfg = MatchConfig::default();
+        cfg.offside_enabled = false;
+        let mut sim = MatchSim::new(cfg, 9101);
+        sim.phase = MatchPhase::Playing;
+        let gx = -PITCH_HALF_X;
+        // 清场：除主队门将 0 与客队 12/13 外全部拉到远处
+        for i in 1..22 {
+            sim.players[i].pos = Vec3::new(22.0, 0.0, -28.0 + i as f32 * 2.5);
+            sim.players[i].vel = Vec3::ZERO;
+        }
+        // 主队门将 0 抱球
+        sim.players[0].pos = Vec3::new(gx + 4.0, 0.0, 0.0);
+        sim.players[0].vel = Vec3::ZERO;
+        sim.players[0].action = PlayerAction::GkHolding;
+        sim.players[0].has_ball = true;
+        sim.ball.owner = Some(0);
+        sim.ball.pos = Vec3::new(gx + 4.0, 1.15, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+        sim.gk_hold_timer = 0.0;
+        // 12 紧贴门将正前方 1.2m；13 在禁区侧翼（不挡正面但也在禁区内）
+        sim.players[12].pos = Vec3::new(gx + 5.2, 0.0, 0.0);
+        sim.players[12].vel = Vec3::ZERO;
+        sim.players[12].action = PlayerAction::Normal;
+        sim.players[12].has_ball = false;
+        sim.players[13].pos = Vec3::new(gx + 10.0, 0.0, 5.0);
+        sim.players[13].vel = Vec3::ZERO;
+        sim.players[13].action = PlayerAction::Normal;
+        sim.players[13].has_ball = false;
+
+        let empty = FrameInput::default();
+        let start12 = sim.players[12].pos;
+        let mut released_at = None;
+        let mut out_at = None;
+        for f in 0..260 {
+            sim.step(FIXED_DT, &empty);
+            // 门将一旦发球：对手必须已全部退出禁区（含 0.6m 缓冲）且门前走廊畅通
+            if sim.ball.owner != Some(0) {
+                released_at = Some(f);
+                assert!(
+                    !sim.opponents_in_gk_box(0, 0.6),
+                    "门将发球瞬间仍有对手留在禁区: 12={:?} 13={:?}",
+                    sim.players[12].pos,
+                    sim.players[13].pos
+                );
+                assert!(sim.gk_release_lane_clear(0), "门将发球时正前方仍被挡住");
+                break;
+            }
+            if out_at.is_none() && !sim.opponents_in_gk_box(0, 0.0) {
+                out_at = Some(f);
+            }
+            // 1.5s 内：贴身挡在门将面前的 12 号必须已撤离原位、且不再处于门前阻挡走廊
+            if f == 90 {
+                let gk = sim.players[0].pos;
+                let p12 = sim.players[12].pos;
+                let moved = p12.dist_xz(start12);
+                let ahead = p12.x - gk.x;
+                let lateral = (p12.z - gk.z).abs();
+                assert!(
+                    moved > 4.0,
+                    "对手应在 1.5s 内全速撤出禁区，实际位移 {moved:.2}m: p12={p12:?} gk={gk:?}"
+                );
+                assert!(
+                    !(ahead > -0.4 && ahead < 9.5 && lateral < 3.4),
+                    "1.5s 后仍挡在门将正前方: ahead={ahead:.2} lateral={lateral:.2} p12={p12:?} gk={gk:?}"
+                );
+            }
+        }
+        let rf = released_at.expect("门将应在对手清空禁区后正常发球（最长等待 3.2s 兜底）");
+        assert!(rf >= 86, "门将不应在 1.45s 最短持球时间之前发球: f={rf}");
+        assert!(rf <= 200, "门将等待对手退区超时（应 <=3.3s）: f={rf}");
+        assert!(out_at.is_some(), "两名对手都应退出禁区");
+        // 退区后不能站在门将正前方：12 号应已向侧面让开且位于禁区外/边线方向
+        let gk = sim.players[0].pos;
+        let p12 = sim.players[12].pos;
+        assert!(
+            p12.dist_xz(Vec3::new(gx + 5.2, 0.0, 0.0)) > 6.0,
+            "12 号未被强制撤离: {p12:?}"
+        );
+        assert!(
+            (p12.z - gk.z).abs() > 3.4 || (p12.x - gk.x) > 9.5 || p12.x < gx + PENALTY_BOX_X - 0.5,
+            "12 号最终仍堵在门将身前: p12={p12:?} gk={gk:?}"
+        );
+    }
+
+    #[test]
+    fn human_cursor_opponent_is_forced_out_and_cannot_tackle_held_keeper() {
+        use crate::math::Vec2;
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = false; // 玩家控制主队
+        let mut sim = MatchSim::new(cfg, 9102);
+        sim.phase = MatchPhase::Playing;
+        let gx = PITCH_HALF_X; // 客队门将 11 防守右侧球门
+        for i in 0..22 {
+            if i == 11 || i == 10 {
+                continue;
+            }
+            sim.players[i].pos = Vec3::new(-20.0, 0.0, -28.0 + i as f32 * 2.5);
+            sim.players[i].vel = Vec3::ZERO;
+        }
+        // 客队门将 11 抱球；玩家光标 10 紧贴其正前方（向场内方向 1.2m）
+        sim.players[11].pos = Vec3::new(gx - 4.0, 0.0, 0.0);
+        sim.players[11].vel = Vec3::ZERO;
+        sim.players[11].action = PlayerAction::GkHolding;
+        sim.players[11].has_ball = true;
+        sim.ball.owner = Some(11);
+        sim.ball.pos = Vec3::new(gx - 4.0, 1.15, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+        sim.gk_hold_timer = 0.0;
+        sim.players[10].pos = Vec3::new(gx - 5.2, 0.0, 0.0);
+        sim.players[10].vel = Vec3::ZERO;
+        sim.players[10].action = PlayerAction::Normal;
+        sim.players[10].has_ball = false;
+        sim.active_home = 10;
+        // 门将抱球时铲球抢球应被禁止
+        sim.attempt_slide_tackle(10, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(
+            sim.players[10].action,
+            PlayerAction::Normal,
+            "门将抱球期间对方不应能起脚铲抢"
+        );
+
+        // 玩家一直推摇杆往门将身上挤 + 按冲刺：强制退区规则应接管光标球员
+        let mut inp = FrameInput::default();
+        inp.move_vec = Vec2::new(1.0, 0.0);
+        inp.sprint.held = true;
+        let start = sim.players[10].pos;
+        let mut released = None;
+        for f in 0..240 {
+            sim.step(FIXED_DT, &inp);
+            assert_eq!(sim.active_home, 10, "强制退区不应改变玩家光标");
+            if sim.ball.owner != Some(11) {
+                released = Some(f);
+                assert!(
+                    !sim.opponents_in_gk_box(1, 0.6),
+                    "客队门将发球时玩家球员仍在禁区内: {:?}",
+                    sim.players[10].pos
+                );
+                assert!(sim.gk_release_lane_clear(11), "客队门将发球通道仍被玩家球员挡住");
+                break;
+            }
+        }
+        assert!(
+            sim.players[10].pos.dist_xz(start) > 5.0,
+            "玩家球员也应被强制撤离门将身前: start={start:?} now={:?}",
+            sim.players[10].pos
+        );
+        assert!(released.is_some(), "客队门将应在禁区清空后发球");
+    }
+
 }
