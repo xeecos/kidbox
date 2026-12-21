@@ -3991,4 +3991,82 @@ mod tests {
             "抢断效率应随防守水平明显提升: 高防守 {hi} 帧 vs 低防守 {lo} 帧"
         );
     }
+
+    #[test]
+    fn long_shots_are_saved_by_keeper_according_to_ability() {
+        use crate::math::Vec2;
+        use crate::sim::PracticeDrill;
+        // 统计固定种子下「无干扰原地远射」的进球数（练习模式只计 practice_goals）
+        let run = |gkf: f32, dist: f32, aim: f32, p: f32, seeds: u32| -> u32 {
+            let mut goals = 0;
+            for seed in 0..seeds {
+                let mut cfg = MatchConfig::default();
+                cfg.practice_mode = true;
+                cfg.offside_enabled = false;
+                cfg.ai_home = false;
+                cfg.difficulty = Difficulty::Professional;
+                let mut sim = MatchSim::new(cfg, 3100 + seed);
+                sim.phase = MatchPhase::Playing;
+                sim.practice_drill = PracticeDrill::Dribble;
+                for i in 0..22 {
+                    sim.players[i].red_card = !(i == 10 || i == 11);
+                    sim.players[i].vel = Vec3::ZERO;
+                    sim.players[i].action = PlayerAction::Normal;
+                    sim.players[i].kick_cd = 0.0;
+                    sim.players[i].has_ball = false;
+                }
+                sim.home_attack_dir = 1.0;
+                let gx = 52.5f32;
+                // 主队 10 号原地射门，客队门将 11 号守门
+                sim.players[10].pos = Vec3::new(gx - dist, 0.0, 0.0);
+                sim.players[10].facing = 0.0;
+                sim.players[10].has_ball = true;
+                sim.active_home = 10;
+                sim.ball.owner = Some(10);
+                sim.ball.pos = Vec3::new(gx - dist + 0.5, BALL_RADIUS, 0.0);
+                sim.ball.vel = Vec3::ZERO;
+                sim.ball.last_touch_team = 0;
+                sim.players[11].pos = Vec3::new(gx - 1.8, 0.0, 0.0);
+                sim.players[11].facing = std::f32::consts::PI;
+                sim.players[11].gk = gkf;
+                let empty = FrameInput::default();
+                for _ in 0..30 {
+                    sim.step(FIXED_DT, &empty);
+                }
+                let g0 = sim.practice_goals;
+                sim.perform_shot(10, Vec2::new(1.0, aim), p, false, false, false);
+                for _ in 0..150 {
+                    sim.step(FIXED_DT, &empty);
+                    if sim.practice_goals > g0 {
+                        goals += 1;
+                        break;
+                    }
+                    if sim.phase != MatchPhase::Playing {
+                        break;
+                    }
+                }
+            }
+            goals
+        };
+
+        // 28m 重炮轰死角：强门将(0.90) 大多扑出，弱门将(0.55) 更容易丢球
+        let hi_corner = 20;
+        let strong_goals = run(0.90, 28.0, -0.9, 0.88, hi_corner)
+            + run(0.90, 28.0, 0.9, 0.88, hi_corner);
+        let weak_goals = run(0.55, 28.0, -0.9, 0.88, hi_corner)
+            + run(0.55, 28.0, 0.9, 0.88, hi_corner);
+        assert!(
+            strong_goals <= 14,
+            "强门将应扑出绝大多数 28m 重炮死角（旧版几乎全进）: {strong_goals}/{}",
+            hi_corner * 2
+        );
+        assert!(
+            weak_goals > strong_goals,
+            "门将能力应区分远射失球率: 弱门将 {weak_goals} vs 强门将 {strong_goals}"
+        );
+
+        // 28m 正对球门中路的重炮：门将应稳稳封住（旧版也大量入网）
+        let mid_goals = run(0.78, 28.0, 0.0, 0.88, 16) + run(0.78, 28.0, 0.0, 0.88, 16);
+        assert_eq!(mid_goals, 0, "中路远射应被门将扑出，实际进 {mid_goals}/32");
+    }
 }

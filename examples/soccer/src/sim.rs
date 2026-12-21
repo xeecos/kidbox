@@ -2236,9 +2236,18 @@ impl MatchSim {
             p.pos.z = (p.pos.z + p.vel.z * dt).clamp(-GOAL_HALF_Z - 0.5, GOAL_HALF_Z + 0.5);
             p.vel.z *= (-dt * 2.2).exp();
             // 检查扑救接触（按扑救方向的臂展胶囊体判定）
-            let cap_a = Vec3::new(p.pos.x, p.pos.y + 0.48, p.pos.z);
-            let cap_b = Vec3::new(p.pos.x, p.pos.y + 0.92, p.pos.z + p.dive_dir * 1.32);
-            let hit = closest_point_on_segment_3d(self.ball.pos, cap_a, cap_b).dist(self.ball.pos) < 0.26 + BALL_RADIUS;
+            let torso_a = Vec3::new(p.pos.x, p.pos.y + 0.25, p.pos.z);
+            let torso_b = Vec3::new(p.pos.x, p.pos.y + 1.55, p.pos.z);
+            let hi_a = Vec3::new(p.pos.x, p.pos.y + 1.25, p.pos.z);
+            let hi_b = Vec3::new(p.pos.x, p.pos.y + 1.12, p.pos.z + p.dive_dir * 0.95);
+            let lo_a = Vec3::new(p.pos.x, p.pos.y + 0.85, p.pos.z);
+            let lo_b = Vec3::new(p.pos.x, p.pos.y + 0.42, p.pos.z + p.dive_dir * 0.95);
+            let hit = closest_point_on_segment_3d(self.ball.pos, torso_a, torso_b).dist(self.ball.pos)
+                < 0.28 + BALL_RADIUS
+                || closest_point_on_segment_3d(self.ball.pos, hi_a, hi_b).dist(self.ball.pos)
+                    < 0.26 + BALL_RADIUS
+                || closest_point_on_segment_3d(self.ball.pos, lo_a, lo_b).dist(self.ball.pos)
+                    < 0.26 + BALL_RADIUS;
             if hit && self.ball.vel.x > 0.0 && self.ball.in_goal.is_none() {
                 self.ball.vel.x = -self.ball.vel.x * 0.45;
                 self.ball.vel.z += p.dive_dir * 4.5;
@@ -5149,10 +5158,21 @@ impl MatchSim {
             let is_friendly_pass = self.ball.pass_team == Some(p_team);
 
             let hit_pos = if is_gk && p_action == PlayerAction::GkDiving {
-                // 扑救守门员：沿扑救方向的臂展胶囊体连续碰撞检测
-                let cap_a = Vec3::new(p_pos.x, p_pos.y + 0.48, p_pos.z);
-                let cap_b = Vec3::new(p_pos.x, p_pos.y + 0.92, p_pos.z + p_dive_dir * 1.32);
-                swept_ball_hits_capsule(prev_bp, bp, cap_a, cap_b, 0.26 + BALL_RADIUS)
+                // 扑救守门员：躯干竖直胶囊（覆盖贴身高/低球）+ 沿扑救方向的手臂胶囊连续碰撞检测，
+                // 让侧扑既能封住远角地面球，也能摸到球门上角（旧版斜向细胶囊贴身处只到 1.1m 高）。
+                let torso_a = Vec3::new(p_pos.x, p_pos.y + 0.25, p_pos.z);
+                let torso_b = Vec3::new(p_pos.x, p_pos.y + 1.55, p_pos.z);
+                let hi_a = Vec3::new(p_pos.x, p_pos.y + 1.25, p_pos.z);
+                let hi_b = Vec3::new(p_pos.x, p_pos.y + 1.12, p_pos.z + p_dive_dir * 0.95);
+                let lo_a = Vec3::new(p_pos.x, p_pos.y + 0.85, p_pos.z);
+                let lo_b = Vec3::new(p_pos.x, p_pos.y + 0.42, p_pos.z + p_dive_dir * 0.95);
+                swept_ball_hits_capsule(prev_bp, bp, torso_a, torso_b, 0.28 + BALL_RADIUS)
+                    .or_else(|| {
+                        swept_ball_hits_capsule(prev_bp, bp, hi_a, hi_b, 0.26 + BALL_RADIUS)
+                    })
+                    .or_else(|| {
+                        swept_ball_hits_capsule(prev_bp, bp, lo_a, lo_b, 0.26 + BALL_RADIUS)
+                    })
             } else if !is_gk && p_action == PlayerAction::Sliding {
                 // 滑铲球员：沿伸直脚尖方向胶囊体检测
                 let cap_a = Vec3::new(p_pos.x, 0.24, p_pos.z);
@@ -5254,15 +5274,16 @@ impl MatchSim {
 
                 // 守门员大力射门脱手/扑出或稳稳抱球
                 if is_gk && self.ball.was_shot && self.ball.vel.len() > 14.0 {
-                    let save_chance = (0.52 + p_gk * 0.42).clamp(0.48, 0.94);
+                    // 门将扑救成功率随 gk 属性增强（旧版上限 0.94，强门将也容易从手边漏球）
+                    let save_chance = (0.56 + p_gk * 0.42).clamp(0.50, 0.96);
                     if self.rng.f32() < save_chance {
                         let ball_spd = self.ball.vel.len();
                         let catch_chance = if p_action == PlayerAction::GkDiving {
-                            (0.48 + p_gk * 0.34).clamp(0.45, 0.85)
+                            (0.54 + p_gk * 0.34).clamp(0.50, 0.88)
                         } else {
-                            (0.72 + p_gk * 0.24).clamp(0.68, 0.95)
+                            (0.76 + p_gk * 0.24).clamp(0.70, 0.96)
                         };
-                        let must_parry = ball_spd > 34.0;
+                        let must_parry = ball_spd > 37.0;
                         if must_parry || self.rng.f32() > catch_chance {
                             // 极端爆射或脱手：扑出底线/边线
                             let side = self.attack_dir(p_team);

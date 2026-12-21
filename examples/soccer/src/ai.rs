@@ -4,8 +4,8 @@
 
 use crate::math::{lerp, Vec2, Vec3};
 use crate::sim::{
-    MatchSim, PlayerAction, GOAL_HALF_Z, PENALTY_BOX_HALF_Z, PENALTY_BOX_X, PITCH_HALF_X,
-    PITCH_HALF_Z,
+    MatchSim, PlayerAction, GOAL_HALF_Z, GOAL_HEIGHT, GRAVITY, PENALTY_BOX_HALF_Z, PENALTY_BOX_X,
+    PITCH_HALF_X, PITCH_HALF_Z,
 };
 use crate::teams::PlayerRole;
 
@@ -1236,6 +1236,73 @@ fn ai_ball_carrier(sim: &mut MatchSim, oi: usize, dt: f32, diff: f32, can_decide
     sim.players[oi].steer_with_inertia(best_dir, spd, dt, None);
 }
 
+/// 按与 `step_ball_physics` 一致的重力、空气阻力、马格努斯旋转与草皮弹跳/滚阻模型，
+/// 预测无主球到达指定 X 平面（门将拦截平面）的时间、交点位置与速度。
+fn predict_ball_cross_x(
+    bp: Vec3,
+    bv: Vec3,
+    spin: Vec3,
+    target_x: f32,
+    max_t: f32,
+) -> Option<(f32, Vec3, Vec3)> {
+    use crate::sim::BALL_RADIUS;
+    let dt = 1.0 / 60.0;
+    let mut p = bp;
+    let mut v = bv;
+    let mut sp = spin;
+    let mut t = 0.0f32;
+    let steps = ((max_t / dt).ceil() as usize).max(1) + 1;
+    for _ in 0..steps {
+        let speed = v.len();
+        let drag = (-0.016 * speed * dt).max(-0.45);
+        v = v.add(v.scale(drag));
+        v = v.add(sp.cross(v).scale(0.032 * dt));
+        v.y -= GRAVITY * dt;
+        sp = sp.scale((-dt * 0.72).exp());
+        let p_prev = p;
+        let mut np = p.add(v.scale(dt));
+        if np.y < BALL_RADIUS {
+            np.y = BALL_RADIUS;
+            if v.y < -1.1 {
+                v.y = -v.y * 0.58;
+                v.x *= 0.90;
+                v.z *= 0.90;
+            } else {
+                v.y = 0.0;
+                let fric = (-dt * 0.72).exp();
+                v.x *= fric;
+                v.z *= fric;
+                let hs = (v.x * v.x + v.z * v.z).sqrt();
+                if hs > 0.01 {
+                    let decel = (hs - 0.45 * dt).max(0.0) / hs;
+                    v.x *= decel;
+                    v.z *= decel;
+                }
+            }
+        }
+        if (p_prev.x - target_x) * (np.x - target_x) <= 0.0 && (np.x - p_prev.x).abs() > 1e-5 {
+            let frac = ((target_x - p_prev.x) / (np.x - p_prev.x)).clamp(0.0, 1.0);
+            let hit = Vec3::new(
+                target_x,
+                p_prev.y + (np.y - p_prev.y) * frac,
+                p_prev.z + (np.z - p_prev.z) * frac,
+            );
+            let vel = Vec3::new(
+                (np.x - p_prev.x) / dt,
+                (np.y - p_prev.y) / dt,
+                (np.z - p_prev.z) / dt,
+            );
+            return Some((t + frac * dt, hit, vel));
+        }
+        p = np;
+        t += dt;
+        if t >= max_t {
+            break;
+        }
+    }
+    None
+}
+
 pub(crate) fn update_goalkeeper(sim: &mut MatchSim, gk_idx: usize, dt: f32, diff: f32) {
     if matches!(
         sim.players[gk_idx].action,
@@ -1256,30 +1323,47 @@ pub(crate) fn update_goalkeeper(sim: &mut MatchSim, gk_idx: usize, dt: f32, diff
     let bv = sim.ball.vel;
 
     // 面对射门预测落点并飞身侧扑/跃起高球抱球
-    let heading_to_goal = bv.x * atk < -5.0 && (bp.x - own_gx).abs() < 28.0;
+    let dist_line = (bp.x - own_gx).abs();
+    let ball_spd = bv.xz_len();
+    // 射门（带 was_shot 标记且球速快）：门将提前读射，按真实弧线预测落点并提前移动/侧扑
+    let shot_like = sim.ball.was_shot && ball_spd > 16.0;
+    let heading_to_goal = bv.x * atk < -5.0 && dist_line < 34.0;
     if heading_to_goal && sim.ball.owner.is_none() {
-        let t = ((own_gx - bp.x) / bv.x).clamp(0.05, 1.4);
-        let pred_z = (bp.z + bv.z * t).clamp(-GOAL_HALF_Z, GOAL_HALF_Z);
-        let pred_y = (bp.y + bv.y * t - 0.5 * 13.0 * t * t).clamp(0.2, 3.0);
-        let dz = pred_z - sim.players[gk_idx].pos.z;
-        if (bp.x - own_gx).abs() < 16.5 && t <= 0.72 && sim.players[gk_idx].action == PlayerAction::Normal {
-            if dz.abs() > 0.42 {
-                let dive_dir = dz.signum();
-                sim.players[gk_idx].action = PlayerAction::GkDiving;
-                sim.players[gk_idx].action_timer = 0.68;
-                sim.players[gk_idx].dive_dir = dive_dir;
-                let dive_spd = (5.0 + sim.players[gk_idx].gk * 2.6) * (0.82 + 0.20 * diff);
-                let dive_vy = 1.9 + (pred_y - 0.7).clamp(0.0, 1.3);
-                sim.players[gk_idx].vel = Vec3::new(0.0, dive_vy, dive_dir * dive_spd);
-                return;
-            } else if pred_y > 1.55 {
-                sim.players[gk_idx].action = PlayerAction::Jumping;
-                sim.players[gk_idx].action_timer = 0.56;
-                sim.players[gk_idx].vel = Vec3::new(0.0, 3.4, dz * 2.2);
-                return;
+        // 门将实际拦截平面在门线前约 1.6m
+        let gk_x = own_gx + atk * 1.6;
+        if let Some((t, pred_pos, _v)) = predict_ball_cross_x(bp, bv, sim.ball.spin, gk_x, 1.35) {
+            let pred_z = pred_pos.z;
+            let pred_y = pred_pos.y.max(0.2);
+            let on_target = pred_z.abs() < GOAL_HALF_Z + 0.35 && pred_y < GOAL_HEIGHT + 0.40;
+            let dz = pred_z - sim.players[gk_idx].pos.z;
+            let dive_time = if shot_like { 0.80 } else { 0.62 };
+            if on_target && t <= dive_time && sim.players[gk_idx].action == PlayerAction::Normal {
+                if dz.abs() > 0.42 {
+                    let dive_dir = dz.signum();
+                    // 按剩余到达时间与阻尼位移公式反推侧扑初速，恰好扑向预测点而不越过
+                    let max_dive = (4.0 + sim.players[gk_idx].gk * 1.8) * (0.86 + 0.14 * diff);
+                    let need = dz.abs() * 2.0 / (1.0 - (-2.0 * t.max(0.12)).exp());
+                    let dive_spd = need.clamp(2.4, max_dive);
+                    let dive_vy = (2.0 + (pred_y - 0.6).clamp(0.0, 1.8) * 1.15).clamp(2.0, 3.8);
+                    sim.players[gk_idx].action = PlayerAction::GkDiving;
+                    sim.players[gk_idx].action_timer = (t + 0.16).clamp(0.42, 0.90);
+                    sim.players[gk_idx].dive_dir = dive_dir;
+                    sim.players[gk_idx].vel = Vec3::new(0.0, dive_vy, dive_dir * dive_spd);
+                    return;
+                } else if pred_y > 1.45 {
+                    sim.players[gk_idx].action = PlayerAction::Jumping;
+                    sim.players[gk_idx].action_timer = 0.56;
+                    sim.players[gk_idx].vel = Vec3::new(0.0, 4.1, dz * 2.4);
+                    return;
+                }
             }
+            let target = Vec3::new(gk_x, 0.0, pred_z.clamp(-GOAL_HALF_Z, GOAL_HALF_Z));
+            let track_spd = if shot_like { 5.4 + diff * 1.3 } else { 5.0 + diff * 1.4 };
+            move_gk_toward(sim, gk_idx, target, track_spd, dt);
+            return;
         }
-        let target = Vec3::new(own_gx + atk * 1.4, 0.0, pred_z);
+        // 慢速滚球/1.35s 内到不了拦截平面：保守跟防到球门线前
+        let target = Vec3::new(gk_x, 0.0, (bp.z + bv.z * 0.4).clamp(-GOAL_HALF_Z, GOAL_HALF_Z));
         move_gk_toward(sim, gk_idx, target, 5.0 + diff * 1.4, dt);
         return;
     }
