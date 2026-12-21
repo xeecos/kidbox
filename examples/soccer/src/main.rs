@@ -4526,4 +4526,89 @@ mod tests {
         assert!(sim.winner.is_some(), "点球大战结束后应产生胜者");
     }
 
+    #[test]
+    fn chip_and_overcharged_shots_carry_longitudinal_spin() {
+        use crate::math::Vec2;
+        let spin_z_for = |power: f32, chip: bool| -> f32 {
+            let cfg = MatchConfig::default();
+            let mut sim = MatchSim::new(cfg, 4401);
+            sim.phase = MatchPhase::Playing;
+            sim.ball.owner = Some(10);
+            sim.ball.pos = Vec3::new(PITCH_HALF_X - 20.0, BALL_RADIUS, 0.0);
+            sim.players[10].pos = Vec3::new(PITCH_HALF_X - 20.6, 0.0, 0.0);
+            sim.perform_shot(10, Vec2::new(1.0, 0.0), power, chip, false, false);
+            sim.ball.spin.z
+        };
+        let chip_z = spin_z_for(0.5, true);
+        assert!(chip_z > 3.0, "挑射应带回旋 spin.z>0: {chip_z}");
+        let mid_z = spin_z_for(0.5, false);
+        assert!(mid_z.abs() < 0.05, "普通中等蓄力射门不应有明显纵旋: {mid_z}");
+        let power_z = spin_z_for(1.0, false);
+        assert!(power_z < -1.0, "过蓄力射门应附加下坠上旋 spin.z<0: {power_z}");
+    }
+
+    #[test]
+    fn lofted_long_pass_has_backspin() {
+        use crate::math::Vec2;
+        use crate::sim::PassMode;
+        let mut cfg = MatchConfig::default();
+        cfg.pass_mode = PassMode::Manual;
+        let mut sim = MatchSim::new(cfg, 4402);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = Some(10);
+        sim.ball.pos = Vec3::new(-20.0, BALL_RADIUS, 0.0);
+        sim.players[10].pos = Vec3::new(-20.5, 0.0, 0.0);
+        sim.players[10].facing = 0.0;
+        sim.perform_long_pass(10, Vec2::new(1.0, 0.0), 0.75, true);
+        assert!(sim.ball.spin.z > 2.0, "高球长传应带回旋: {:?}", sim.ball.spin);
+    }
+
+    #[test]
+    fn fast_shot_never_tunnels_past_post_or_crossbar() {
+        // 44 m/s 射门：单帧位移 0.73m 远大于可碰撞半径 0.305m，逐帧点检会穿透；
+        // 扫掠碰撞必须把球挡回（x 方向速度反向且不越过门柱平面）。
+        let cfg = MatchConfig::default();
+        // 正对门柱
+        let mut sim = MatchSim::new(cfg, 4403);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = None;
+        sim.ball.pos = Vec3::new(PITCH_HALF_X - 2.0, 1.0, crate::sim::GOAL_HALF_Z);
+        sim.ball.vel = Vec3::new(44.0, 0.0, 0.0);
+        let mut reflected = false;
+        for _ in 0..30 {
+            sim.step_ball_physics(FIXED_DT, true);
+            if sim.ball.vel.x < 0.0 {
+                reflected = true;
+                break;
+            }
+        }
+        assert!(
+            reflected,
+            "正对门柱的 44m/s 射门必须被反弹回来（不能穿透）: pos={:?} vel={:?}",
+            sim.ball.pos, sim.ball.vel
+        );
+        assert!(sim.ball.pos.x <= PITCH_HALF_X + 0.35, "球不应越过门柱位置");
+
+        // 正对横梁（略高于横梁中心，确保先碰到横梁侧面）
+        let mut sim2 = MatchSim::new(cfg, 4404);
+        sim2.phase = MatchPhase::Playing;
+        sim2.ball.owner = None;
+        sim2.ball.pos = Vec3::new(PITCH_HALF_X - 2.0, GOAL_HEIGHT + 0.06, 0.0);
+        sim2.ball.vel = Vec3::new(44.0, 0.0, 0.0);
+        let mut hit_bar = false;
+        for _ in 0..30 {
+            sim2.step_ball_physics(FIXED_DT, true);
+            if sim2.ball.vel.x < 0.0 {
+                hit_bar = true;
+                break;
+            }
+        }
+        assert!(
+            hit_bar,
+            "正对横梁的 44m/s 射门必须被反弹（不能穿透）: pos={:?} vel={:?}",
+            sim2.ball.pos, sim2.ball.vel
+        );
+        assert!(sim2.ball.pos.x <= PITCH_HALF_X + 0.35);
+    }
+
 }

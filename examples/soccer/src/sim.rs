@@ -3410,15 +3410,18 @@ impl MatchSim {
         // （18m≈3.3m、36m≈7.7m、49m≈11.8m、54m≈14m），落点与蓄力预期距离一致；
         // 低平长传保持原力度。
         let desired_long = 18.0 + power * 36.0;
+        let spin_y = if in_wing { self.ball.pos.z.signum() * 6.2 } else { 0.0 };
+        // 高球长传带少量回旋（弧线更"吊"、落地不前窜），反推初速时已把旋转计入弹道
+        let spin_z = if lofted { 2.5 + power * 1.5 } else { 0.0 };
+        let spin = Vec3::new(0.0, spin_y, spin_z);
         let (speed, vy) = if lofted {
             let angle_deg = 32.0 + power * 5.0;
-            physics::lofted_pass_velocity_for(desired_long, angle_deg, &tuning)
+            physics::lofted_pass_velocity_for(desired_long, angle_deg, spin, &tuning)
         } else {
             (25.5 + power * 13.5, 1.8 + power * 1.6)
         };
-        let spin_y = if in_wing { self.ball.pos.z.signum() * 6.2 } else { 0.0 };
         self.record_offside_snapshot(team, passer);
-        self.kick_ball(passer, Vec3::new(dir.x * speed, vy, dir.z * speed), Vec3::new(0.0, spin_y, 0.0), false, true);
+        self.kick_ball(passer, Vec3::new(dir.x * speed, vy, dir.z * speed), spin, false, true);
         self.players[passer].action = PlayerAction::Kicking;
         self.players[passer].action_timer = 0.34;
         self.players[passer].facing = dir.z.atan2(dir.x);
@@ -3469,18 +3472,24 @@ impl MatchSim {
         } else {
             self.rng.range(-2.2, 2.2)
         };
+        // 击球点纵向偏移 → 上/下旋（本项目坐标：+x 为进攻方向，故 spin.z>0 为回旋/上飘、
+        // spin.z<0 为上旋/下坠，与 Magnus `ω×v` 一致）：
+        // - 挑射：明显回旋，球飘着越过门将后落地减速不前窜；
+        // - 过蓄力（>84%）：附加少量上旋，球更"电梯"地下坠（配合更高目标点与横向误差 = 容易踢飞）；
+        let spin_z = if chip {
+            4.0 + power * 3.0
+        } else if is_header {
+            0.0
+        } else {
+            -(overcharge * 5.0)
+        };
+        let spin = Vec3::new(0.0, spin_y, spin_z);
         // 带旋/阻力危机的瞄准求解：初值仍为旧闭式弹道（保证力度手感不变），
-        // 再用真实积分内核迭代修正 3 轮，让搓射/普通射门的旋转真正被"算进去"
+        // 再用真实积分内核迭代修正 3 轮，让搓射/挑射/上旋的旋转真正被"算进去"
         let target = Vec3::new(gx, target_y, target_z);
-        let vel = physics::solve_shot_velocity(
-            self.ball.pos,
-            target,
-            base_speed,
-            Vec3::new(0.0, spin_y, 0.0),
-            &self.ball_tuning,
-        );
+        let vel = physics::solve_shot_velocity(self.ball.pos, target, base_speed, spin, &self.ball_tuning);
 
-        self.kick_ball(shooter, vel, Vec3::new(0.0, spin_y, 0.0), true, !is_header && power > 0.35);
+        self.kick_ball(shooter, vel, spin, true, !is_header && power > 0.35);
         self.players[shooter].action = if is_header { PlayerAction::Jumping } else { PlayerAction::Kicking };
         self.players[shooter].action_timer = 0.38;
         self.players[shooter].facing = dz.atan2(dx);
@@ -4886,59 +4895,49 @@ impl MatchSim {
 
         // 自由球飞行/弹跳/滚动：统一走 physics.rs 内核（二次阻力 + 阻力危机 + Magnus +
         // 旋减 + 无旋扰动 + 高速子步 + 草皮弹跳滚动），与传球/射门求解、落点预测同源。
-        let prev_x = self.ball.pos.x;
+        let prev_bp = self.ball.pos;
+        let prev_x = prev_bp.x;
         physics::step_ball_free(&mut self.ball, dt, &self.ball_tuning);
 
-        // 球门柱与横梁碰撞检测（两端球门）
+        // 球门柱与横梁碰撞检测（两端球门）：用 `prev_bp → 当前 pos` 的线段扫掠胶囊体，
+        // 45 m/s 射门单帧位移 ~0.75m 远大于（球半径 + 柱半径 0.305m），逐帧点检会穿透；
+        // 扫掠命中后按法线反射（e=0.72 保留）并让切向速度略衰减（金属柱摩擦）。
         for side in [-1.0f32, 1.0f32] {
             let gx = side * PITCH_HALF_X;
-            // 左右门柱
+            let mut hit_post = false;
             for pz in [-GOAL_HALF_Z, GOAL_HALF_Z] {
-                if self.ball.pos.y <= GOAL_HEIGHT + BALL_RADIUS {
-                    let dx = self.ball.pos.x - gx;
-                    let dz = self.ball.pos.z - pz;
-                    let d = (dx * dx + dz * dz).sqrt();
-                    let min_d = BALL_RADIUS + POST_RADIUS;
-                    if d < min_d && d > 1e-5 {
-                        let nx = dx / d;
-                        let nz = dz / d;
-                        self.ball.pos.x = gx + nx * min_d;
-                        self.ball.pos.z = pz + nz * min_d;
-                        let vn = self.ball.vel.x * nx + self.ball.vel.z * nz;
-                        if vn < 0.0 {
-                            self.ball.vel.x -= 1.72 * vn * nx;
-                            self.ball.vel.z -= 1.72 * vn * nz;
-                            if self.post_hit_cd <= 0.0 {
-                                self.sfx_queue.push(Sfx::PostHit);
-                                self.sfx_queue.push(Sfx::CrowdOoh);
-                                self.post_hit_cd = 0.25;
-                            }
-                        }
+                let axis_a = Vec3::new(gx, 0.0, pz);
+                let axis_b = Vec3::new(gx, GOAL_HEIGHT, pz);
+                if let Some((hit, n)) =
+                    swept_ball_vs_capsule(prev_bp, self.ball.pos, axis_a, axis_b, POST_RADIUS + BALL_RADIUS)
+                {
+                    self.ball.pos = hit;
+                    let vn = self.ball.vel.dot(n);
+                    if vn < 0.0 {
+                        let vt = self.ball.vel.sub(n.scale(vn));
+                        self.ball.vel = self.ball.vel.sub(n.scale(1.72 * vn)).sub(vt.scale(0.08));
+                        hit_post = true;
                     }
                 }
             }
-            // 横梁
-            if self.ball.pos.z.abs() <= GOAL_HALF_Z + BALL_RADIUS {
-                let dx = self.ball.pos.x - gx;
-                let dy = self.ball.pos.y - GOAL_HEIGHT;
-                let d = (dx * dx + dy * dy).sqrt();
-                let min_d = BALL_RADIUS + POST_RADIUS;
-                if d < min_d && d > 1e-5 {
-                    let nx = dx / d;
-                    let ny = dy / d;
-                    self.ball.pos.x = gx + nx * min_d;
-                    self.ball.pos.y = GOAL_HEIGHT + ny * min_d;
-                    let vn = self.ball.vel.x * nx + self.ball.vel.y * ny;
-                    if vn < 0.0 {
-                        self.ball.vel.x -= 1.72 * vn * nx;
-                        self.ball.vel.y -= 1.72 * vn * ny;
-                        if self.post_hit_cd <= 0.0 {
-                            self.sfx_queue.push(Sfx::PostHit);
-                            self.sfx_queue.push(Sfx::CrowdOoh);
-                            self.post_hit_cd = 0.25;
-                        }
-                    }
+            // 横梁（两门柱之间的水平胶囊，端部圆角与门柱自然衔接）
+            let bar_a = Vec3::new(gx, GOAL_HEIGHT, -GOAL_HALF_Z);
+            let bar_b = Vec3::new(gx, GOAL_HEIGHT, GOAL_HALF_Z);
+            if let Some((hit, n)) =
+                swept_ball_vs_capsule(prev_bp, self.ball.pos, bar_a, bar_b, POST_RADIUS + BALL_RADIUS)
+            {
+                self.ball.pos = hit;
+                let vn = self.ball.vel.dot(n);
+                if vn < 0.0 {
+                    let vt = self.ball.vel.sub(n.scale(vn));
+                    self.ball.vel = self.ball.vel.sub(n.scale(1.72 * vn)).sub(vt.scale(0.08));
+                    hit_post = true;
                 }
+            }
+            if hit_post && self.post_hit_cd <= 0.0 {
+                self.sfx_queue.push(Sfx::PostHit);
+                self.sfx_queue.push(Sfx::CrowdOoh);
+                self.post_hit_cd = 0.25;
             }
 
             // 球门网内部阻尼与波纹
@@ -5625,6 +5624,55 @@ fn closest_point_on_segment_3d(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     }
     let t = (p.sub(a).dot(ab) / len2).clamp(0.0, 1.0);
     a.add(ab.scale(t))
+}
+
+/// 连续扫掠球轨迹 `[prev_bp, bp]` 与静态胶囊体 `[axis_a, axis_b, radius]` 的首次碰撞，
+/// 返回 `(碰撞点, 单位法线)`。沿球心轨迹取 16 段采样并二分细化进入点，
+/// 用于门柱/横梁的高速防穿透（球每帧位移可超过柱半径 + 球半径）。
+fn swept_ball_vs_capsule(
+    prev_bp: Vec3,
+    bp: Vec3,
+    axis_a: Vec3,
+    axis_b: Vec3,
+    radius: f32,
+) -> Option<(Vec3, Vec3)> {
+    let d = bp.sub(prev_bp);
+    let steps = 16i32;
+    let mut last_t = 0.0f32;
+    let normal_at = |q: Vec3| -> Vec3 {
+        let c = closest_point_on_segment_3d(q, axis_a, axis_b);
+        q.sub(c).normalize_or(if d.xz_len() > 1e-4 {
+            Vec3::new(-d.x, 0.0, -d.z).normalize_or(Vec3::X)
+        } else {
+            Vec3::X
+        })
+    };
+    for k in 0..=steps {
+        let t = k as f32 / steps as f32;
+        let q = prev_bp.add(d.scale(t));
+        let c = closest_point_on_segment_3d(q, axis_a, axis_b);
+        if q.dist(c) < radius {
+            if k == 0 {
+                return Some((q, normal_at(q)));
+            }
+            // 在 (last_t, t) 内二分找进入边界的时刻
+            let (mut lo, mut hi) = (last_t, t);
+            for _ in 0..10 {
+                let mid = 0.5 * (lo + hi);
+                let qm = prev_bp.add(d.scale(mid));
+                let cm = closest_point_on_segment_3d(qm, axis_a, axis_b);
+                if qm.dist(cm) < radius {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let hit = prev_bp.add(d.scale(hi));
+            return Some((hit, normal_at(hit)));
+        }
+        last_t = t;
+    }
+    None
 }
 
 /// 连续扫掠球轨迹 [prev_bp, bp] 与胶囊体 [cap_a, cap_b, radius] 的首次碰撞点。

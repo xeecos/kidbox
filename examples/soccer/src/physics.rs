@@ -44,8 +44,12 @@ pub struct BallTuning {
     pub spin_decay: f32,
     /// 地面弹跳法向恢复系数。
     pub bounce_e: f32,
-    /// 弹跳时切向速度保留比例（阶段 1 保留旧模型；阶段 2 将换成摩擦冲量）。
+    /// 弹跳时切向速度保留比例（仅旧版模型使用）。
     pub bounce_tangent_keep: f32,
+    /// 草皮切向摩擦系数 μ（阶段 2 弹跳冲量模型）：
+    /// `> 0` 时用库仑摩擦冲量耦合平动与自转（滑动/粘着/滚动自动切换）；
+    /// `0` 退回旧版固定切向保留系数（`legacy()` 金样）。
+    pub bounce_friction_mu: f32,
     /// 法向入射速度低于该值时不再弹起，转入滚动/静止。
     pub bounce_min_vn: f32,
     /// 滚动/贴地段的指数阻尼（1/s）。
@@ -75,6 +79,7 @@ impl BallTuning {
             spin_decay: 0.72,
             bounce_e: 0.58,
             bounce_tangent_keep: 0.90,
+            bounce_friction_mu: 0.0,
             bounce_min_vn: 1.1,
             roll_damp_exp: 0.72,
             roll_decel: 0.45,
@@ -86,7 +91,7 @@ impl BallTuning {
         }
     }
 
-    /// 阶段 1 新模型：阻力危机 + 无旋球扰动 + 高速子步。
+    /// 新模型：阶段 1（阻力危机 + 无旋球扰动 + 高速子步）+ 阶段 2（自转耦合弹跳与滚动）。
     pub const fn v2() -> Self {
         Self {
             gravity: GRAVITY,
@@ -96,6 +101,7 @@ impl BallTuning {
             spin_decay: 0.65,
             bounce_e: 0.58,
             bounce_tangent_keep: 0.90,
+            bounce_friction_mu: 0.42,
             bounce_min_vn: 1.1,
             roll_damp_exp: 0.72,
             roll_decel: 0.45,
@@ -170,26 +176,62 @@ pub fn step_flight(ball: &mut Ball, dt: f32, t: &BallTuning) {
     ball.pos = ball.pos.add(ball.vel.scale(dt));
 }
 
-/// 地面弹跳 / 草皮滚动阻力（与旧版行为一致：法向恢复 + 切向保留 + 滚动减速度）。
+/// 地面接触（弹跳 + 滚动）。
+///
+/// 新模型（`bounce_friction_mu > 0`）：
+/// - **弹跳**：法向恢复 `e`；切向用库仑摩擦冲量，接触点水平滑移速度
+///   `u = v_xz + ω×r`（`r = (0, -R, 0)`，故 `u = (v_x + ω_z·R, v_z - ω_x·R)`）。
+///   使 `u` 归零所需冲量 `|J_stick| = |u| / 3.5`（实心球 `I = 2/5·mR²`，滑移对外力响应系数 1+2.5），
+///   上限 `μ·J_n`（`J_n = (1+e)·|v_y|`）：所需 ≤ 上限则粘着停滑，否则按上限滑动。
+///   冲量同时更新平动与自转（`Δω_x = -J_z/(0.4R)`、`Δω_z = J_x/(0.4R)`），
+///   所以**回旋球落地会减速/倒转、上旋球落地会前窜**；侧旋 `ω_y` 在草皮上快速衰减。
+/// - **滚动**：施加草皮滚动阻力后把自转锁定为纯滚动 `ω = (v_z/R, 0, -v_x/R)`（满足 `v = ω×r`）。
+///
+/// `bounce_friction_mu == 0` 时完全退回阶段 1 的旧公式（`legacy()` 金样用）。
 #[inline]
 pub fn ground_contact(ball: &mut Ball, dt: f32, t: &BallTuning) {
-    if ball.pos.y < BALL_RADIUS {
-        ball.pos.y = BALL_RADIUS;
-        if ball.vel.y < -t.bounce_min_vn {
-            ball.vel.y = -ball.vel.y * t.bounce_e;
+    if ball.pos.y >= BALL_RADIUS {
+        return;
+    }
+    ball.pos.y = BALL_RADIUS;
+    if ball.vel.y < -t.bounce_min_vn {
+        let jn = (1.0 + t.bounce_e) * (-ball.vel.y);
+        if t.bounce_friction_mu > 0.0 {
+            let ux = ball.vel.x + ball.spin.z * BALL_RADIUS;
+            let uz = ball.vel.z - ball.spin.x * BALL_RADIUS;
+            let us = (ux * ux + uz * uz).sqrt();
+            let mut jx = 0.0f32;
+            let mut jz = 0.0f32;
+            if us > 1e-5 {
+                let stick = us / 3.5;
+                let mag = stick.min(t.bounce_friction_mu * jn);
+                jx = -ux / us * mag;
+                jz = -uz / us * mag;
+            }
+            ball.vel.x += jx;
+            ball.vel.z += jz;
+            ball.spin.x += -jz / (0.4 * BALL_RADIUS);
+            ball.spin.z += jx / (0.4 * BALL_RADIUS);
+            ball.spin.y *= (-dt * 6.0).exp();
+        } else {
             ball.vel.x *= t.bounce_tangent_keep;
             ball.vel.z *= t.bounce_tangent_keep;
-        } else {
-            ball.vel.y = 0.0;
-            let fric = (-dt * t.roll_damp_exp).exp();
-            ball.vel.x *= fric;
-            ball.vel.z *= fric;
-            let hs = ball.vel.xz_len();
-            if hs > 0.01 {
-                let decel = (hs - t.roll_decel * dt).max(0.0) / hs;
-                ball.vel.x *= decel;
-                ball.vel.z *= decel;
-            }
+        }
+        ball.vel.y = -ball.vel.y * t.bounce_e;
+    } else {
+        ball.vel.y = 0.0;
+        let fric = (-dt * t.roll_damp_exp).exp();
+        ball.vel.x *= fric;
+        ball.vel.z *= fric;
+        let hs = ball.vel.xz_len();
+        if hs > 0.01 {
+            let decel = (hs - t.roll_decel * dt).max(0.0) / hs;
+            ball.vel.x *= decel;
+            ball.vel.z *= decel;
+        }
+        if t.bounce_friction_mu > 0.0 {
+            // 纯滚动约束：ω = (v_z/R, 0, -v_x/R)（由 v = ω×r 解出）
+            ball.spin = Vec3::new(ball.vel.z / BALL_RADIUS, 0.0, -ball.vel.x / BALL_RADIUS);
         }
     }
 }
@@ -398,7 +440,9 @@ pub fn air_pass_vh_for(dist: f32, vy0: f32, t: &BallTuning) -> f32 {
 }
 
 /// 反推带空气阻力的高球初速（给定出球仰角），返回 (水平初速, 竖直初速)。
-pub fn lofted_pass_velocity_for(dist: f32, angle_deg: f32, t: &BallTuning) -> (f32, f32) {
+///
+/// `spin` 参与飞行积分（回旋球的马格努斯升力会改变落点），二分求解会把旋转一并算进去。
+pub fn lofted_pass_velocity_for(dist: f32, angle_deg: f32, spin: Vec3, t: &BallTuning) -> (f32, f32) {
     let tuning = deterministic(t);
     let dt = STEP_DT;
     let th = angle_deg.to_radians();
@@ -407,7 +451,7 @@ pub fn lofted_pass_velocity_for(dist: f32, angle_deg: f32, t: &BallTuning) -> (f
         let mut b = free_ball_at(
             Vec3::new(0.0, BALL_RADIUS, 0.0),
             Vec3::new(v * cos_t, v * sin_t, 0.0),
-            Vec3::ZERO,
+            spin,
         );
         for _ in 0..480 {
             step_flight(&mut b, dt, &tuning);
@@ -656,4 +700,95 @@ mod tests {
             assert!(hit, "地滚反推未能到达目标距离: dist={dist} v0={v0}");
         }
     }
+    #[test]
+    fn bounce_friction_couples_translation_and_spin() {
+        // 旧模型（bounce_friction_mu = 0）：切向只乘 0.90，不产生自转
+        let legacy = BallTuning::legacy();
+        let mut a = free_ball_at(
+            Vec3::new(0.0, BALL_RADIUS - 0.02, 0.0),
+            Vec3::new(10.0, -4.0, 0.0),
+            Vec3::ZERO,
+        );
+        ground_contact(&mut a, STEP_DT, &legacy);
+        assert!((a.vel.x - 9.0).abs() < 1e-4, "旧模型切向应保持 ×0.90: {}", a.vel.x);
+        assert!(a.vel.y > 0.0);
+        assert!(a.spin.len() < 1e-6, "旧模型不应产生自转");
+
+        // 新模型：摩擦冲量同时削减滑移平动并产生前滚自转（ω_z < 0）
+        let v2 = BallTuning::v2();
+        let mut b = free_ball_at(
+            Vec3::new(0.0, BALL_RADIUS - 0.02, 0.0),
+            Vec3::new(10.0, -4.0, 0.0),
+            Vec3::ZERO,
+        );
+        ground_contact(&mut b, STEP_DT, &v2);
+        assert!(b.vel.y > 0.0, "仍应弹起");
+        assert!(b.vel.x < 9.0, "切向摩擦应比旧模型减速更多: vx={}", b.vel.x);
+        assert!(b.spin.z < -1.0, "应产生前滚自转 ω_z<0: {:?}", b.spin);
+        let u_after = b.vel.x + b.spin.z * BALL_RADIUS;
+        assert!(u_after.abs() < 10.0 * 0.6, "接触点滑移应显著减小: 10 → {u_after}");
+    }
+
+    #[test]
+    fn backspin_slows_bounce_more_than_topspin() {
+        let v2 = BallTuning::v2();
+        let bounce_vx = |spin_z: f32| -> f32 {
+            let mut b = free_ball_at(
+                Vec3::new(0.0, BALL_RADIUS - 0.02, 0.0),
+                Vec3::new(8.0, -5.0, 0.0),
+                Vec3::new(0.0, 0.0, spin_z),
+            );
+            ground_contact(&mut b, STEP_DT, &v2);
+            b.vel.x
+        };
+        let back = bounce_vx(22.0); // 回旋：接触点向前滑 → 摩擦向后
+        let flat = bounce_vx(0.0);
+        let top = bounce_vx(-22.0); // 上旋：接触点向后滑 → 摩擦向前
+        assert!(back < flat - 0.3, "回旋落地应明显减速: back={back} flat={flat}");
+        assert!(top > flat + 0.3, "上旋落地应更前窜: top={top} flat={flat}");
+    }
+
+    #[test]
+    fn rolling_locks_spin_to_velocity() {
+        let v2 = BallTuning::v2();
+        let mut b = free_ball_at(
+            Vec3::new(0.0, BALL_RADIUS, 0.0),
+            Vec3::new(6.0, 0.0, -2.0),
+            Vec3::new(1.0, 9.0, -3.0),
+        );
+        step_ball_free(&mut b, STEP_DT, &v2);
+        assert!(b.vel.y.abs() < 1e-4, "滚动时 vy 应为 0");
+        assert!(
+            (b.spin.z + b.vel.x / BALL_RADIUS).abs() < 1e-3,
+            "ω_z 应等于 -v_x/R: spin={:?} vel={:?}",
+            b.spin,
+            b.vel
+        );
+        assert!((b.spin.x - b.vel.z / BALL_RADIUS).abs() < 1e-3, "ω_x 应等于 v_z/R");
+        assert!(b.spin.y.abs() < 1e-4, "滚动时侧旋应被草皮摩擦清零");
+        step_ball_free(&mut b, STEP_DT, &v2);
+        assert!((b.spin.z + b.vel.x / BALL_RADIUS).abs() < 1e-3);
+        assert!(b.vel.x < 6.0 && b.vel.x > 5.0, "滚动阻力下速度应缓慢下降: {}", b.vel.x);
+    }
+
+    #[test]
+    fn lofted_pass_with_backspin_lands_on_target() {
+        let v2 = BallTuning::v2();
+        let spin = Vec3::new(0.0, 0.0, 3.5);
+        for dist in [24.0f32, 40.0, 52.0] {
+            let (vh, vy) = lofted_pass_velocity_for(dist, 35.0, spin, &v2);
+            let mut b = free_ball_at(Vec3::new(0.0, BALL_RADIUS, 0.0), Vec3::new(vh, vy, 0.0), spin);
+            let mut land = None;
+            for _ in 0..480 {
+                step_flight(&mut b, STEP_DT, &v2);
+                if b.pos.y <= BALL_RADIUS && b.vel.y < 0.0 {
+                    land = Some(b.pos.x);
+                    break;
+                }
+            }
+            let lx = land.expect("回旋高球应落地");
+            assert!((lx - dist).abs() < 2.0, "带旋高球落点偏差过大: dist={dist} land={lx}");
+        }
+    }
+
 }
