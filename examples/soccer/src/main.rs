@@ -1360,9 +1360,25 @@ mod tests {
         assert_eq!(near_tgt, Some(8), "半自动轻点短传应选中近距队友");
         assert_eq!(far_tgt, Some(9), "半自动重蓄力短传应选中远距队友");
 
-        // 朝无人的 +Z 方向传球时，半自动不强行锁到后方/侧方队友
-        let none_tgt = sim.find_pass_target_with_mode(10, Vec2::new(0.0, 1.0), 0.5, false, false, PassMode::SemiAuto);
-        assert_eq!(none_tgt, None, "方向锥内无队友时半自动应自由传向空当");
+        // 半自动下摇杆对着边线（+Z 方向锥内无队友）：仍传给最近队友（12m 的 8 号），
+        // 不把球直接传出边线；实际出球方向也应指向该队友而不是 +Z。
+        let sideline_tgt = sim.find_pass_target_with_mode(10, Vec2::new(0.0, 1.0), 0.5, false, false, PassMode::SemiAuto);
+        assert_eq!(sideline_tgt, Some(8), "半自动方向对着边线时仍应传给最近队友");
+        sim.cfg.pass_mode = PassMode::SemiAuto;
+        sim.players[10].pass = 1.0;
+        sim.ball.owner = Some(10);
+        sim.ball.pos = Vec3::new(0.5, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+        sim.perform_pass(10, Vec2::new(0.0, 1.0), 0.5, false, false);
+        let vdir = Vec3::new(sim.ball.vel.x, 0.0, sim.ball.vel.z).normalize_or(Vec3::X);
+        let to_mate = sim.players[8].pos.sub(Vec3::new(0.5, 0.0, 0.0)).normalize_or(Vec3::X);
+        assert!(
+            vdir.dot(to_mate) > 0.985,
+            "对着边线按短传时半自动出球方向应指向最近队友 8 号: dir={vdir:?} to_mate={to_mate:?} vel={:?}",
+            sim.ball.vel
+        );
+        assert!(sim.ball.vel.z < sim.ball.vel.x * 0.35, "球不应飞向边线: {:?}", sim.ball.vel);
+        assert_eq!(sim.pass_receiver, Some(8), "半自动兜底接球人应为最近队友 8 号");
 
         // 手动模式永远返回 None 并严格按输入方向出球
         assert_eq!(sim.find_pass_target_with_mode(10, Vec2::new(1.0, 0.0), 0.5, false, false, PassMode::Manual), None);
@@ -5385,5 +5401,217 @@ mod tests {
         let _ = start12;
     }
 
+
+    #[test]
+    fn header_shot_power_is_realistic_not_rocket() {
+        use crate::math::Vec2;
+        let mut cfg = MatchConfig::default();
+        cfg.offside_enabled = false;
+        let mk = |power: f32, is_header: bool| -> f32 {
+            let mut sim = MatchSim::new(cfg.clone(), 9501);
+            sim.phase = MatchPhase::Playing;
+            sim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+            sim.players[10].header = 0.9;
+            sim.players[10].shoot_power = 0.8;
+            sim.players[10].facing = 0.0;
+            sim.ball.owner = Some(10);
+            sim.ball.pos = Vec3::new(0.5, BALL_RADIUS, 0.0);
+            sim.players[10].red_card = false;
+            sim.perform_shot(10, Vec2::new(1.0, 0.0), power, false, false, is_header);
+            sim.ball.vel.xz_len()
+        };
+        let weak_header = mk(0.15, true);
+        let full_header = mk(1.0, true);
+        let full_shot = mk(1.0, false);
+        assert!(
+            (7.5..=12.5).contains(&weak_header),
+            "轻点头球出球速度应约 8~12m/s，实际 {weak_header:.1}"
+        );
+        assert!(
+            (13.0..=20.0).contains(&full_header),
+            "满力头球出球速度应 ≤20m/s（旧版最高 39m/s），实际 {full_header:.1}"
+        );
+        assert!(
+            full_shot > full_header * 1.5,
+            "同力量正脚背抽射应明显快于头球: shot={full_shot:.1} header={full_header:.1}"
+        );
+        assert!(full_header > weak_header, "头球力量应随蓄力增强");
+    }
+
+    #[test]
+    fn loose_ball_far_from_everyone_still_sends_nearest_from_both_teams() {
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        cfg.offside_enabled = false;
+        let mut sim = MatchSim::new(cfg, 9502);
+        sim.phase = MatchPhase::Playing;
+        // 全员很远；只留主队 9 号（距球 10m）与客队 19 号（距球 11m）
+        for i in 0..22 {
+            sim.players[i].pos = Vec3::new(40.0, 0.0, -20.0 + i as f32 * 1.8);
+            sim.players[i].vel = Vec3::ZERO;
+            sim.players[i].action = PlayerAction::Normal;
+            sim.players[i].action_timer = 0.0;
+        }
+        sim.players[9].pos = Vec3::new(-10.0, 0.0, 0.0);
+        sim.players[19].pos = Vec3::new(11.0, 0.0, 0.0);
+        sim.ball.owner = None;
+        sim.ball.pass_team = None;
+        sim.ball.was_shot = false;
+        sim.ball.offside_mask = 0;
+        sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+        sim.ball.spin = Vec3::ZERO;
+        // 最后触球是主队：旧版主队会按“进攻方”落位且不派追球者（>1.10s），导致没人抢
+        sim.ball.last_touch_team = 0;
+
+        let empty = FrameInput::default();
+        for _ in 0..45 {
+            sim.step(FIXED_DT, &empty);
+        }
+        let toward_ball = |i: usize| -> f32 {
+            let p = &sim.players[i];
+            let to_b = sim.ball.pos.sub(p.pos);
+            let d = to_b.xz_len().max(1e-4);
+            (p.vel.x * to_b.x + p.vel.z * to_b.z) / d
+        };
+        assert!(
+            sim.players[9].vel.x > 2.5 && sim.players[9].pos.x > -9.5,
+            "主队最近者 9 号应主动跑向远处松球: pos={:?} vel={:?}",
+            sim.players[9].pos,
+            sim.players[9].vel
+        );
+        assert!(
+            sim.players[19].vel.x < -2.5 && sim.players[19].pos.x < 10.5,
+            "客队最近者 19 号也应主动跑向远处松球: pos={:?} vel={:?}",
+            sim.players[19].pos,
+            sim.players[19].vel
+        );
+        assert!(toward_ball(9) > 2.0 && toward_ball(19) > 2.0, "两人速度都应指向球");
+    }
+
+    #[test]
+    fn loose_ball_sends_single_targeted_chaser_per_team() {
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        cfg.offside_enabled = false;
+        let mut sim = MatchSim::new(cfg, 9503);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].pos = Vec3::new(32.0, 0.0, -20.0 + i as f32 * 1.8);
+            sim.players[i].vel = Vec3::ZERO;
+            sim.players[i].action = PlayerAction::Normal;
+            sim.players[i].action_timer = 0.0;
+        }
+        // 球在中心静止松球，最后触球是客队；主队（防守方）7/8/9 三人在球周 4~7m，
+        // 客队全员在远处。每队都应恰有 1 名球员把目标锁定在球上（唯一追球者），
+        // 而不是 2~3 人一起扑向球，也不会因离球较远没人追。
+        for (idx, pos) in [
+            (7usize, Vec3::new(-4.0, 0.0, 0.5)),
+            (8, Vec3::new(-5.0, 0.0, -2.0)),
+            (9, Vec3::new(-7.0, 0.0, 3.0)),
+        ] {
+            sim.players[idx].pos = pos;
+        }
+        sim.ball.owner = None;
+        sim.ball.pass_team = None;
+        sim.ball.was_shot = false;
+        sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+        sim.ball.spin = Vec3::ZERO;
+        sim.ball.last_touch_team = 1;
+
+        let empty = FrameInput::default();
+        for f in 0..20 {
+            sim.step(FIXED_DT, &empty);
+            let bp = sim.ball.pos;
+            for team in 0..2 {
+                let mut targeting_ball = Vec::new();
+                for slot in 1..11 {
+                    let i = team * 11 + slot;
+                    let p = &sim.players[i];
+                    if p.red_card || sim.ball.owner == Some(i) {
+                        continue;
+                    }
+                    if p.ai_cached_target.dist_xz(bp) < 1.2 {
+                        targeting_ball.push(i);
+                    }
+                }
+                assert_eq!(
+                    targeting_ball.len(),
+                    1,
+                    "f={f} 队{team} 松球应恰有 1 人追球，实际 {targeting_ball:?}"
+                );
+            }
+            // 防守方 7/8/9 中只有 1 号的缓存目标是球（其余按防守站位/进攻跑位）
+            let defenders_targeting = [7usize, 8, 9]
+                .iter()
+                .filter(|&&i| sim.players[i].ai_cached_target.dist_xz(bp) < 1.2)
+                .count();
+            assert!(
+                defenders_targeting <= 1,
+                "f={f} 防守方不应多人同时把目标锁定在松球上: {defenders_targeting}"
+            );
+        }
+    }
+
+    #[test]
+    fn through_pass_into_space_receiver_runs_onto_ball_not_to_feet() {
+        use crate::math::Vec2;
+        let mut cfg = MatchConfig::default();
+        cfg.offside_enabled = false;
+        cfg.ai_home = false;
+        let mut sim = MatchSim::new(cfg, 9504);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].red_card = i != 9 && i != 10;
+            sim.players[i].vel = Vec3::ZERO;
+            sim.players[i].action = PlayerAction::Normal;
+            sim.players[i].action_timer = 0.0;
+            sim.players[i].kick_cd = 0.0;
+        }
+        sim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[10].facing = 0.0;
+        sim.players[10].pass = 1.0;
+        // 接球人 9 号静止站在 10m 外：直塞应把球送到他身前的空当，9 号前插追上接球
+        sim.players[9].pos = Vec3::new(10.0, 0.0, 0.0);
+        sim.players[9].vel = Vec3::ZERO;
+        sim.active_home = 10;
+        sim.ball.owner = Some(10);
+        sim.ball.pos = Vec3::new(0.5, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+        sim.ball.last_touch_team = 0;
+
+        sim.perform_pass(10, Vec2::new(1.0, 0.0), 0.45, true, false);
+        assert_eq!(sim.pass_receiver, Some(9), "直塞应锁定 9 号");
+        let lead = sim.pass_lead_pos.expect("直塞应记录提前落点");
+        assert!(
+            lead.x > 10.0 + 2.5,
+            "直塞落点应在接球人身前数米的空当: lead={lead:?}"
+        );
+
+        let start9 = sim.players[9].pos;
+        let empty = FrameInput::default();
+        let mut caught = false;
+        let mut catch_lead = 0.0f32;
+        for _ in 0..180 {
+            sim.step(FIXED_DT, &empty);
+            if sim.ball.owner == Some(9) {
+                caught = true;
+                catch_lead = sim.ball.pos.x - start9.x;
+                break;
+            }
+        }
+        assert!(caught, "9 号应前插接到直塞球: ball={:?} recv={:?}", sim.ball.pos, sim.players[9].pos);
+        assert!(
+            catch_lead > 1.5,
+            "直塞应传到空当让接球人前插接球，而不是传到原地脚下: catch_lead={catch_lead:.2}m"
+        );
+        assert!(
+            sim.players[9].pos.x > start9.x + 1.0,
+            "接球人应向前跑动迎球: start={start9:?} now={:?}",
+            sim.players[9].pos
+        );
+        let _ = &mut sim;
+    }
 
 }

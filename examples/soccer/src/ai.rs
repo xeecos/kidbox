@@ -189,6 +189,7 @@ fn assign_def_roles(
     team: usize,
     block: &TeamBlock,
     anchors: &[Vec3; 11],
+    loose_ball: bool,
 ) -> [DefRole; 11] {
     let mut roles = [DefRole::Zone; 11];
     let bp = sim.ball.pos;
@@ -202,8 +203,10 @@ fn assign_def_roles(
         !sim.players[i].red_card && !(team == 0 && !sim.cfg.ai_home && i == sim.active_home)
     };
 
-    // 1) 机会拦截者：无主球/对方传球飞行中，最快到达拦截点的球员全速冲抢
-    if owner.is_none() && sim.ball.vel.xz_len() > 2.0 {
+    // 1) 机会拦截者：对方传球飞行中（owner 无、pass_team 有），最快到达拦截点的球员全速冲抢。
+    //    完全松球（pass_team 也无）改由下方 `loose_chaser` 统一指派唯一追球者，
+    //    这里不再叠加拦截者，避免同一队 2~3 人同时扑向松球。
+    if !loose_ball && owner.is_none() && sim.ball.vel.xz_len() > 2.0 {
         let mut best_slot = None;
         let mut best_t = 1.36f32;
         for slot in 1..11 {
@@ -232,7 +235,12 @@ fn assign_def_roles(
         && sim.players[sim.active_home].pos.dist_xz(bp) < 8.5
         && sim.players[sim.active_home].pos.x * atk <= ball_u + 2.0;
 
-    if !human_pressing {
+    // 已有指定追球者时不再叠加主逼抢者：
+    // - 松球：`loose_chaser` 已是本队唯一追球人（不再额外 Press）；
+    // - 传球飞行中：`Intercept` 已在追球路（不再额外 Press）。
+    let has_intercept = roles.iter().any(|r| matches!(r, DefRole::Intercept));
+    let already_chasing = loose_ball || (owner.is_none() && has_intercept);
+    if !human_pressing && !already_chasing {
         let mut best_slot = None;
         let mut best_cost = f32::MAX;
         for slot in 1..11 {
@@ -621,6 +629,57 @@ fn spread_off_ball_target(sim: &MatchSim, i: usize, team: usize, target: Vec3) -
     tp
 }
 
+/// 松球追抢者选择：每队只指派 **1 名** 最近/最快的非门将球员追球。
+///
+/// - 不设距离/时间上限：球落在无人区时也由最近的人上前，避免“最近的人离球较远就没人抢”；
+/// - 玩家半自动追球接管范围内（光标离球 <10.5m 且不慢于对手）且光标是最近者时，
+///   由玩家光标接管，AI 队友不再同抢；球较远时仍派 AI 队友追，避免没人上前。
+fn select_loose_chaser(sim: &MatchSim, team: usize, bp: Vec3) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for slot in 1..11 {
+        let i = team * 11 + slot;
+        if sim.players[i].red_card {
+            continue;
+        }
+        if team == 0 && !sim.cfg.ai_home && i == sim.active_home {
+            continue;
+        }
+        if matches!(
+            sim.players[i].action,
+            PlayerAction::Sliding
+                | PlayerAction::Stumbled
+                | PlayerAction::GkDiveRecover
+                | PlayerAction::ShotWindup
+        ) {
+            continue;
+        }
+        let spd = sim.players[i].move_speed_cap(true, false).max(1.0);
+        let t = sim.players[i].pos.dist_xz(bp) / spd;
+        if best.map_or(true, |(_, bt)| t < bt) {
+            best = Some((i, t));
+        }
+    }
+    if team == 0 && !sim.cfg.ai_home {
+        let ah = sim.active_home;
+        if ah > 0 && ah < 11 && !sim.players[ah].red_card {
+            let ah_spd = sim.players[ah].move_speed_cap(true, false).max(1.0);
+            let ah_d = sim.players[ah].pos.dist_xz(bp);
+            let ah_t = ah_d / ah_spd;
+            let mut nearest_opp_d = f32::MAX;
+            for oi in 11..22 {
+                if !sim.players[oi].red_card {
+                    nearest_opp_d = nearest_opp_d.min(sim.players[oi].pos.dist_xz(bp));
+                }
+            }
+            let cursor_auto_chase = ah_d < 10.5 && (ah_d <= nearest_opp_d + 1.2 || ah_d < 3.0);
+            if cursor_auto_chase && best.map_or(false, |(_, bt)| ah_t <= bt + 0.10) {
+                best = None;
+            }
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
     let diff = sim.cfg.difficulty.skill();
     let bp = sim.ball.pos;
@@ -648,7 +707,9 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
     let mut atk_roles = [[AtkRole::Zone; 11]; 2];
     // 无主松球（非传球飞行中）：每队派距球最近且来得及赶到的球员半自动上前拿球
     let mut loose_chaser: [Option<usize>; 2] = [None, None];
-    let loose_ball = owner.is_none() && sim.ball.pass_team.is_none();
+    // 射门飞行中不算“松球”（门将读球/扑救优先，不让外场球员集体追球）；
+    // 其余无主且非传球飞行中的球都视为松球，由每队唯一追球者上前处理。
+    let loose_ball = owner.is_none() && sim.ball.pass_team.is_none() && !sim.ball.was_shot;
 
     for team in 0..2 {
         let has_team_ball =
@@ -663,49 +724,12 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
         } else if gk_holding.is_none() {
             // 门将抱球期间：对方不做逼抢/封线/盯人分工，只保持阵型锚点，
             // 滞留在禁区或挡在门将面前者由下方强制退区分支接管。
-            def_roles[team] = assign_def_roles(sim, team, &blk, &anchors[team]);
+            def_roles[team] = assign_def_roles(sim, team, &blk, &anchors[team], loose_ball);
         }
         blocks[team] = blk;
 
         if loose_ball {
-            let mut best: Option<(usize, f32)> = None;
-            for slot in 1..11 {
-                let i = team * 11 + slot;
-                if sim.players[i].red_card {
-                    continue;
-                }
-                if team == 0 && !sim.cfg.ai_home && i == sim.active_home {
-                    continue;
-                }
-                if matches!(
-                    sim.players[i].action,
-                    PlayerAction::Sliding
-                        | PlayerAction::Stumbled
-                        | PlayerAction::GkDiveRecover
-                        | PlayerAction::ShotWindup
-                ) {
-                    continue;
-                }
-                let spd = sim.players[i].move_speed_cap(true, false).max(1.0);
-                let t = sim.players[i].pos.dist_xz(bp) / spd;
-                if t <= 1.10 && best.map_or(true, |(_, bt)| t < bt) {
-                    best = Some((i, t));
-                }
-            }
-            if team == 0 && !sim.cfg.ai_home {
-                let ah = sim.active_home;
-                if ah > 0 && ah < 11 && !sim.players[ah].red_card {
-                    let ah_spd = sim.players[ah].move_speed_cap(true, false).max(1.0);
-                    let ah_t = sim.players[ah].pos.dist_xz(bp) / ah_spd;
-                    // 光标球员（最近者）由半自动追球接管时，AI 队友不再扎堆同抢
-                    if best.map_or(false, |(_, bt)| ah_t <= bt + 0.10) {
-                        best = None;
-                    }
-                }
-            }
-            if let Some((i, _)) = best {
-                loose_chaser[team] = Some(i);
-            }
+            loose_chaser[team] = select_loose_chaser(sim, team, bp);
         }
     }
 
@@ -827,7 +851,13 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
 
         let target = if is_receiver {
             let spr_spd = sim.players[i].move_speed_cap(true, false);
-            let (intercept, _t) = sim.predict_ball_intercept(p_pos, spr_spd);
+            // 直塞/提前量传球：优先向预期落点前插迎球（跑到空当接球），
+            // 而不是按“最早能碰到的点”回身/原地等球（那会让直塞总像传到脚下）。
+            let (intercept, _t) = if let Some(lead) = sim.pass_lead_pos {
+                sim.predict_ball_intercept_lead(p_pos, spr_spd, lead)
+            } else {
+                sim.predict_ball_intercept(p_pos, spr_spd)
+            };
             intercept
         } else if is_loose_chaser {
             // 松球半自动追抢：直接奔向预测接球点（静止球即球位），无论当前处于进攻还是防守阵型
@@ -863,8 +893,8 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
                 DefRole::Cover => {
                     let to_own_goal = Vec3::new(own_gx - bp.x, 0.0, bp.z * 0.25 - bp.z)
                         .normalize_or(Vec3::new(-atk, 0.0, 0.0));
-                    // 协防保护退到球后 6.2m（旧 4.0m 与逼抢者/持球人挤在同一团）
-                    let mut tp = bp.add(to_own_goal.scale(6.2));
+                    // 协防保护退到球后 7.5m（旧 4.0m 与逼抢者/持球人挤在同一团）
+                    let mut tp = bp.add(to_own_goal.scale(7.5));
                     let min_u = -44.5;
                     if tp.x * atk < min_u {
                         tp.x = min_u * atk;
@@ -874,10 +904,10 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
                 }
                 DefRole::Screen(target_opp) => {
                     let op = sim.players[target_opp].pos;
-                    // 封线者站在球与危险接球人之间，但至少离球 5.2m，不加入球边扎堆
+                    // 封线者站在球与危险接球人之间，但至少离球 6.5m，不加入球边扎堆
                     let to_op = op.sub(bp);
                     let db = to_op.xz_len();
-                    let frac = if db > 1.0 { (5.2 / db).clamp(0.40, 0.72) } else { 0.40 };
+                    let frac = if db > 1.0 { (6.5 / db).clamp(0.40, 0.72) } else { 0.40 };
                     let mut tp = bp.add(to_op.scale(frac));
                     tp.x = (tp.x - atk * 1.0).clamp(-PITCH_HALF_X + 6.0, PITCH_HALF_X - 6.0);
                     tp.z = tp.z.clamp(-PITCH_HALF_Z + 3.0, PITCH_HALF_Z - 3.0);
@@ -2016,7 +2046,85 @@ fn move_gk_toward(sim: &mut MatchSim, gk_idx: usize, target: Vec3, speed: f32, d
 mod tests {
     use super::*;
     use crate::physics::{self, BallTuning};
-    use crate::sim::BALL_RADIUS;
+    use crate::sim::{MatchConfig, BALL_RADIUS};
+
+    #[test]
+    fn loose_ball_roles_have_no_press_or_intercept_duplicates() {
+        use crate::sim::{MatchPhase, PlayerAction};
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        cfg.offside_enabled = false;
+        let mut sim = MatchSim::new(cfg, 9601);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].pos = Vec3::new(30.0, 0.0, -20.0 + i as f32 * 1.8);
+            sim.players[i].vel = Vec3::ZERO;
+            sim.players[i].action = PlayerAction::Normal;
+            sim.players[i].action_timer = 0.0;
+        }
+        sim.players[7].pos = Vec3::new(-4.0, 0.0, 0.5);
+        sim.players[8].pos = Vec3::new(-5.0, 0.0, -2.0);
+        sim.players[9].pos = Vec3::new(-7.0, 0.0, 3.0);
+        sim.ball.owner = None;
+        sim.ball.pass_team = None;
+        sim.ball.was_shot = false;
+        sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+        sim.ball.last_touch_team = 1;
+        let team = 0usize;
+        let blk = build_team_block(&sim, team, false);
+        let mut anchors = [Vec3::ZERO; 11];
+        for slot in 1..11 {
+            let p = &sim.players[team * 11 + slot];
+            anchors[slot] = blk.zonal_anchor(p.home_anchor, p.role, sim.ball.pos);
+        }
+        // 松球：防守分工里不再出现额外的 Press / Intercept（避免 Press + loose_chaser 多人同抢）
+        let roles = assign_def_roles(&sim, team, &blk, &anchors, true);
+        let press_n = roles.iter().filter(|r| matches!(r, DefRole::Press)).count();
+        let intercept_n = roles.iter().filter(|r| matches!(r, DefRole::Intercept)).count();
+        assert_eq!(press_n, 0, "松球时防守分工不应再指派 Press");
+        assert_eq!(intercept_n, 0, "松球时防守分工不应再指派 Intercept");
+        // 且唯一追球者就是最近的 7 号
+        let chaser = select_loose_chaser(&sim, team, sim.ball.pos);
+        assert_eq!(chaser, Some(7), "松球唯一追球者应为最近的非门将球员 7 号: {chaser:?}");
+
+        // 传球飞行中（pass_team 有、owner 无）：最多一个 Intercept 或一个兜底 Press，不同时出现
+        let mut sim2 = sim;
+        sim2.ball.pass_team = Some(1);
+        sim2.ball.vel = Vec3::new(-14.0, 0.0, 0.0);
+        let blk2 = build_team_block(&sim2, team, false);
+        let roles2 = assign_def_roles(&sim2, team, &blk2, &anchors, false);
+        let has_intercept = roles2.iter().any(|r| matches!(r, DefRole::Intercept));
+        let press2 = roles2.iter().filter(|r| matches!(r, DefRole::Press)).count();
+        assert!(press2 <= 1, "传球飞行中也只允许一个主追球者");
+        if has_intercept {
+            assert_eq!(press2, 0, "已有拦截者时不应再叠加 Press");
+        }
+    }
+
+    #[test]
+    fn loose_chaser_always_picks_nearest_even_when_far() {
+        use crate::sim::{MatchPhase, PlayerAction};
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        let mut sim = MatchSim::new(cfg, 9602);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].pos = Vec3::new(45.0, 0.0, -20.0 + i as f32 * 1.8);
+            sim.players[i].vel = Vec3::ZERO;
+            sim.players[i].action = PlayerAction::Normal;
+            sim.players[i].action_timer = 0.0;
+        }
+        sim.players[6].pos = Vec3::new(20.0, 0.0, 0.0);
+        sim.players[9].pos = Vec3::new(14.0, 0.0, 0.0);
+        sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 0.0);
+        // 最近者 9 号距球 14m（旧版 > 1.10s ≈ 8.3m 被上限滤掉 → 没人追）
+        assert_eq!(select_loose_chaser(&sim, 0, sim.ball.pos), Some(9));
+        // 最近者受伤/滑铲状态时仍会选下一名最近者，而不是没人
+        sim.players[9].action = PlayerAction::Sliding;
+        sim.players[9].action_timer = 0.4;
+        assert_eq!(select_loose_chaser(&sim, 0, sim.ball.pos), Some(6));
+    }
 
     #[test]
     fn gk_read_error_scales_with_ability_difficulty_and_distance() {

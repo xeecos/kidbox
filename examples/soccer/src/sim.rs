@@ -832,6 +832,9 @@ pub struct MatchSim {
     pub winner: Option<usize>,
     pub pass_target_hint: Option<usize>,
     pub pass_receiver: Option<usize>,
+    /// 直塞（带提前量传球）的预期落点：接球人优先向该点前插迎球，
+    /// 避免球从身前滚过时被“回身/原地接球”变成传到脚下（非直塞时为 None）。
+    pub pass_lead_pos: Option<Vec3>,
     pub preview_pass_target: Option<usize>,
     pub one_two_flag: bool,
     pub pending_shot: Option<PendingShot>,
@@ -1003,6 +1006,7 @@ impl MatchSim {
             winner: None,
             pass_target_hint: None,
             pass_receiver: None,
+            pass_lead_pos: None,
             preview_pass_target: None,
             one_two_flag: false,
             pending_shot: None,
@@ -1044,6 +1048,7 @@ impl MatchSim {
         self.action_queue.clear();
         self.pending_shot = None;
         self.pass_receiver = None;
+        self.pass_lead_pos = None;
         self.pass_target_hint = None;
         self.preview_pass_target = None;
         self.second_press_idx = None;
@@ -1428,6 +1433,7 @@ impl MatchSim {
         self.gk_hold_timer = 0.0;
         self.second_press_idx = None;
         self.pass_receiver = None;
+        self.pass_lead_pos = None;
         self.pass_target_hint = None;
         self.pending_shot = None;
         self.aim_indicator_pos = None;
@@ -2555,6 +2561,7 @@ impl MatchSim {
         self.charge_dir = Vec2::ZERO;
         self.action_queue.clear();
         self.pass_receiver = None;
+        self.pass_lead_pos = None;
         self.pass_target_hint = None;
         self.pending_shot = None;
         match self.half {
@@ -2804,7 +2811,15 @@ impl MatchSim {
                 && (!self.cfg.practice_mode || !self.action_queue.is_empty());
             if (receiving_pass || auto_loose_run) && !super_cancel {
                 let spr_spd = self.players[idx].move_speed_cap(true, false);
-                let (intercept, _t) = self.predict_ball_intercept(self.players[idx].pos, spr_spd);
+                let (intercept, _t) = if receiving_pass {
+                    if let Some(lead) = self.pass_lead_pos {
+                        self.predict_ball_intercept_lead(self.players[idx].pos, spr_spd, lead)
+                    } else {
+                        self.predict_ball_intercept(self.players[idx].pos, spr_spd)
+                    }
+                } else {
+                    self.predict_ball_intercept(self.players[idx].pos, spr_spd)
+                };
                 let to_i = intercept.sub(self.players[idx].pos);
                 let dist = to_i.xz_len();
                 let auto_dir = to_i.normalize_or_zero();
@@ -3271,6 +3286,7 @@ impl MatchSim {
             self.ball.pass_team = None;
             self.ball.offside_mask = 0;
             self.pass_receiver = None;
+            self.pass_lead_pos = None;
             self.pass_target_hint = None;
         }
 
@@ -3312,8 +3328,21 @@ impl MatchSim {
         }
     }
 
+    /// 半自动传球的方向混合：摇杆与目标方向越一致越保留手感修正；
+    /// 摇杆指向边线/无人处（与目标夹角大）时退化为纯目标方向，保证球仍传向选定队友。
+    #[inline]
+    fn semi_auto_blend(target_dir: Vec3, raw_dir: Vec3, raw_weight: f32) -> Vec3 {
+        let align = target_dir.dot(raw_dir).clamp(0.0, 1.0);
+        let w = raw_weight * align;
+        target_dir
+            .scale(1.0 - w)
+            .add(raw_dir.scale(w))
+            .normalize_or(target_dir)
+    }
+
     pub fn perform_pass(&mut self, passer: usize, input_dir: Vec2, power: f32, is_through: bool, lofted: bool) {
         let tuning = self.ball_tuning;
+        self.pass_lead_pos = None;
         let team = self.players[passer].team;
         let is_human = team == 0 && !self.cfg.ai_home;
         let mode = if is_human { self.cfg.pass_mode } else { PassMode::Auto };
@@ -3379,10 +3408,12 @@ impl MatchSim {
                 let d_ball = to_lead.xz_len().max(2.0);
                 let lead_dir = to_lead.normalize_or(raw_dir);
                 let final_dir = if mode == PassMode::SemiAuto {
-                    lead_dir.scale(0.92).add(raw_dir.scale(0.08)).normalize_or(lead_dir)
+                    Self::semi_auto_blend(lead_dir, raw_dir, 0.08)
                 } else {
                     lead_dir
                 };
+                // 记住真实落点：接球人前插跑向该点迎球，而不是回身/原地在脚下等球
+                self.pass_lead_pos = Some(lead_pos);
                 let err = (1.0 - acc) * 0.04;
                 let a = final_dir.z.atan2(final_dir.x) + self.rng.range(-err, err);
 
@@ -3411,7 +3442,7 @@ impl MatchSim {
             let dir = if let Some(ti) = target {
                 let target_dir = self.players[ti].pos.sub(self.ball.pos).normalize_or(raw_dir);
                 if mode == PassMode::SemiAuto {
-                    target_dir.scale(0.72).add(raw_dir.scale(0.28)).normalize_or(target_dir)
+                    Self::semi_auto_blend(target_dir, raw_dir, 0.28)
                 } else {
                     target_dir
                 }
@@ -3472,6 +3503,7 @@ impl MatchSim {
 
     pub fn perform_long_pass(&mut self, passer: usize, input_dir: Vec2, power: f32, lofted: bool) {
         let tuning = self.ball_tuning;
+        self.pass_lead_pos = None;
         let team = self.players[passer].team;
         let is_human = team == 0 && !self.cfg.ai_home;
         let mode = if is_human { self.cfg.pass_mode } else { PassMode::Auto };
@@ -3490,7 +3522,7 @@ impl MatchSim {
             let box_z = self.rng.range(-4.5, 4.5);
             let cross_dir = Vec3::new(box_x - self.ball.pos.x, 0.0, box_z - self.ball.pos.z).normalize_or(raw_dir);
             if mode == PassMode::SemiAuto {
-                cross_dir.scale(0.75).add(raw_dir.scale(0.25)).normalize_or(cross_dir)
+                Self::semi_auto_blend(cross_dir, raw_dir, 0.25)
             } else {
                 cross_dir
             }
@@ -3498,7 +3530,7 @@ impl MatchSim {
             target_hint = Some(ti);
             let td = self.players[ti].pos.sub(self.ball.pos).normalize_or(raw_dir);
             if mode == PassMode::SemiAuto {
-                td.scale(0.72).add(raw_dir.scale(0.28)).normalize_or(td)
+                Self::semi_auto_blend(td, raw_dir, 0.28)
             } else {
                 td
             }
@@ -3537,6 +3569,7 @@ impl MatchSim {
     }
 
     pub fn perform_shot(&mut self, shooter: usize, input_dir: Vec2, power: f32, chip: bool, finesse: bool, is_header: bool) {
+        self.pass_lead_pos = None;
         let team = self.players[shooter].team;
         let gx = self.target_goal_x(team);
         let aim_z = if input_dir.y.abs() > 0.12 {
@@ -3555,7 +3588,8 @@ impl MatchSim {
         let target_y = if chip {
             (2.10 + power * 0.95).clamp(0.28, 4.4)
         } else if is_header {
-            (0.35 + power * 1.45).clamp(0.28, 4.4)
+            // 头球多以向下/半高球顶向球门：目标高度压低，不再像凌空抽射一样高飞
+            (0.22 + power * 1.05).clamp(0.28, 4.4)
         } else {
             (0.12 + power * 1.50 + overcharge * 0.55).clamp(0.28, 4.4)
         };
@@ -3565,7 +3599,9 @@ impl MatchSim {
         let base_speed = if chip {
             18.5 + power * 9.5
         } else if is_header {
-            (20.5 + power * 12.5) * (0.86 + self.players[shooter].header * 0.32)
+            // 头球力量：真实头球出球速度约 8~17m/s（旧公式最高 39m/s，比正脚背抽射还快）。
+            // 按 header 属性小幅加成，上限约 19m/s。
+            (8.0 + power * 8.0) * (0.85 + self.players[shooter].header * 0.28)
         } else if finesse {
             (23.5 + power * 15.5) * (0.86 + pwr_stat * 0.28)
         } else {
@@ -3760,6 +3796,57 @@ impl MatchSim {
         (best_p, best_t)
     }
 
+    /// 带提前量的接球跑位（直塞/提前量传球专用）：与普通 `predict_ball_intercept`
+    /// 取“最早能碰到的点”不同，这里要求拦截点位于接球人当前身前沿传球方向
+    /// 至少 1.3m，迫使接球人前插迎球跑进空当，而不是回身/原地在脚下等球；
+    /// 若球被折射/减速停回原地（前方无可行拦截点），退回普通拦截预测。
+    pub fn predict_ball_intercept_lead(&self, player_pos: Vec3, player_speed: f32, lead: Vec3) -> (Vec3, f32) {
+        let dir_v = lead.sub(player_pos);
+        let d_len = dir_v.xz_len();
+        if d_len < 0.6 {
+            return self.predict_ball_intercept(player_pos, player_speed);
+        }
+        let dir = Vec3::new(dir_v.x / d_len, 0.0, dir_v.z / d_len);
+        let min_ahead = 1.3f32;
+        let mut b = physics::free_ball_at(self.ball.pos, self.ball.vel, self.ball.spin);
+        let step_dt = 0.06f32;
+        let mut best_p = b.pos;
+        let mut best_t = 0.0f32;
+        let mut best_gap = f32::MAX;
+        let spd = player_speed.max(4.5);
+        let mut tuning = self.ball_tuning;
+        tuning.knuckle_accel = 0.0;
+
+        for k in 1..=64 {
+            let t = k as f32 * step_dt;
+            physics::step_ball_free(&mut b, step_dt, &tuning);
+            let p = Vec3::new(
+                b.pos.x.clamp(-PITCH_HALF_X + 0.5, PITCH_HALF_X - 0.5),
+                b.pos.y,
+                b.pos.z.clamp(-PITCH_HALF_Z + 0.5, PITCH_HALF_Z - 0.5),
+            );
+            if p.y <= 1.75 {
+                let flat = Vec3::new(p.x, 0.0, p.z);
+                let ahead = flat.sub(player_pos).dot(dir);
+                let d = player_pos.dist_xz(p);
+                let gap = d - spd * t;
+                if ahead >= min_ahead && gap <= 0.42 {
+                    return (flat, t);
+                }
+                if gap < best_gap {
+                    best_gap = gap;
+                    best_p = flat;
+                    best_t = t;
+                }
+            }
+        }
+        if (best_p.sub(player_pos)).dot(dir) >= 0.4 {
+            (best_p, best_t)
+        } else {
+            self.predict_ball_intercept(player_pos, player_speed)
+        }
+    }
+
     /// 传球/长传/定位球出手时指定接球队友，并平滑将玩家操控光标切至该接球人。
     pub fn assign_pass_receiver(&mut self, team: usize, passer: usize, preferred: Option<usize>) {
         let valid_pref = preferred.filter(|&i| i / 11 == team && i != passer && !self.players[i].red_card);
@@ -3834,6 +3921,9 @@ impl MatchSim {
         };
         let mut best = None;
         let mut best_score = -1e9f32;
+        // 半自动兜底：方向锥内没人（如摇杆对着边线）时仍传给最近队友，
+        // 而不是任凭方向把球直接传出边线/空当；越位目标加惩罚优先选不越位的。
+        let mut nearest_fallback: Option<(usize, f32)> = None;
         for slot in 0..11 {
             let i = team * 11 + slot;
             if i == passer || self.players[i].red_card || (is_through && slot == 0) {
@@ -3846,6 +3936,13 @@ impl MatchSim {
             }
             if is_through && delta.x * atk < -4.0 {
                 continue;
+            }
+            if mode == PassMode::SemiAuto {
+                let offside_pen = if (offside_mask & (1u32 << i)) != 0 { 40.0 } else { 0.0 };
+                let key = dist + offside_pen;
+                if nearest_fallback.map_or(true, |(_, bk)| key < bk) {
+                    nearest_fallback = Some((i, key));
+                }
             }
             let nd = delta.scale(1.0 / dist);
             let align = nd.dot(dir);
@@ -3867,6 +3964,9 @@ impl MatchSim {
                 best_score = sc;
                 best = Some(i);
             }
+        }
+        if best.is_none() && mode == PassMode::SemiAuto {
+            best = nearest_fallback.map(|(i, _)| i);
         }
         best
     }
@@ -3984,6 +4084,7 @@ impl MatchSim {
         self.phase_timer = 1.6;
         self.set_piece_team = team;
         self.pass_receiver = None;
+        self.pass_lead_pos = None;
         self.pass_target_hint = None;
         self.pending_shot = None;
         self.last_set_piece = SetPieceKind::PenaltyKick;
@@ -4034,6 +4135,7 @@ impl MatchSim {
         self.phase_timer = 1.5;
         self.set_piece_team = team;
         self.pass_receiver = None;
+        self.pass_lead_pos = None;
         self.pass_target_hint = None;
         self.pending_shot = None;
         self.last_set_piece = SetPieceKind::FreeKick;
@@ -4101,6 +4203,7 @@ impl MatchSim {
         self.phase_timer = 1.65;
         self.set_piece_team = team;
         self.pass_receiver = None;
+        self.pass_lead_pos = None;
         self.pass_target_hint = None;
         self.preview_pass_target = None;
         self.pending_shot = None;
@@ -4248,6 +4351,7 @@ impl MatchSim {
         self.phase_timer = 1.3;
         self.set_piece_team = team;
         self.pass_receiver = None;
+        self.pass_lead_pos = None;
         self.pass_target_hint = None;
         self.pending_shot = None;
         self.last_set_piece = SetPieceKind::CornerKick;
@@ -4301,6 +4405,7 @@ impl MatchSim {
         self.phase_timer = 0.95;
         self.set_piece_team = team;
         self.pass_receiver = None;
+        self.pass_lead_pos = None;
         self.pass_target_hint = None;
         self.pending_shot = None;
         self.last_set_piece = SetPieceKind::GoalKick;
@@ -5244,6 +5349,7 @@ impl MatchSim {
     pub(crate) fn resolve_ball_interactions(&mut self, _dt: f32, prev_bp: Vec3) {
         if let Some(owner) = self.ball.owner {
             self.pass_receiver = None;
+            self.pass_lead_pos = None;
             // 单刀突入禁区：守门员出击正面扑抱抢下皮球
             let o_team = owner / 11;
             if self.players[owner].role != PlayerRole::Gk && self.players[owner].action != PlayerAction::GkHolding {
@@ -5300,6 +5406,7 @@ impl MatchSim {
         }
         if self.ball.pass_team.is_none() || (self.ball.vel.xz_len() < 1.0 && self.ball.pos.y < 0.35) {
             self.pass_receiver = None;
+            self.pass_lead_pos = None;
         }
         let bp = self.ball.pos;
         for i in 0..22 {
@@ -5484,6 +5591,7 @@ impl MatchSim {
                 self.ball.offside_mask = 0;
                 self.ball.was_shot = false;
                 self.pass_receiver = None;
+                self.pass_lead_pos = None;
                 self.pass_target_hint = None;
                 self.ball.last_touch_team = p_team;
                 self.ball.last_touch_player = Some(i);
