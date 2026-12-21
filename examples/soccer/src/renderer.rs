@@ -3,8 +3,8 @@
 //! 优化要点：
 //! - 全程仅 ~7 次 draw call，全部索引使用 `u16`（无需 OES_element_index_uint）
 //! - 支持 VAO 与无 VAO 回退路径
-//! - 程序化生成 1024x1024 球场草坪+白线、512x256 看台观众、1024x128 滚动广告牌、256x256 五边形足球纹理
-//! - 22 名多关节球员 + 裁判 + 角旗合并至单个动态 VBO/EBO 每帧上传一次
+//! - 程序化生成 2048x2048 球场草坪 + 解析抗锯齿白线（mipmap + 三线性过滤）、1024x128 滚动广告牌、256x256 五边形足球纹理
+//! - 22 名多关节球员 + 角旗合并至单个动态 VBO/EBO 每帧上传一次（无看台/裁判）
 //! - 动态球网波纹顶点形变、软阴影椭圆、P1 指示环、任意球/点球瞄准轨迹与日/黄昏/夜光影切换
 
 use crate::math::{mat4_mul, Mat4, Rng, Vec3};
@@ -138,38 +138,6 @@ impl RenderSnapshot {
             );
         }
 
-        // 裁判（黑衣黄纹，练习模式隐藏）
-        if !sim.cfg.practice_mode {
-            let ref_kit = Kit {
-                primary: [0.10, 0.11, 0.13],
-                secondary: [0.95, 0.85, 0.15],
-                shorts: [0.08, 0.08, 0.10],
-                socks: [0.10, 0.11, 0.13],
-                pattern: KitPattern::Sleeves,
-            };
-            append_player_mesh(
-                &mut pmesh,
-                sim.ref_pos,
-                sim.ref_facing,
-                &ref_kit,
-                [0.90, 0.72, 0.58],
-                [0.22, 0.16, 0.10],
-                PlayerAction::Normal,
-                0.0,
-                sim.ref_anim,
-                sim.ref_speed,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                false,
-                0.0,
-                true,
-                false,
-            );
-        }
-
         // 4 根随风飘动角旗
         let flag_wave = (sim.corner_flag_phase).sin() * 0.25;
         for sx in [-1.0f32, 1.0f32] {
@@ -205,7 +173,6 @@ impl RenderSnapshot {
             }
             add_shadow_disc(&mut amesh, p.pos.x, p.pos.z, 0.56, 0.36);
         }
-        add_shadow_disc(&mut amesh, sim.ref_pos.x, sim.ref_pos.z, 0.52, 0.32);
 
         // 足球投影阴影（随高度缩放变淡）
         let bh = (sim.ball.pos.y - BALL_RADIUS).max(0.0);
@@ -256,16 +223,6 @@ impl RenderSnapshot {
             add_ring(&mut amesh, aim_pos.x, aim_pos.z, 0.45, 0.72, [1.0, 0.32, 0.22, 0.90], 14);
         }
 
-        // 夜间模式泛光灯柔和光晕
-        if sim.cfg.time_of_day == TimeOfDay::Night {
-            for sx in [-1.0f32, 1.0f32] {
-                for sz in [-1.0f32, 1.0f32] {
-                    let lx = sx * 68.0;
-                    let lz = sz * 50.0;
-                    add_billboard_glow(&mut amesh, Vec3::new(lx, 28.0, lz), sim.camera.eye, 7.5, [1.0, 0.96, 0.86, 0.22]);
-                }
-            }
-        }
 
         Self {
             vp,
@@ -308,11 +265,6 @@ pub struct SoccerGl {
     pitch_ebo: glow::Buffer,
     pitch_count: i32,
     pitch_tex: glow::Texture,
-
-    crowd_vbo: glow::Buffer,
-    crowd_ebo: glow::Buffer,
-    crowd_count: i32,
-    crowd_tex: glow::Texture,
 
     ad_vbo: glow::Buffer,
     ad_ebo: glow::Buffer,
@@ -447,16 +399,24 @@ void main() {{
                 gl.get_attrib_location(alpha_prog, "a_col").ok_or("alpha a_col")?,
             ];
 
-            let pitch_tex = upload_tex(gl, &make_pitch_texture(1024, 1024), 1024, 1024, glow::CLAMP_TO_EDGE, glow::CLAMP_TO_EDGE)?;
-            let crowd_tex = upload_tex(gl, &make_crowd_texture(512, 256), 512, 256, glow::REPEAT, glow::CLAMP_TO_EDGE)?;
-            let ad_tex = upload_tex(gl, &make_adboard_texture(1024, 128), 1024, 128, glow::REPEAT, glow::CLAMP_TO_EDGE)?;
-            let ball_tex = upload_tex(gl, &make_ball_texture(256, 256), 256, 256, glow::REPEAT, glow::CLAMP_TO_EDGE)?;
+            // 球场：2048² 解析抗锯齿草坪/白线 + mipmap（三线性过滤），消除斜视/远景白线锯齿
+            const PITCH_TEX_SIZE: usize = 2048;
+            let pitch_tex = upload_tex(
+                gl,
+                &make_pitch_texture(PITCH_TEX_SIZE, PITCH_TEX_SIZE),
+                PITCH_TEX_SIZE,
+                PITCH_TEX_SIZE,
+                glow::CLAMP_TO_EDGE,
+                glow::CLAMP_TO_EDGE,
+                true,
+            )?;
+            let ad_tex = upload_tex(gl, &make_adboard_texture(1024, 128), 1024, 128, glow::REPEAT, glow::CLAMP_TO_EDGE, false)?;
+            let ball_tex = upload_tex(gl, &make_ball_texture(256, 256), 256, 256, glow::REPEAT, glow::CLAMP_TO_EDGE, false)?;
 
-            let (pitch_mesh, crowd_mesh, ad_mesh, stadium_col) = build_stadium_meshes();
+            let (pitch_mesh, ad_mesh, stadium_col) = build_stadium_meshes();
             let ball_mesh = build_sphere_mesh(20, 14);
 
             let (pitch_vbo, pitch_ebo, pitch_count) = upload_static_mesh(gl, &pitch_mesh.verts, &pitch_mesh.indices)?;
-            let (crowd_vbo, crowd_ebo, crowd_count) = upload_static_mesh(gl, &crowd_mesh.verts, &crowd_mesh.indices)?;
             let (ad_vbo, ad_ebo, ad_count) = upload_static_mesh(gl, &ad_mesh.verts, &ad_mesh.indices)?;
             let (ball_vbo, ball_ebo, ball_count) = upload_static_mesh(gl, &ball_mesh.verts, &ball_mesh.indices)?;
             let (stadium_col_vbo, stadium_col_ebo, stadium_col_count) =
@@ -504,10 +464,6 @@ void main() {{
                 pitch_ebo,
                 pitch_count,
                 pitch_tex,
-                crowd_vbo,
-                crowd_ebo,
-                crowd_count,
-                crowd_tex,
                 ad_vbo,
                 ad_ebo,
                 ad_count,
@@ -574,7 +530,7 @@ void main() {{
                 }
             }
 
-            // 1) 纹理着色器：草坪 + 看台 + 广告牌 + 足球
+            // 1) 纹理着色器：草坪（含抗锯齿白线） + 广告牌 + 足球
             gl.use_program(Some(self.tex_prog));
             gl.uniform_3_f32(self.tex_u_light_dir.as_ref(), light_dir[0], light_dir[1], light_dir[2]);
             gl.uniform_3_f32(self.tex_u_light_col.as_ref(), light_col[0], light_col[1], light_col[2]);
@@ -585,7 +541,6 @@ void main() {{
             gl.active_texture(glow::TEXTURE0);
 
             self.draw_tex_batch(gl, self.pitch_vbo, self.pitch_ebo, self.pitch_count, self.pitch_tex);
-            self.draw_tex_batch(gl, self.crowd_vbo, self.crowd_ebo, self.crowd_count, self.crowd_tex);
             self.draw_tex_batch(gl, self.ad_vbo, self.ad_ebo, self.ad_count, self.ad_tex);
 
             // 旋转足球
@@ -597,7 +552,7 @@ void main() {{
                 gl.disable_vertex_attrib_array(loc);
             }
 
-            // 2) 顶点色光照着色器：球门柱/雨棚/灯塔 + 22 名球员 + 裁判 + 角旗
+            // 2) 顶点色光照着色器：球门框架 + 22 名球员 + 角旗
             gl.use_program(Some(self.col_prog));
             gl.uniform_matrix_4_f32_slice(self.col_u_mvp.as_ref(), false, &snap.vp);
             gl.uniform_3_f32(self.col_u_light_dir.as_ref(), light_dir[0], light_dir[1], light_dir[2]);
@@ -1655,28 +1610,12 @@ fn add_ring(out: &mut MeshBuf<AlphaVert>, cx: f32, cz: f32, r_in: f32, r_out: f3
     }
 }
 
-fn add_billboard_glow(out: &mut MeshBuf<AlphaVert>, pos: Vec3, eye: Vec3, size: f32, col: [f32; 4]) {
-    let fwd = eye.sub(pos).normalize_or(Vec3::Z);
-    let right = Vec3::Y.cross(fwd).normalize_or(Vec3::X).scale(size);
-    let up = fwd.cross(right).normalize_or(Vec3::Y).scale(size);
-    let p0 = pos.sub(right).sub(up);
-    let p1 = pos.add(right).sub(up);
-    let p2 = pos.add(right).add(up);
-    let p3 = pos.sub(right).add(up);
-    let c0 = [col[0], col[1], col[2], col[3] * 0.45];
-    out.push_quad(
-        AlphaVert { pos: [p0.x, p0.y, p0.z], col: c0 },
-        AlphaVert { pos: [p1.x, p1.y, p1.z], col: c0 },
-        AlphaVert { pos: [p2.x, p2.y, p2.z], col: c0 },
-        AlphaVert { pos: [p3.x, p3.y, p3.z], col: c0 },
-    );
-}
 
 // ============================================================================
 // 静态体育场几何
 // ============================================================================
 
-fn build_stadium_meshes() -> (MeshBuf<TexVert>, MeshBuf<TexVert>, MeshBuf<TexVert>, MeshBuf<ColVert>) {
+fn build_stadium_meshes() -> (MeshBuf<TexVert>, MeshBuf<TexVert>, MeshBuf<ColVert>) {
     // 1) 草坪 (含四周缓冲草皮)
     let mut pitch = MeshBuf::new();
     let ox = PITCH_HALF_X + 6.5;
@@ -1688,31 +1627,7 @@ fn build_stadium_meshes() -> (MeshBuf<TexVert>, MeshBuf<TexVert>, MeshBuf<TexVer
         TexVert { pos: [-ox, 0.0, oz], norm: [0.0, 1.0, 0.0], uv: [0.0, 1.0] },
     );
 
-    // 2) 四周观众看台（双层斜坡）
-    let mut crowd = MeshBuf::new();
-    let add_stand = |m: &mut MeshBuf<TexVert>, p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], n: [f32; 3], u_rep: f32| {
-        m.push_quad(
-            TexVert { pos: p0, norm: n, uv: [0.0, 1.0] },
-            TexVert { pos: p1, norm: n, uv: [u_rep, 1.0] },
-            TexVert { pos: p2, norm: n, uv: [u_rep, 0.0] },
-            TexVert { pos: p3, norm: n, uv: [0.0, 0.0] },
-        );
-    };
-    let ix = ox + 2.5;
-    let iz = oz + 2.5;
-    let ox2 = ix + 18.0;
-    let oz2 = iz + 18.0;
-    let h = 15.5;
-    // 北看台 (-Z)
-    add_stand(&mut crowd, [-ix, 1.4, -iz], [ix, 1.4, -iz], [ox2, h, -oz2], [-ox2, h, -oz2], [0.0, 0.65, 0.76], 4.0);
-    // 南看台 (+Z)
-    add_stand(&mut crowd, [ix, 1.4, iz], [-ix, 1.4, iz], [-ox2, h, oz2], [ox2, h, oz2], [0.0, 0.65, -0.76], 4.0);
-    // 西看台 (-X)
-    add_stand(&mut crowd, [-ix, 1.4, iz], [-ix, 1.4, -iz], [-ox2, h, -oz2], [-ox2, h, oz2], [0.76, 0.65, 0.0], 3.0);
-    // 东看台 (+X)
-    add_stand(&mut crowd, [ix, 1.4, -iz], [ix, 1.4, iz], [ox2, h, oz2], [ox2, h, -oz2], [-0.76, 0.65, 0.0], 3.0);
-
-    // 3) 场边赞助商广告牌
+    // 2) 场边赞助商广告牌
     let mut ads = MeshBuf::new();
     let ax = ox + 0.8;
     let az = oz + 0.8;
@@ -1730,15 +1645,17 @@ fn build_stadium_meshes() -> (MeshBuf<TexVert>, MeshBuf<TexVert>, MeshBuf<TexVer
     add_ad(&mut ads, [-ax, 0.0, az], [-ax, 0.0, -az], [1.0, 0.2, 0.0], 2.0);
     add_ad(&mut ads, [ax, 0.0, -az], [ax, 0.0, az], [-1.0, 0.2, 0.0], 2.0);
 
-    // 4) 静态纯色几何：塑胶跑道底面、双球门框架、雨棚屋顶、4 座四角泛光灯塔
+    // 3) 静态纯色几何：场外地面 + 双球门框架（看台/雨棚/泛光灯塔已移除）
     let mut scol = MeshBuf::new();
     let track_col = [0.22, 0.24, 0.28];
     let n_up = [0.0, 1.0, 0.0];
+    let gx_ground = ox + 28.0;
+    let gz_ground = oz + 28.0;
     scol.push_quad(
-        ColVert { pos: [-ox2 - 8.0, -0.08, -oz2 - 8.0], norm: n_up, col: track_col },
-        ColVert { pos: [ox2 + 8.0, -0.08, -oz2 - 8.0], norm: n_up, col: track_col },
-        ColVert { pos: [ox2 + 8.0, -0.08, oz2 + 8.0], norm: n_up, col: track_col },
-        ColVert { pos: [-ox2 - 8.0, -0.08, oz2 + 8.0], norm: n_up, col: track_col },
+        ColVert { pos: [-gx_ground, -0.08, -gz_ground], norm: n_up, col: track_col },
+        ColVert { pos: [gx_ground, -0.08, -gz_ground], norm: n_up, col: track_col },
+        ColVert { pos: [gx_ground, -0.08, gz_ground], norm: n_up, col: track_col },
+        ColVert { pos: [-gx_ground, -0.08, gz_ground], norm: n_up, col: track_col },
     );
 
     // 两侧球门白色金属框架
@@ -1759,24 +1676,7 @@ fn build_stadium_meshes() -> (MeshBuf<TexVert>, MeshBuf<TexVert>, MeshBuf<TexVer
         add_box_col(&mut scol, Vec3::new(bx, 0.06, 0.0), Vec3::new(0.10, 0.10, GOAL_HALF_Z * 2.0), 0.0, white);
     }
 
-    // 体育场雨棚环顶
-    let roof = [0.76, 0.78, 0.84];
-    add_box_col(&mut scol, Vec3::new(0.0, h + 1.2, -oz2 - 2.0), Vec3::new(ox2 * 2.0, 0.9, 12.0), 0.0, roof);
-    add_box_col(&mut scol, Vec3::new(0.0, h + 1.2, oz2 + 2.0), Vec3::new(ox2 * 2.0, 0.9, 12.0), 0.0, roof);
-    add_box_col(&mut scol, Vec3::new(-ox2 - 2.0, h + 1.2, 0.0), Vec3::new(12.0, 0.9, oz2 * 2.0), 0.0, roof);
-    add_box_col(&mut scol, Vec3::new(ox2 + 2.0, h + 1.2, 0.0), Vec3::new(12.0, 0.9, oz2 * 2.0), 0.0, roof);
-
-    // 4 座四角高耸灯塔
-    for sx in [-1.0f32, 1.0f32] {
-        for sz in [-1.0f32, 1.0f32] {
-            let tx = sx * 68.0;
-            let tz = sz * 50.0;
-            add_box_col(&mut scol, Vec3::new(tx, 14.0, tz), Vec3::new(1.4, 28.0, 1.4), 0.0, [0.58, 0.62, 0.68]);
-            add_box_col(&mut scol, Vec3::new(tx, 28.5, tz), Vec3::new(6.8, 3.2, 2.2), (-tz).atan2(-tx), [0.98, 0.96, 0.86]);
-        }
-    }
-
-    (pitch, crowd, ads, scol)
+    (pitch, ads, scol)
 }
 
 fn build_sphere_mesh(lon_seg: usize, lat_seg: usize) -> MeshBuf<TexVert> {
@@ -1814,11 +1714,87 @@ fn build_sphere_mesh(lon_seg: usize, lat_seg: usize) -> MeshBuf<TexVert> {
 // 程序化纹理生成
 // ============================================================================
 
+/// 球场白线到像素中心的带符号距离（米；负数=在线内）。
+///
+/// 利用球场的双轴对称性折叠到第一象限 `(ax=|wx|, az=|wz|)`，把边线/底线/中线/中圈、
+/// 大禁区/小禁区/点球点/罚球弧与四角角球弧合并成一个解析 SDF：
+/// 纹理生成时据此按像素足迹做覆盖率抗锯齿（`coverage = clamp(0.5 - d/px, 0, 1)`），
+/// 再配合 mipmap + 三线性过滤，从根源消除逐像素阈值写白线的阶梯锯齿。
+fn pitch_line_sdf(wx: f32, wz: f32, lw: f32) -> f32 {
+    let ax = wx.abs();
+    let az = wz.abs();
+    let hx = PITCH_HALF_X;
+    let hz = PITCH_HALF_Z;
+    let mut d = 1.0e6f32;
+
+    // 边线 x=±hx 与底线 z=±hz（含角部圆角外扩）
+    if az <= hz + lw {
+        d = d.min((ax - hx).abs() - lw);
+    }
+    if ax <= hx + lw {
+        d = d.min((az - hz).abs() - lw);
+    }
+    // 中线 x=0
+    if az <= hz + lw {
+        d = d.min(ax - lw);
+    }
+    // 中圈（半径 9.15m）与中点实心圆点
+    let rc = (ax * ax + az * az).sqrt();
+    if rc < 9.15 + lw + 0.5 {
+        d = d.min((rc - 9.15).abs() - lw);
+    }
+    if rc < 0.38 + 0.4 {
+        d = d.min(rc - 0.38);
+    }
+
+    // 大禁区（前沿 x=±(hx-PENALTY_BOX_X)，两侧线 z=±PENALTY_BOX_HALF_Z 直至底线）
+    let pbx = hx - PENALTY_BOX_X;
+    let pbz = PENALTY_BOX_HALF_Z;
+    if ax >= pbx - lw && ax <= hx + lw && az <= pbz + lw {
+        d = d.min((ax - pbx).abs() - lw);
+        if ax >= pbx - lw {
+            d = d.min((az - pbz).abs() - lw);
+        }
+    }
+    // 小禁区（球门区）
+    let gbx = hx - GOAL_BOX_X;
+    let gbz = GOAL_BOX_HALF_Z;
+    if ax >= gbx - lw && ax <= hx + lw && az <= gbz + lw {
+        d = d.min((ax - gbx).abs() - lw);
+        if ax >= gbx - lw {
+            d = d.min((az - gbz).abs() - lw);
+        }
+    }
+    // 点球点与罚球弧（弧只在禁区外 ax < pbx 的部分）
+    let psx = PENALTY_SPOT_X;
+    let dx_ps = ax - psx;
+    if dx_ps.abs() <= 9.15 + lw && az <= 9.15 + lw {
+        let rps = (dx_ps * dx_ps + az * az).sqrt();
+        if ax < pbx {
+            d = d.min((rps - 9.15).abs() - lw);
+        }
+        if rps < 0.30 + 0.4 {
+            d = d.min(rps - 0.30);
+        }
+    }
+    // 四角角球弧（半径 1.2m，仅场内四分之一圆）
+    if ax <= hx && az <= hz && ax >= hx - 1.2 - lw && az >= hz - 1.2 - lw {
+        let cdx = ax - hx;
+        let cdz = az - hz;
+        let crc = (cdx * cdx + cdz * cdz).sqrt();
+        d = d.min((crc - 1.2).abs() - lw);
+    }
+    d
+}
+
 fn make_pitch_texture(w: usize, h: usize) -> Vec<u8> {
     let mut data = vec![0u8; w * h * 4];
     let ox = PITCH_HALF_X + 6.5;
     let oz = PITCH_HALF_Z + 5.5;
     let mut rng = Rng::new(0x2002_F007);
+    // 白线半宽（米）与纹理像素平均世界足迹（用于亚像素解析抗锯齿）
+    let lw = 0.17f32;
+    let px = (2.0 * ox / w as f32 + 2.0 * oz / h as f32) * 0.5;
 
     for y in 0..h {
         let wz = ((y as f32 + 0.5) / h as f32 * 2.0 - 1.0) * oz;
@@ -1842,110 +1818,30 @@ fn make_pitch_texture(w: usize, h: usize) -> Vec<u8> {
                 b = b * (1.0 - wear) + 0.16 * wear;
             }
 
-            // 国际足联白色场地划线
-            let lw = 0.17;
-            let in_pitch_x = wx.abs() <= PITCH_HALF_X + lw;
-            let in_pitch_z = wz.abs() <= PITCH_HALF_Z + lw;
-            let mut white = false;
-
-            if in_pitch_x && in_pitch_z {
-                // 边线 & 底线
-                if (wx.abs() - PITCH_HALF_X).abs() < lw || (wz.abs() - PITCH_HALF_Z).abs() < lw {
-                    white = true;
-                }
-                // 中线
-                if wx.abs() < lw * 0.9 {
-                    white = true;
-                }
-                // 中圈 (半径 9.15m) & 中点
-                let cr = (wx * wx + wz * wz).sqrt();
-                if (cr - 9.15).abs() < lw || cr < 0.38 {
-                    white = true;
-                }
-                // 左右禁区、小禁区、点球点、大禁区弧
-                let ax = wx.abs();
-                let az = wz.abs();
-                let pb_x = PITCH_HALF_X - PENALTY_BOX_X;
-                let gb_x = PITCH_HALF_X - GOAL_BOX_X;
-                if ax >= pb_x - lw && ax <= PITCH_HALF_X + lw && az <= PENALTY_BOX_HALF_Z + lw {
-                    if (ax - pb_x).abs() < lw || (az - PENALTY_BOX_HALF_Z).abs() < lw {
-                        white = true;
-                    }
-                }
-                if ax >= gb_x - lw && ax <= PITCH_HALF_X + lw && az <= GOAL_BOX_HALF_Z + lw {
-                    if (ax - gb_x).abs() < lw || (az - GOAL_BOX_HALF_Z).abs() < lw {
-                        white = true;
-                    }
-                }
-                let ps_d = ((ax - PENALTY_SPOT_X).powi(2) + wz.powi(2)).sqrt();
-                if ps_d < 0.30 || ((ps_d - 9.15).abs() < lw && ax < pb_x) {
-                    white = true;
-                }
-                // 四角角球弧
-                let corner_d = ((ax - PITCH_HALF_X).powi(2) + (az - PITCH_HALF_Z).powi(2)).sqrt();
-                if (corner_d - 1.2).abs() < lw {
-                    white = true;
-                }
-            }
-
-            if white {
-                r = 0.94;
-                g = 0.95;
-                b = 0.93;
-            } else if wx.abs() > PITCH_HALF_X + 1.0 || wz.abs() > PITCH_HALF_Z + 1.0 {
-                // 场外草皮略深
+            // 场外草皮略深（先压暗草皮，再叠加白线，白线不受压暗影响）
+            if wx.abs() > PITCH_HALF_X + 1.0 || wz.abs() > PITCH_HALF_Z + 1.0 {
                 r *= 0.80;
                 g *= 0.82;
                 b *= 0.80;
+            }
+
+            // 解析抗锯齿白线：按带符号距离的像素覆盖率混合（边缘平滑过渡，无阶梯硬边）
+            let sdf = pitch_line_sdf(wx, wz, lw);
+            let cov = if sdf < px * 0.5 {
+                (0.5 - sdf / px).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if cov > 0.0 {
+                r = r * (1.0 - cov) + 0.94 * cov;
+                g = g * (1.0 - cov) + 0.95 * cov;
+                b = b * (1.0 - cov) + 0.93 * cov;
             }
 
             let idx = (y * w + x) * 4;
             data[idx] = (r.clamp(0.0, 1.0) * 255.0) as u8;
             data[idx + 1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
             data[idx + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
-            data[idx + 3] = 255;
-        }
-    }
-    data
-}
-
-fn make_crowd_texture(w: usize, h: usize) -> Vec<u8> {
-    let mut data = vec![0u8; w * h * 4];
-    let mut rng = Rng::new(0xC00D_1234);
-    let palette: [[u8; 3]; 8] = [
-        [210, 48, 48],
-        [240, 200, 44],
-        [44, 96, 210],
-        [235, 238, 244],
-        [48, 170, 78],
-        [238, 128, 36],
-        [140, 70, 195],
-        [52, 58, 72],
-    ];
-    for y in 0..h {
-        let row = y / 12;
-        let in_row = y % 12;
-        for x in 0..w {
-            let idx = (y * w + x) * 4;
-            if in_row < 3 {
-                // 水泥台阶间隔
-                data[idx] = 48;
-                data[idx + 1] = 52;
-                data[idx + 2] = 60;
-            } else {
-                let seat = x / 7;
-                if (row + seat) % 19 == 0 && (x % 7) > 2 {
-                    data[idx] = 62;
-                    data[idx + 1] = 68;
-                    data[idx + 2] = 78;
-                } else {
-                    let c = palette[(rng.next_u32() as usize) % palette.len()];
-                    let jitter = ((rng.f32() - 0.5) * 32.0) as i32;
-                    data[idx] = (c[0] as i32 + jitter).clamp(20, 255) as u8;
-                    data[idx + 1] = (c[1] as i32 + jitter).clamp(20, 255) as u8;
-                    data[idx + 2] = (c[2] as i32 + jitter).clamp(20, 255) as u8;
-                }
-            }
             data[idx + 3] = 255;
         }
     }
@@ -2052,10 +1948,16 @@ unsafe fn upload_tex(
     h: usize,
     wrap_s: u32,
     wrap_t: u32,
+    mipmap: bool,
 ) -> Result<glow::Texture, String> {
     let tex = gl.create_texture()?;
     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+    let min_filter = if mipmap {
+        glow::LINEAR_MIPMAP_LINEAR
+    } else {
+        glow::LINEAR
+    };
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min_filter as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap_s as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap_t as i32);
@@ -2071,6 +1973,18 @@ unsafe fn upload_tex(
         glow::UNSIGNED_BYTE,
         glow::PixelUnpackData::Slice(Some(pixels)),
     );
+    if mipmap {
+        gl.generate_mipmap(glow::TEXTURE_2D);
+        // 斜视角下各向异性过滤可进一步保住白线锐度（Mali-450 等不支持时自动跳过）
+        let has_aniso = gl
+            .supported_extensions()
+            .iter()
+            .any(|e| e.contains("texture_filter_anisotropic"));
+        if has_aniso {
+            let max_aniso = gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT).max(1.0);
+            gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT, max_aniso.min(8.0));
+        }
+    }
     gl.bind_texture(glow::TEXTURE_2D, None);
     Ok(tex)
 }
@@ -2125,3 +2039,60 @@ fn supports_vao(gl: &glow::Context) -> bool {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pitch_white_lines_are_analytically_antialiased() {
+        let lw = 0.17;
+        // SDF 几何保持：中线/边线/禁区线/点球点与罚球弧在线内为负、空地远离
+        assert!(pitch_line_sdf(0.0, 12.0, lw) < -0.1, "中线内部应在线内 SDF<0");
+        assert!(pitch_line_sdf(PITCH_HALF_X, 0.0, lw) < -0.1, "边线内部应在线内");
+        assert!(
+            pitch_line_sdf(PITCH_HALF_X - PENALTY_BOX_X, 5.0, lw) < -0.1,
+            "大禁区前沿应在线内"
+        );
+        assert!(
+            pitch_line_sdf(PENALTY_SPOT_X, 0.0, lw) < -0.2,
+            "点球点实心点应在线内"
+        );
+        let arc_x = PENALTY_SPOT_X - 9.15;
+        assert!(
+            (pitch_line_sdf(arc_x, 0.0, lw) + lw).abs() < 1e-3,
+            "罚球弧中心线 SDF 应等于 -lw"
+        );
+        assert!(pitch_line_sdf(10.0, 10.0, lw) > 5.0, "空地应远离所有白线");
+
+        // 1024² 贴图沿中线做横向扫描：线芯为亮白，边缘应出现介于草皮与白线之间的
+        // 抗锯齿过渡像素（旧版逐像素布尔阈值只有纯草皮/纯白二元跳变）
+        let w = 1024usize;
+        let tex = make_pitch_texture(w, w);
+        let ox = PITCH_HALF_X + 6.5;
+        let oz = PITCH_HALF_Z + 5.5;
+        let wz_target = 12.0f32;
+        let y = (((wz_target + oz) / (2.0 * oz) * w as f32) as usize).clamp(0, w - 1);
+        let mut white_px = 0;
+        let mut blend_px = 0;
+        for x in 0..w {
+            let wx = ((x as f32 + 0.5) / w as f32 * 2.0 - 1.0) * ox;
+            if wx.abs() > 0.7 {
+                continue;
+            }
+            let idx = (y * w + x) * 4;
+            let (r, g, b) = (tex[idx] as i32, tex[idx + 1] as i32, tex[idx + 2] as i32);
+            if r > 225 && g > 225 && b > 220 {
+                white_px += 1;
+            } else if b > 75 && b < 220 && r > 110 && g > 110 {
+                blend_px += 1;
+            }
+        }
+        assert!(white_px >= 1, "中线线芯应有亮白像素: white={white_px}");
+        assert!(
+            blend_px >= 1,
+            "白线边缘应有抗锯齿过渡像素（非二值硬边）: blend={blend_px} white={white_px}"
+        );
+    }
+}
+
