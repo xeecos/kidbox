@@ -632,6 +632,12 @@ pub struct TeamStats {
     pub shots_on_target: u32,
     pub passes: u32,
     pub passes_completed: u32,
+    /// 直塞次数（含直塞式传球，不含高球长传）
+    pub through_passes: u32,
+    /// 长传次数（含边路传中与高球长传）
+    pub long_passes: u32,
+    /// 进攻半场向己方半场方向的回传球次数（用于评估前场回传倾向）
+    pub back_passes: u32,
     pub tackles: u32,
     pub fouls: u32,
     pub corners: u32,
@@ -3441,6 +3447,12 @@ impl MatchSim {
         self.players[passer].action_timer = 0.28;
         self.players[passer].facing = ang;
         self.stats[team].passes += 1;
+        if is_through {
+            self.stats[team].through_passes += 1;
+        }
+        if self.players[passer].pos.x * atk > 0.0 && raw_dir.x * atk < -0.25 {
+            self.stats[team].back_passes += 1;
+        }
         if self.cfg.practice_mode && team == 0 {
             if is_through {
                 self.practice_through_passes += 1;
@@ -3514,6 +3526,10 @@ impl MatchSim {
         self.players[passer].action_timer = 0.34;
         self.players[passer].facing = dir.z.atan2(dir.x);
         self.stats[team].passes += 1;
+        self.stats[team].long_passes += 1;
+        if self.ball.pos.x * atk > 0.0 && dir.x * atk < -0.25 {
+            self.stats[team].back_passes += 1;
+        }
         if self.cfg.practice_mode && team == 0 {
             self.practice_long_passes += 1;
         }

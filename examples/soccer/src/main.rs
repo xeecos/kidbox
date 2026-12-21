@@ -5071,4 +5071,217 @@ mod tests {
         assert!(released.is_some(), "客队门将应在禁区清空后发球");
     }
 
+
+    #[test]
+    fn ai_midfield_duel_keeps_players_spaced_not_clumped() {
+        // 自动比赛采样：统计有主球时 6m 内的人数分布（中场对抗是否一群人扎堆）。
+        // 旧版基线（seed 2001）：near6avg≈1.85、5 人以上聚集帧≈12.6%；
+        // 反扎堆后应明显下降（≈1.28 / 5.2%）。
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        cfg.auto_play = true;
+        cfg.difficulty = Difficulty::Professional;
+        cfg.extra_time_enabled = false;
+        cfg.penalties_enabled = false;
+        let mut sim = MatchSim::new(cfg, 2001);
+        let empty = FrameInput::default();
+        let mut frames = 0u32;
+        let mut near_sum = 0.0f64;
+        let mut tight_sum = 0.0f64;
+        let mut crowd = 0u32;
+        let mut max_near = 0u32;
+        for f in 0..30000 {
+            sim.step(FIXED_DT, &empty);
+            if sim.phase == MatchPhase::FullTime {
+                frames = f;
+                break;
+            }
+            if sim.phase == MatchPhase::Playing && sim.ball.owner.is_some() {
+                let bp = sim.ball.pos;
+                let mut near = 0u32;
+                let mut tight = 0u32;
+                for p in &sim.players {
+                    if p.red_card || p.role == crate::teams::PlayerRole::Gk {
+                        continue;
+                    }
+                    let d = p.pos.dist_xz(bp);
+                    if d < 6.0 {
+                        near += 1;
+                    }
+                    if d < 3.5 {
+                        tight += 1;
+                    }
+                }
+                near_sum += near as f64;
+                tight_sum += tight as f64;
+                if near >= 5 {
+                    crowd += 1;
+                }
+                max_near = max_near.max(near);
+            }
+        }
+        assert!(frames > 8000, "测试场次应正常踢完: frames={frames}");
+        let n = frames as f64;
+        let near_avg = near_sum / n;
+        let crowd_pct = 100.0 * crowd as f64 / n;
+        println!(
+            "midfield spacing: near6avg={near_avg:.2} tight35avg={:.2} crowd>=5={crowd_pct:.1}% max_near={max_near}",
+            tight_sum / n
+        );
+        assert!(
+            near_avg < 1.6,
+            "中场持球时 6m 内平均人数应受控（不得一群人围抢扎堆）: near6avg={near_avg:.2}"
+        );
+        assert!(
+            crowd_pct < 8.0,
+            "5 人以上挤在球周 6m 内的帧占比应明显下降: {crowd_pct:.1}%"
+        );
+        assert!(
+            max_near <= 8,
+            "不应出现 9 人以上挤在球边: max_near={max_near}"
+        );
+    }
+
+    #[test]
+    fn ai_shoots_from_good_final_third_chance_instead_of_passing_back() {
+        // 客队 AI 21 号在禁区弧顶持球（距门约 20m），一名防守者只是半挡线路（~1.3m），
+        // 身后有完全空位的回传点：应果断起脚射门，而不是把球回敲。
+        let mut cfg = MatchConfig::default(); // ai_home=false，客队始终 AI
+        cfg.difficulty = Difficulty::Professional;
+        cfg.offside_enabled = false;
+        let mut sim = MatchSim::new(cfg, 9301);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].pos = Vec3::new(24.0, 0.0, -30.0 + i as f32 * 2.6);
+            sim.players[i].vel = Vec3::ZERO;
+        }
+        sim.ball.owner = Some(21);
+        sim.players[21].pos = Vec3::new(-32.0, 0.0, 2.0);
+        sim.players[21].vel = Vec3::ZERO;
+        sim.players[21].facing = std::f32::consts::PI;
+        sim.players[21].has_ball = true;
+        sim.players[21].possession_time = 0.6;
+        sim.players[21].shoot_acc = 0.85;
+        sim.players[21].action = PlayerAction::Normal;
+        sim.ball.pos = Vec3::new(-32.5, BALL_RADIUS, 2.0);
+        // 主队门将偏一侧，AI 会瞄远角；防守者站在射门线上约 1.3m 处（半遮挡）
+        sim.players[0].pos = Vec3::new(-PITCH_HALF_X + 1.5, 0.0, 1.2);
+        sim.players[0].facing = 0.0;
+        sim.players[4].pos = Vec3::new(-42.2, 0.0, -2.3);
+        sim.players[4].vel = Vec3::ZERO;
+        // 身后完全空位的回传点（25m 外）
+        sim.players[18].pos = Vec3::new(-8.0, 0.0, -4.0);
+        sim.players[18].vel = Vec3::ZERO;
+
+        let empty = FrameInput::default();
+        let mut shot_frame = None;
+        for f in 0..45 {
+            sim.step(FIXED_DT, &empty);
+            if sim.pending_shot.is_some()
+                || sim.players[21].action == PlayerAction::ShotWindup
+                || sim.stats[1].shots > 0
+            {
+                shot_frame = Some(f);
+                break;
+            }
+            assert_eq!(
+                sim.ball.owner,
+                Some(21),
+                "有射门机会时不应把球回传出去（f={f} owner={:?}）",
+                sim.ball.owner
+            );
+        }
+        assert!(
+            shot_frame.is_some(),
+            "禁区弧顶半空位应直接起脚射门而不是回传: owner={:?} pos={:?} back={}",
+            sim.ball.owner,
+            sim.players[21].pos,
+            sim.stats[1].back_passes
+        );
+        assert_eq!(sim.stats[1].back_passes, 0, "不应出现前场回传");
+    }
+
+    #[test]
+    fn ai_uses_through_balls_into_space_behind_and_long_passes() {
+        use crate::ai::evaluate_best_pass_target;
+        // 1) 直塞：目标在进攻三区深处（距门约 14m，m_u≈38 > 旧上限 36.5），
+        //    身后有 9m 提前空间且不越位 → 应被识别为直塞（prefer_through = true）
+        let cfg = MatchConfig {
+            offside_enabled: true,
+            ..MatchConfig::default()
+        };
+        let mut s1 = MatchSim::new(cfg, 9302);
+        s1.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            s1.players[i].pos = Vec3::new(20.0, 0.0, -28.0 + i as f32 * 2.5);
+        }
+        s1.ball.owner = Some(21);
+        s1.players[21].pos = Vec3::new(-10.0, 0.0, 0.0);
+        s1.ball.pos = Vec3::new(-10.5, BALL_RADIUS, 0.0);
+        // 客队攻击 -X：目标 19 号在 x=-38（u=38），不越位
+        s1.players[19].pos = Vec3::new(-38.0, 0.0, 0.0);
+        // 主队拖后中卫在 -51m（保持越位线 >38），但横向拉开不堵提前空间
+        s1.players[4].pos = Vec3::new(-51.0, 0.0, 9.0);
+        s1.players[0].pos = Vec3::new(-PITCH_HALF_X + 1.0, 0.0, 0.0);
+        // 其余球员远离传球/提前区域
+        for s in 1..11 {
+            if s != 4 {
+                s1.players[s].pos = Vec3::new(25.0, 0.0, -22.0 + s as f32 * 4.0);
+            }
+        }
+        for s in 1..11 {
+            if s != 8 && s != 10 {
+                s1.players[11 + s].pos = Vec3::new(28.0, 0.0, -22.0 + s as f32 * 4.0);
+            }
+        }
+        let res = evaluate_best_pass_target(&s1, 21);
+        let (mi, _, prefer_through) = res.expect("应找到前插的 19 号");
+        assert_eq!(mi, 19, "应选择前插的 19 号: {res:?}");
+        assert!(prefer_through, "禁区前沿身后有空间的直塞应触发直塞传球: {res:?}");
+
+        // 实际执行：21 号持球稳定后应送出直塞并计入 through_passes
+        s1.players[21].possession_time = 0.7;
+        s1.players[21].has_ball = true;
+        let empty = FrameInput::default();
+        for _ in 0..12 {
+            s1.step(FIXED_DT, &empty);
+            if s1.stats[1].through_passes > 0 {
+                break;
+            }
+        }
+        assert!(s1.stats[1].through_passes >= 1, "应实际踢出直塞: {:?}", s1.stats[1]);
+
+        // 2) 长传：中场持球、远端 32m 外有完全空位队友（其身后空间被防守者占据，
+        //    不是直塞场景），应选择长传并正确按距离设定力量（计入 long_passes）
+        let mut s2 = MatchSim::new(cfg, 9303);
+        s2.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            s2.players[i].pos = Vec3::new(20.0, 0.0, -28.0 + i as f32 * 2.5);
+        }
+        s2.ball.owner = Some(21);
+        s2.players[21].pos = Vec3::new(18.0, 0.0, 0.0);
+        s2.players[21].possession_time = 0.7;
+        s2.players[21].has_ball = true;
+        s2.ball.pos = Vec3::new(17.5, BALL_RADIUS, 0.0);
+        s2.players[19].pos = Vec3::new(-14.0, 0.0, 0.0); // 32m 外空位队友
+        // 提前 9m 方向有人贴住 → 不触发直塞；传球走廊本身仍畅通
+        s2.players[4].pos = Vec3::new(-23.0, 0.0, 0.5);
+        s2.players[0].pos = Vec3::new(-PITCH_HALF_X + 1.0, 0.0, 0.0);
+        let res2 = evaluate_best_pass_target(&s2, 21);
+        let (mi2, _, _) = res2.expect("应找到远端 19 号");
+        assert_eq!(mi2, 19, "应选择远端空位队友 19 号: {res2:?}");
+        for _ in 0..20 {
+            s2.step(FIXED_DT, &empty);
+            if s2.stats[1].long_passes > 0 {
+                break;
+            }
+        }
+        assert!(s2.stats[1].long_passes >= 1, "应实际踢出长传: {:?}", s2.stats[1]);
+        assert!(
+            s2.ball.vel.y > 3.0,
+            "长传应为明显高球（vy>3）: vel={:?}",
+            s2.ball.vel
+        );
+    }
+
 }
