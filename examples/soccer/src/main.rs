@@ -5614,4 +5614,76 @@ mod tests {
         let _ = &mut sim;
     }
 
+    #[test]
+    fn red_zone_overcharged_shots_fly_over_crossbar_and_normal_power_stays_on_frame() {
+        use crate::math::Vec2;
+        use crate::sim::GOAL_HEIGHT;
+        // 20m 正面射门，记录球越过门线平面（x = PITCH_HALF_X）时的高度。
+        // 返回 (越过门线高度, 是否入网判定) ；用 step_ball_physics(ignore_out=true) 只看弹道。
+        let cross_height = |power: f32, seed: u32| -> f32 {
+            let mut cfg = MatchConfig::default();
+            cfg.offside_enabled = false;
+            cfg.ai_home = true;
+            let mut sim = MatchSim::new(cfg, seed);
+            sim.phase = MatchPhase::Playing;
+            for i in 0..22 {
+                sim.players[i].red_card = i != 10;
+                sim.players[i].vel = Vec3::ZERO;
+                sim.players[i].action = PlayerAction::Normal;
+                sim.players[i].action_timer = 0.0;
+            }
+            let gx = PITCH_HALF_X;
+            sim.players[10].pos = Vec3::new(gx - 20.0, 0.0, 0.0);
+            sim.players[10].facing = 0.0;
+            sim.players[10].shoot_acc = 0.85;
+            sim.players[10].has_ball = true;
+            sim.ball.owner = Some(10);
+            sim.ball.pos = Vec3::new(gx - 19.5, BALL_RADIUS, 0.0);
+            sim.ball.vel = Vec3::ZERO;
+            sim.ball.last_touch_team = 0;
+            sim.perform_shot(10, Vec2::new(1.0, 0.0), power, false, false, false);
+            let mut prev = sim.ball.pos;
+            for _ in 0..240 {
+                sim.step_ball_physics(FIXED_DT, true);
+                let cur = sim.ball.pos;
+                if prev.x < gx && cur.x >= gx {
+                    let f = ((gx - prev.x) / (cur.x - prev.x).max(1e-5)).clamp(0.0, 1.0);
+                    return prev.y + (cur.y - prev.y) * f;
+                }
+                prev = cur;
+            }
+            f32::NEG_INFINITY
+        };
+
+        // 满红条（power=1.0）：绝大多数球越过横梁上方（球心高于 横梁+球半径）
+        let mut over = 0;
+        let mut heights = Vec::new();
+        for seed in 0..12u32 {
+            let h = cross_height(1.0, 9500 + seed);
+            heights.push(h);
+            if h > GOAL_HEIGHT + BALL_RADIUS {
+                over += 1;
+            }
+        }
+        assert!(
+            over >= 9,
+            "红色力量条满蓄力应大概率踢飞过横梁，实际过梁 {over}/12，高度={heights:?}"
+        );
+
+        // 0.85 刚进红区 / 0.6 黄区：全部仍在门框内（不会动不动打飞）
+        for power in [0.6f32, 0.85] {
+            let mut on_frame = 0;
+            for seed in 0..10u32 {
+                let h = cross_height(power, 9600 + seed);
+                if h < GOAL_HEIGHT {
+                    on_frame += 1;
+                }
+            }
+            assert_eq!(
+                on_frame, 10,
+                "power={power} 时射门应稳定在门框内，实际 {on_frame}/10"
+            );
+        }
+    }
+
 }

@@ -3579,19 +3579,25 @@ impl MatchSim {
         };
         let acc = self.players[shooter].shoot_acc;
         let pwr_stat = self.players[shooter].shoot_power;
-        let overcharge = (power - 0.84).max(0.0) * 4.5; // >84% 蓄力容易踢飞
+        let overcharge = (power - 0.84).max(0.0) * 4.5; // >84% 蓄力横向误差增大
         let err_z = (1.0 - acc) * 1.8 + overcharge * 0.65;
         let target_z = aim_z + self.rng.range(-err_z, err_z);
-        // 目标高度按"门线处实际到达高度"标定（旧版无旋闭式解被空气阻力压低约 1m，
-        // 现求解器会精确抵达目标点，因此公式改为与旧版实际有效高度一致）：
-        // 中低蓄力贴地/半高球，高蓄力升向上角，过蓄力（>84%）继续抬高 + 横向误差 = 容易踢飞。
+        // 红色力量条（HUD 在 >=0.82 变红）：0=未进红区，1=红条蓄满。
+        // 旧版满力 target_y 仅 2.02m（横梁 2.44m）且纵向无误差，求解器又总精确命中，
+        // 导致“射门永远不会踢飞”。现在红区目标高度会越过横梁，并叠加射高随机误差：
+        //  - <=0.82（绿/黄）：贴地~半高，稳定在门框内；
+        //  - 0.88 左右：刚进红区，略升高但基本仍在门内；
+        //  - 0.95+ / 满红：目标点升到横梁上方并带明显纵向误差，大概率/几乎必踢飞。
+        let red = ((power - 0.82) / 0.18).clamp(0.0, 1.0);
         let target_y = if chip {
             (2.10 + power * 0.95).clamp(0.28, 4.4)
         } else if is_header {
             // 头球多以向下/半高球顶向球门：目标高度压低，不再像凌空抽射一样高飞
             (0.22 + power * 1.05).clamp(0.28, 4.4)
         } else {
-            (0.12 + power * 1.50 + overcharge * 0.55).clamp(0.28, 4.4)
+            let base_y = 0.15 + power * 1.35 + red.powf(1.25) * 1.3;
+            let err_y = ((1.0 - acc) * 0.5 + red * 0.55).clamp(0.0, 1.2);
+            (base_y + self.rng.range(-err_y * 0.3, err_y)).clamp(0.20, 5.2)
         };
 
         let dx = gx - self.ball.pos.x;
