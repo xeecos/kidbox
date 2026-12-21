@@ -29,6 +29,9 @@ rustc-ice-*.txt
 # 构建产物二进制（由 cargo build 生成）
 /examples/*/bin/
 
+# soccer 本地录像（MJPEG AVI/日志，本地生成）
+/examples/soccer/records/
+
 # 游戏 ROM 镜像（版权/大体积，不随仓库分发）
 /examples/ps1/games/
 

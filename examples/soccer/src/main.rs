@@ -10,6 +10,7 @@ mod hud;
 mod input;
 mod math;
 mod physics;
+mod record;
 mod renderer;
 mod sim;
 mod teams;
@@ -19,13 +20,14 @@ use eframe::egui;
 use eframe::egui_glow::CallbackFn;
 use hud::{CupState, ScreenState};
 use input::{FrameInput, InputHub};
+use record::{RecordOptions, Recorder, DEFAULT_RECORD_FPS, DEFAULT_RECORD_MAX_WIDTH, RECORD_JPEG_QUALITY};
 use renderer::{RenderSnapshot, SoccerGl};
 use sim::{Difficulty, MatchConfig, MatchPhase, MatchSim, TimeOfDay, PITCH_HALF_X, PITCH_HALF_Z};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use teams::TEAMS;
 
 const FIXED_DT: f32 = 1.0 / 60.0;
@@ -37,6 +39,16 @@ struct Cli {
     demo: bool,
     /// 自动比赛（CPU vs CPU）：图形界面直接开赛；与 --headless 搭配做整场系统验证
     auto_play: bool,
+    /// 本地录像输出路径（MJPEG AVI）；给出即启动时开始录制
+    record: Option<PathBuf>,
+    record_fps: Option<u32>,
+    record_width: Option<u32>,
+    /// 录满指定秒数后自动停止录像并退出（自动化测试/演示短片）
+    record_seconds: Option<f32>,
+    /// 自动比赛首次终场统计停留数秒后退出（拍完整场，不自动开下一场）
+    quit_after_match: bool,
+    /// 覆盖自动比赛/友谊赛的半场时长参数（分钟，真实时间；最低按 30s/半场）
+    match_mins: Option<f32>,
     shot: Option<PathBuf>,
     stats: bool,
 }
@@ -57,10 +69,58 @@ fn parse_cli() -> Result<Cli, String> {
             }
             "--demo" => cli.demo = true,
             "--auto" | "--autoplay" => cli.auto_play = true,
+            "--record" => cli.record = Some(PathBuf::from(args.next().ok_or("--record 需要输出路径（.avi）")?)),
+            "--record-fps" => {
+                let v: u32 = args
+                    .next()
+                    .ok_or("--record-fps 需要帧率（1-60）")?
+                    .parse()
+                    .map_err(|_| "--record-fps 帧率无效")?;
+                if v == 0 || v > 60 {
+                    return Err(format!("--record-fps 需在 1-60 之间: {v}"));
+                }
+                cli.record_fps = Some(v);
+            }
+            "--record-width" => {
+                let v: u32 = args
+                    .next()
+                    .ok_or("--record-width 需要像素宽度（>=160，0=原生分辨率）")?
+                    .parse()
+                    .map_err(|_| "--record-width 宽度无效")?;
+                if v != 0 && v < 160 {
+                    return Err(format!("--record-width 过小（>=160 或 0）: {v}"));
+                }
+                cli.record_width = Some(v);
+            }
+            "--record-seconds" => {
+                let v: f32 = args
+                    .next()
+                    .ok_or("--record-seconds 需要秒数")?
+                    .parse()
+                    .map_err(|_| "--record-seconds 秒数无效")?;
+                if !(v.is_finite() && v > 0.0) {
+                    return Err(format!("--record-seconds 需为正数: {v}"));
+                }
+                cli.record_seconds = Some(v);
+            }
+            "--quit-after-match" => cli.quit_after_match = true,
+            "--match-mins" => {
+                let v: f32 = args
+                    .next()
+                    .ok_or("--match-mins 需要分钟数")?
+                    .parse()
+                    .map_err(|_| "--match-mins 分钟数无效")?;
+                if !(v.is_finite() && v > 0.0) {
+                    return Err(format!("--match-mins 需为正数: {v}"));
+                }
+                cli.match_mins = Some(v);
+            }
             "--stats" => cli.stats = true,
             "--shot" => cli.shot = Some(PathBuf::from(args.next().ok_or("--shot 需要路径")?)),
             "-h" | "--help" => {
-                println!("KidBox 实况足球 3D\n用法: soccer [--font <字体>] [--stats] [--auto] [--headless <帧数> --demo --shot <输出.ppm>]");
+                println!(
+                    "KidBox 实况足球 3D\n用法:\n  soccer [--font <字体>] [--stats] [--auto] [--match-mins <分钟>]\n         [--record <输出.avi>] [--record-fps <1-60>] [--record-width <像素|0>] [--record-seconds <秒>] [--quit-after-match]\n  soccer --headless <帧数> [--demo|--auto] [--match-mins <分钟>] [--shot <输出.ppm>]\n\n说明:\n  --auto              CPU vs CPU 自动比赛（CPU 双方 AI，半场/加时自动推进，点球双方 AI 主罚）\n  --record <path>     本地录像（MJPEG AVI，含 3D 画面与 HUD；F9 可随时开始/停止）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
+                );
                 std::process::exit(0);
             }
             other => return Err(format!("未知参数: {other}")),
@@ -134,10 +194,44 @@ struct SoccerApp {
     /// 是否处于 CPU vs CPU 自动比赛模式（终场后自动开下一场）
     auto_mode: bool,
     auto_restart_timer: f32,
+    /// 当前录像会话（None = 未在录）
+    recorder: Option<Recorder>,
+    /// F9 手动录像时的默认帧率 / 最大宽度
+    rec_fps: u32,
+    rec_max_width: u32,
+    /// `--record-seconds`：到点自动停止录像并退出
+    record_deadline: Option<Instant>,
+    /// 停止录像后下一帧关闭窗口（等 AVI 索引写完）
+    exit_after_record: bool,
+    /// `--quit-after-match`：自动比赛首次终场统计停留数秒后退出
+    quit_after_match: bool,
+}
+
+/// 启动选项（由 CLI 归一化而来）。
+struct RunOptions {
+    show_stats: bool,
+    auto_start: bool,
+    record: Option<RecordOptions>,
+    record_seconds: Option<f32>,
+    quit_after_match: bool,
+    match_mins: Option<f32>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            show_stats: false,
+            auto_start: false,
+            record: None,
+            record_seconds: None,
+            quit_after_match: false,
+            match_mins: None,
+        }
+    }
 }
 
 impl SoccerApp {
-    fn new(cc: &eframe::CreationContext<'_>, show_stats: bool, auto_start: bool) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, run: RunOptions) -> Self {
         let mut gl = None;
         let mut gl_error = None;
         match cc.gl.as_ref() {
@@ -157,6 +251,15 @@ impl SoccerApp {
         demo_cfg.time_of_day = TimeOfDay::Night;
         let mut sim = MatchSim::new(demo_cfg, 200206);
         sim.title_demo = true;
+        let mut setup_cfg = MatchConfig::default();
+        if let Some(m) = run.match_mins {
+            setup_cfg.match_mins_real = m;
+        }
+        let rec_features = run
+            .record
+            .as_ref()
+            .map(|r| (r.fps, r.max_width))
+            .unwrap_or((DEFAULT_RECORD_FPS, DEFAULT_RECORD_MAX_WIDTH));
         let mut app = Self {
             gl,
             gl_error,
@@ -165,23 +268,83 @@ impl SoccerApp {
             sim,
             screen: ScreenState::Title,
             cursor: 0,
-            setup_cfg: MatchConfig::default(),
+            setup_cfg,
             cup: None,
             in_cup_match: false,
             penalty_mode: false,
             accum: 0.0,
-            show_stats,
+            show_stats: run.show_stats,
             fps_started: Instant::now(),
             fps_frames: 0,
             fps: 60.0,
             seed: 20020630,
             auto_mode: false,
             auto_restart_timer: 0.0,
+            recorder: None,
+            rec_fps: rec_features.0,
+            rec_max_width: rec_features.1,
+            record_deadline: None,
+            exit_after_record: false,
+            quit_after_match: run.quit_after_match,
         };
-        if auto_start {
+        // 先启动录像再开自动比赛，保证开场哨也在视频里
+        if let Some(opts) = run.record {
+            app.start_recording(opts, run.record_seconds);
+        } else if let Some(secs) = run.record_seconds {
+            // 只给了 --record-seconds 没给 --record：按默认路径自动录（方便一键拍短片）
+            let mut opts = RecordOptions::new(record::default_record_path());
+            opts.fps = app.rec_fps;
+            opts.max_width = app.rec_max_width;
+            app.start_recording(opts, Some(secs));
+        }
+        if run.auto_start {
             app.launch_auto_match();
         }
         app
+    }
+
+    /// 开始本地录像（MJPEG AVI）。`seconds` 给出时到点自动停录并退出。
+    fn start_recording(&mut self, opts: RecordOptions, seconds: Option<f32>) {
+        let shown = opts.path.display().to_string();
+        let (fps, width) = (opts.fps, opts.max_width);
+        match Recorder::start(opts) {
+            Ok(rec) => {
+                let width_note = if width == 0 {
+                    "原生分辨率".to_string()
+                } else {
+                    format!("最大宽 {width}px")
+                };
+                eprintln!("[soccer] 开始录像 → {shown}（{fps} fps，{width_note}）");
+                self.recorder = Some(rec);
+                self.record_deadline = seconds.map(|s| Instant::now() + Duration::from_secs_f32(s.max(0.1)));
+                self.exit_after_record = false;
+            }
+            Err(e) => {
+                eprintln!("[soccer] 录像启动失败: {e}");
+                self.record_deadline = None;
+            }
+        }
+    }
+
+    /// 停止录像并等待编码线程写完 AVI 索引（幂等）。
+    fn stop_recording(&mut self) {
+        self.record_deadline = None;
+        if let Some(mut rec) = self.recorder.take() {
+            if let Some(sum) = rec.stop() {
+                eprintln!("[soccer] 录像已保存: {}", sum.human());
+            }
+        }
+    }
+
+    fn toggle_recording(&mut self) {
+        if self.recorder.is_some() {
+            self.stop_recording();
+        } else {
+            let mut opts = RecordOptions::new(record::default_record_path());
+            opts.fps = self.rec_fps;
+            opts.max_width = self.rec_max_width;
+            self.start_recording(opts, None);
+        }
     }
 
     /// 启动一场 CPU vs CPU 自动比赛（沿用友谊赛设置里的球队、阵型、难度、时段）。
@@ -493,6 +656,11 @@ impl SoccerApp {
 }
 
 impl eframe::App for SoccerApp {
+    /// 窗口关闭 / `--record-seconds` 到点 / `--quit-after-match` 退出时都要收尾录像（写 AVI 索引）。
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_recording();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let raw_dt = ctx.input(|i| i.stable_dt.clamp(0.001, 0.05));
@@ -507,6 +675,17 @@ impl eframe::App for SoccerApp {
         let inp = self.input.poll(&ctx, raw_dt);
         if inp.toggle_stats {
             self.show_stats = !self.show_stats;
+        }
+        // F9：开始/停止本地录像
+        if inp.toggle_record {
+            self.toggle_recording();
+        }
+        // --record-seconds 到点：停录收尾后关闭窗口
+        if let Some(dl) = self.record_deadline {
+            if Instant::now() >= dl {
+                self.stop_recording();
+                self.exit_after_record = true;
+            }
         }
 
         if self.screen == ScreenState::InMatch {
@@ -527,10 +706,15 @@ impl eframe::App for SoccerApp {
                 }
                 self.audio.set_excitement(self.sim.crowd_excitement);
 
-                // 自动比赛（CPU vs CPU）：终场统计停留 8 秒后自动开下一场（× / Start 立即开始）
+                // 自动比赛（CPU vs CPU）：终场统计停留 8 秒后自动开下一场（× / Start 立即开始）；
+                // --quit-after-match 时改为统计停留 4 秒后退出，专供录完整场视频。
                 if self.auto_mode && self.sim.phase == MatchPhase::FullTime {
                     self.auto_restart_timer += raw_dt;
-                    if (inp.pass.pressed || inp.start.pressed) || self.auto_restart_timer >= 8.0 {
+                    if self.quit_after_match {
+                        if self.auto_restart_timer >= 4.0 {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    } else if (inp.pass.pressed || inp.start.pressed) || self.auto_restart_timer >= 8.0 {
                         self.launch_auto_match();
                     }
                 } else {
@@ -643,7 +827,9 @@ impl eframe::App for SoccerApp {
             ScreenState::InMatch => {
                 hud::draw_match_hud(ui, full, &self.sim, vp, self.show_stats, self.fps);
                 if self.sim.phase == MatchPhase::FullTime {
-                    let hint = if self.auto_mode {
+                    let hint = if self.auto_mode && self.quit_after_match {
+                        "自动比赛 · 录像结束，即将退出"
+                    } else if self.auto_mode {
                         "自动比赛 · 下一场即将开始（× / Start 立即开始）"
                     } else {
                         "× / Start 继续"
@@ -659,6 +845,20 @@ impl eframe::App for SoccerApp {
                 hud::draw_match_stats(ui, full, &self.sim, "技术统计 MATCH STATS", "× / ○ / Enter 返回");
             }
         }
+
+        // 录像：先画右上角 REC 角标（会被录进画面），再在帧末请求整窗截图送给编码线程
+        if let Some(rec) = &self.recorder {
+            let elapsed = rec.elapsed().as_secs_f32();
+            let frames = rec.requested_frames();
+            hud::draw_rec_indicator(ui, full, elapsed, frames, self.show_stats);
+        }
+        if let Some(rec) = &mut self.recorder {
+            rec.poll(&ctx);
+        }
+        if self.exit_after_record {
+            self.exit_after_record = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 
@@ -667,6 +867,9 @@ fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
     cfg.ai_home = cli.demo || cli.auto_play;
     cfg.auto_play = cli.auto_play;
     cfg.difficulty = Difficulty::Professional;
+    if let Some(m) = cli.match_mins {
+        cfg.match_mins_real = m;
+    }
     let mut seed = 20020630u32;
     let mut sim = MatchSim::new(cfg, seed);
     let empty = FrameInput::default();
@@ -839,6 +1042,10 @@ fn main() {
         }
     };
     if let Some(frames) = cli.headless {
+        if cli.record.is_some() {
+            eprintln!("[soccer] --record 需要图形界面渲染，不能与 --headless 同用");
+            std::process::exit(2);
+        }
         if let Err(e) = run_headless(&cli, frames) {
             eprintln!("[soccer] headless 错误: {e}");
             std::process::exit(1);
@@ -882,14 +1089,26 @@ fn main() {
     };
 
     let font_cli = cli.font.clone();
-    let show_stats = cli.stats;
-    let auto_cli = cli.auto_play;
+    let record_opts = cli.record.as_ref().map(|p| RecordOptions {
+        path: p.clone(),
+        fps: cli.record_fps.unwrap_or(DEFAULT_RECORD_FPS),
+        max_width: cli.record_width.unwrap_or(DEFAULT_RECORD_MAX_WIDTH),
+        quality: RECORD_JPEG_QUALITY,
+    });
+    let run = RunOptions {
+        show_stats: cli.stats,
+        auto_start: cli.auto_play,
+        record: record_opts,
+        record_seconds: cli.record_seconds,
+        quit_after_match: cli.quit_after_match,
+        match_mins: cli.match_mins,
+    };
     if let Err(e) = eframe::run_native(
         "实况足球 3D",
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx, font_cli.as_deref());
-            Ok(Box::new(SoccerApp::new(cc, show_stats, auto_cli)))
+            Ok(Box::new(SoccerApp::new(cc, run)))
         }),
     ) {
         eprintln!("[soccer] 启动失败: {e}");

@@ -12,6 +12,7 @@
 //! - Backspace / V = Select（切换视角）
 //! - Esc / 鼠标右键 = 退出
 //! - F3       = 切换帧率 OSD
+//! - F9       = 开始/停止本地录像（MJPEG AVI，默认存 $HOME/kidbox_data/soccer/records/）
 
 use crate::math::Vec2;
 use eframe::egui::{self, Key};
@@ -46,6 +47,8 @@ pub struct FrameInput {
     pub select: BtnState,
     pub exit: bool,
     pub toggle_stats: bool,
+    /// F9：开始/停止本地录像（MJPEG AVI）
+    pub toggle_record: bool,
     /// 菜单防抖方向 (-1/0/+1, -1/0/+1)
     pub menu_dir: (i8, i8),
     pub gamepads: usize,
@@ -152,6 +155,7 @@ impl InputHub {
         let mut b_select = false;
         let mut exit = false;
         let mut toggle_stats = false;
+        let mut toggle_record = false;
 
         ctx.input(|i| {
             if i.key_down(Key::ArrowLeft) {
@@ -178,6 +182,7 @@ impl InputHub {
             b_select |= i.key_down(Key::Backspace) || i.key_down(Key::V);
             exit = i.key_pressed(Key::Escape) || i.pointer.secondary_clicked();
             toggle_stats = i.key_pressed(Key::F3);
+            toggle_record = i.key_pressed(Key::F9);
         });
 
         let mut gamepads = 0usize;
@@ -287,6 +292,7 @@ impl InputHub {
             select: self.select.update(b_select, dt, now),
             exit,
             toggle_stats,
+            toggle_record,
             menu_dir: (menu_x, menu_y),
             gamepads,
         }

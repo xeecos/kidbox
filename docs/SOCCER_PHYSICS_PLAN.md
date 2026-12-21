@@ -16,6 +16,7 @@
 > | 阶段 2/3 | ⏳ 未做（弹跳摩擦冲量、自转耦合滚动、门柱扫掠、脚步相位匹配、加速原型、对抗动量） |
 > | 自动比赛 CPU vs CPU | ✅ `MatchConfig::auto_play`（强制 `ai_home`、半场/加时自动推进、点球大战双方 AI 主罚）；标题菜单第 4 项 / `--auto` / `--headless N --auto`（连跑多场并打印完场统计与汇总）；2 个整场/点球测试 |
 > | 测试 | 51 → **59**（soccer 内：`main.rs` 53 + `physics.rs` 6），全绿；无头 40,000 帧自动验证约 1.2s（≈14,700 fps） |
+| 本地录像（附带） | ✅ `examples/soccer/src/record.rs`：F9 或 `--record` 整窗截图（含 HUD）→ 后台 JPEG → MJPEG AVI（`thumbnail` 缩放，30fps@960×540 实测 0 丢帧）；`--record-seconds` 短片、`--quit-after-match` 整场、`--match-mins` 缩短半场；测试总数 59 → **60**（新增 AVI 容器单测） |
 
 ---
 

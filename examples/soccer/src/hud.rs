@@ -835,3 +835,31 @@ fn draw_bottom_pill(ui: &mut egui::Ui, full: Rect, text: &str) {
     p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.2, Color32::from_rgba_unmultiplied(160, 195, 245, 90)), StrokeKind::Inside);
     p.galley(pos2(rect.center().x - sz.x * 0.5, rect.center().y - sz.y * 0.5), galley, Color32::WHITE);
 }
+
+/// 录像角标（右上角）：红点 + REC + 已录时长 + 已请求帧数。
+/// 由 `SoccerApp::ui` 在整帧绘制末尾调用，因此也会被录进视频里（便于确认录像状态）。
+pub fn draw_rec_indicator(ui: &mut egui::Ui, full: Rect, elapsed_secs: f32, frames: u32, show_stats: bool) {
+    let p = ui.painter();
+    let total = elapsed_secs.max(0.0);
+    let mins = (total / 60.0).floor() as u32;
+    let secs = total - mins as f32 * 60.0;
+    let text = format!("REC {mins:02}:{secs:04.1} · {frames} 帧");
+    let g = p.layout_no_wrap(text, FontId::proportional(14.0), Color32::from_rgb(255, 236, 236));
+    let gs = g.size();
+    let y = full.top() + if show_stats { 62.0 } else { 24.0 };
+    let w = gs.x + 46.0;
+    let rect = Rect::from_min_size(pos2(full.right() - 22.0 - w, y), vec2(w, 28.0));
+    p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgba_unmultiplied(38, 10, 12, 220));
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 96, 88, 200)),
+        StrokeKind::Inside,
+    );
+    p.circle_filled(pos2(rect.left() + 16.0, rect.center().y), 5.0, Color32::from_rgb(255, 70, 62));
+    p.galley(
+        pos2(rect.left() + 28.0, rect.center().y - gs.y * 0.5),
+        g,
+        Color32::WHITE,
+    );
+}

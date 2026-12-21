@@ -8,6 +8,7 @@ WE2002 风格原生 Rust 3D 11v11 实况足球，针对 RK3528（Mali-450 / Lima
 - **WE2002 操作手感**：蓄力短传/直塞/挑传/长传/边路传中、支持 **传球模式切换（半自动默认 / 自动 / 手动）** 与实时目标预览环、力量槽射门/搓射/吊射/头球、二过一、铲球犯规、红黄牌、点球、任意球人墙、角球、界外球、球门球、精确越位判定。
 - **3D 渲染与慢动作回放**：程序化 1024×1024 草坪与白线、双层观众看台、广告牌、四角泛光灯塔、22 名 **16 段多关节 3D FK 动态骨骼球员** 与裁判（含前倾冲刺、屈膝摆腿、屈肘摆臂、挥腿射门、贴地滑铲、飞身扑救）、波纹形变球网、300 帧慢动作进球回放、日/黄昏/夜光影切换、4 种转播视角。
 - **完整赛事模式**：友谊赛、8 强国际杯淘汰赛（含加时与点球）、点球大战、**自动比赛（CPU vs CPU）**。
+- **本地录像（`record.rs`）**：F9 随时开始/停止（或 `--record <path>` 启动即录），把 3D 比赛画面 + HUD + 角标逐帧截取、纯 Rust JPEG 编码封装为 MJPEG AVI 落盘（含 `idx1` 索引，VLC/ffmpeg 可直接播放）；独立编码线程 + 有界丢帧队列不卡游戏，右上角显示 `● REC 时长 · 帧数`。
 - **统一球体物理内核（`physics.rs`）**：`BallTuning` 集中全部系数；二次阻力 + **阻力危机 `C_d(v)`**（高速低阻、减速穿越临界区后阻力骤增）+ Magnus 旋转弧线 + 旋减 + 无旋高速球确定性侧向扰动（电梯球）+ 高速子步；传球/射门初速反推、落点预测与真实飞行**共用同一内核**，搓射会按旋转闭环瞄准；可切回旧参数做 A/B（`MatchConfig::legacy_ball_physics`）。
 - **程序化球场音效**：PipeWire（`pw-play`）44.1kHz 立体声动态球迷环境音 + 踢球/门柱/球网/哨声/欢呼/嘘声。
 
@@ -27,6 +28,7 @@ WE2002 风格原生 Rust 3D 11v11 实况足球，针对 RK3528（Mali-450 / Lima
 | `Enter` / `Start` | 暂停 / 跳过回放 |
 | `Backspace` / `V` / `Select` | 切换视角 |
 | `Esc` / 右键 / `F3` | 退出回 KidBox / 切换 FPS OSD |
+| `F9` | 开始 / 停止本地录像（MJPEG AVI，默认存 `~/kidbox_data/soccer/records/soccer_<时间戳>.avi`，可用 `KIDBOX_SOCCER_RECORD_DIR` 改目录） |
 
 ## 自动比赛（CPU vs CPU）与命令行
 
@@ -43,6 +45,25 @@ soccer --headless 40000 --auto
 ```
 
 说明：自动比赛沿用当前「友谊赛设置」里的球队、阵型、难度与时段；`--headless --auto` 默认 Professional 难度、4 分钟一场并让两队逐场轮换。需要对照旧球体物理时，可在代码里把 `MatchConfig::legacy_ball_physics` 置为 `true`（`BallTuning::legacy()` 与旧版逐位一致，`physics.rs` 有金样测试保证）。
+
+## 本地录像（MJPEG AVI）
+
+```bash
+# 录一段自动比赛短片：录满 20 秒自动停录并退出
+soccer --auto --match-mins 0.25 --record demo.avi --record-seconds 20
+
+# 录完整一场：--quit-after-match 在首次终场统计停留约 4 秒后退出（不自动开下一场），
+# --record-seconds 只是安全上限
+soccer --auto --match-mins 0.25 --record full_match.avi --quit-after-match --record-seconds 170
+
+# 可选参数：--record-fps <1-60>（默认 30）、--record-width <px|0>（默认 960，0=窗口原生分辨率）
+# 图形界面里也可随时按 F9 开始/停止，默认保存到 ~/kidbox_data/soccer/records/
+```
+
+- 编码：每帧经 egui/eframe 整窗截图（glow 后端读回帧缓冲，含 3D 场景、HUD、REC 角标）→ 后台线程 `image` 纯 Rust JPEG 编码（超宽画面先 `thumbnail` 快速等比缩放）→ 自写 RIFF AVI 1.0（单 `vids` 流、fourcc `MJPG`、`idx1` 索引）。
+- 不依赖 ffmpeg / C++ 库，桌面与 RK3528 通用；`--record` 必须走图形界面，`--headless` 不能录像。
+- 转 H.264 MP4（体积约缩小 10 倍）：`ffmpeg -i full_match.avi -c:v libx264 -crf 23 -preset veryfast -pix_fmt yuv420p full_match.mp4`。
+- 30 fps @ 960×540 在桌面实测 0 丢帧；编码跟不上时自动丢弃新帧并计入“丢 N 帧”，不会阻塞比赛。
 
 ## 构建与部署
 

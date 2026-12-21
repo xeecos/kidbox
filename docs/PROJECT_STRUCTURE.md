@@ -57,9 +57,9 @@ kidbox/
 │   │   └── games/                      # 测试镜像/自制程序（454 MB，已忽略）
 │   │       ├── game-pong.exe / hello-audio.exe / showcase-3d.exe
 │   │       └── we2002/{BIOS.BIN, we2002.bin, we2002.cue}
-│   └── soccer/                         # WE2002 风格 3D 足球（17,655 行，59 测试）
+│   └── soccer/                         # WE2002 风格 3D 足球（18,496 行，60 测试）
 │       ├── Cargo.toml / manifest.toml / icon.png / README.md
-│       ├── src/{main,sim,ai,renderer,teams,hud,input,audio,math,physics}.rs
+│       ├── src/{main,sim,ai,renderer,teams,hud,input,audio,math,physics,record}.rs
 │       └── bin/soccer                  # 构建产物（已忽略，7.1 MB）
 └── vendor/psoxide/             # 移植的 PSoXide 无头核心（194 MB，不在 workspace）
     ├── crates/{psx-hw, psx-iso, psx-trace}
@@ -73,11 +73,11 @@ kidbox/
 |---|---:|---:|---:|---|
 | `crates/kidbox-host` | 14 | 11,371 | 37 | `kidbox-host` 二进制 |
 | `crates/boxctl` | 4 | 1,633 | 6 | `boxctl` 二进制 |
-| `examples/soccer` | 10 | 17,655 | 59 | `soccer` |
+| `examples/soccer` | 11 | 18,496 | 60 | `soccer` |
 | `examples/ps1` | 4 (+前端) | 2,430 | 1 | `ps1` |
 | `examples/planet3d` | 1 | 1,316 | 0 | `planet3d` |
 | `examples/hello-py` | 1 | 47 | — | `main.py`（python3） |
-| **Rust 合计** | 33 | **34,405** | **103** | — |
+| **Rust 合计** | 34 | **35,246** | **104** | — |
 
 ---
 
@@ -202,20 +202,21 @@ icon = "icon.png"            # 可选
 
 **Cargo Runner 流程**（`examples/cargo-runner-config.toml`）：项目 `.cargo/config.toml` 配 `runner = "boxctl run-bin"` → `cargo run --release` 编出 aarch64 二进制 → `run-bin` 读取二进制路径与 `Cargo.toml` 元数据 → 内存生成合法 manifest + 打包 → `POST /api/deploy?auto_launch=true` → 连接 WS `/api/logs` 实时打印 → Ctrl+C 退出（可加 `--stop-on-exit`）；`--no-logs` 只部署；额外程序参数暂不支持（忽略并警告）。
 
-### 4.3 `examples/soccer`（WE2002 风格 3D 11v11，17,655 行）
+### 4.3 `examples/soccer`（WE2002 风格 3D 11v11，18,496 行）
 
 | 文件 | 行数 | 职责与要点 |
 |---|---:|---|
 | `sim.rs` | 5,698 | **核心**：球场常量、`MatchConfig`（含 `auto_play` / `legacy_ball_physics`）、`Player/Ball/MatchSim` 数据结构、`step()` 主循环、球物理调用 `physics.rs`、传球/射门/铲球/二过一、定位球、越位判定、点球大战、回放缓冲、相机、统计 |
 | `physics.rs` | 659 | **球体物理统一内核**：`BallTuning`（`legacy()` 旧手感 / `v2()` 默认）、`DragCrisis`、`drag_coeff`、`step_flight/ground_contact/roll_visual/step_ball_free`、`solve_shot_velocity`、`predict_landing`、`air_pass_vh_for`、`lofted_pass_velocity_for`、`ground_pass_v0_for`；**6 个单元测试**（含旧公式逐位金样、阻力危机、无旋扰动、旋转瞄准、落点预测、反推一致性） |
-| `main.rs` | 4,310 | `SoccerApp`（eframe 集成、固定步长 1/60s 累加器、glow 回调、输入→sim、音频派发、CPU vs CPU 自动比赛循环/自动重开）、CLI（`--auto/--headless/--demo/--shot/--font/--stats`）、无头多场自动验证与统计汇总、PPM 输出；含 **53 个单元测试** |
+| `record.rs` | 588 | **本地录像**：`Recorder` 按目标帧率 `Context::request_screenshot` 整窗截图（含 3D+HUD+REC 角标）→ 有界通道丢帧不阻塞 → 独立线程 `image` 纯 Rust JPEG 编码（`thumbnail` 快速等比缩放，>960px 才缩）→ 自写 RIFF AVI 1.0（`MJPG` 单视频流 + `idx1` 索引）；`RecordOptions/RecordSummary`、`default_record_path()`；1 个容器单测 |
+| `main.rs` | 4,529 | `SoccerApp`（eframe 集成、固定步长 1/60s 累加器、glow 回调、输入→sim、音频派发、CPU vs CPU 自动比赛循环/自动重开、录像控制与 F9/自动退出）、CLI（`--auto/--headless/--demo/--shot/--font/--stats/--record/--record-fps/--record-width/--record-seconds/--quit-after-match/--match-mins`）、无头多场自动验证与统计汇总、PPM 输出；含 **53 个单元测试** |
 | `renderer.rs` | 2,127 | OpenGL ES 2.0 渲染器：约 7 次 draw call、`u16` 索引、VAO/无 VAO 回退；程序化草坪 1024²、看台观众、广告牌、足球纹理；22 名多关节球员+裁判合并动态 VBO；球网波纹、软阴影、P1 指示环、瞄准轨迹、日/黄昏/夜光影 |
 | `ai.rs` | 1,789 | 现代战术 AI：动态紧凑阵型线（`TeamBlock`）、防守角色（Zone/Press/Cover/Screen/Mark/Intercept）、无球跑位（接应/斜插/包抄）、效用函数持球决策、避障盘带、任意球/界外球/门将逻辑 |
 | `teams.rs` | 1,057 | 16 支 WE2002 经典国家队/明星队数据（球员属性、肤色发色、球衣配色与花纹 `KitPattern`、`Condition` 状态箭头、6 大 `Formation`）、客场撞色处理 |
-| `hud.rs` | 837 | egui 2D 界面：标题页（7 项菜单，含「自动比赛 CPU vs CPU」）、友谊赛设置、国际杯选择/对阵图、操作说明、比赛 HUD、暂停、技术统计、点球大战 UI、`CupState` |
+| `hud.rs` | 865 | egui 2D 界面（含右上角录像 `REC` 角标）：标题页（7 项菜单，含「自动比赛 CPU vs CPU」）、友谊赛设置、国际杯选择/对阵图、操作说明、比赛 HUD、暂停、技术统计、点球大战 UI、`CupState` |
 | `math.rs` | 479 | 向量 `Vec2/Vec3`、`Quat`、列主序 `Mat4`、透视/`look_at`/`world_to_screen`、插值与角度工具、确定性 `Rng` |
 | `audio.rs` | 405 | 44.1kHz 立体声程序化合成：动态观众环境音 + 多声道音效（踢球/头球/门柱/入网/哨声/欢呼/嘘声），`pw-play --raw` 流式播放，无 `pw-play` 时静音降级 |
-| `input.rs` | 294 | 键盘 + gilrs → `FrameInput`/`BtnState`（held/pressed/released/hold_secs），按键映射 WE2002 风格（×○□△/L1/R1/L2/R2/Start/Select） |
+| `input.rs` | 300 | 键盘 + gilrs → `FrameInput`/`BtnState`（held/pressed/released/hold_secs），按键映射 WE2002 风格（×○□△/L1/R1/L2/R2/Start/Select）；`F3` 帧率 / `F9` 录像开关 |
 
 **模拟核心数据模型**（`sim.rs`）：
 
@@ -227,6 +228,7 @@ icon = "icon.png"            # 可选
 - `MatchSim` 聚合：双方球衣、22 名球员、球、裁判、比分/统计/进球、半场与时钟、定位球与蓄力状态、球网波纹、回放、点球大战、相机/观众兴奋度/音效队列、传球辅助与预输入队列、自由练习模式等。
 - `MatchConfig` 可配：难度、时段、相机模式、心态、传球模式（半自动/自动/手动）、练习项目、阵型等。
 - 比赛模式：友谊赛、8 队国际杯（小组/淘汰/加时/点球）、点球大战、自由练习（短传/直传/长传/射门等）、**自动比赛 CPU vs CPU**（双方 AI、半场/加时自动推进、点球双方 AI 主罚、终场 8 秒后自动开下一场；标题菜单第 4 项或 `--auto`，无头验证 `--headless N --auto` 可连跑多场并输出汇总）。
+- 本地录像（2026-12-21 起）：F9 或 `--record <path.avi>`；`--record-fps`（默认 30）、`--record-width`（默认 960）、`--record-seconds`（录满自动停并退出，拍短片）、`--quit-after-match`（自动比赛终场统计约 4s 后退出，拍整场）；`--record` 与 `--headless` 互斥；默认存 `~/kidbox_data/soccer/records/soccer_<时间戳>.avi`，`KIDBOX_SOCCER_RECORD_DIR` 可改目录；产物 MJPEG AVI（约 3.5MB/s @960×540），可用 ffmpeg 转 H.264 MP4。
 - 球体物理（2026-12-21 起）：`physics.rs` 统一内核替换了原先散落 4 处的飞行公式；`BallTuning::v2()` 默认启用阻力危机（20–27 m/s 带，0.0180/0.0140）、旋减 0.65、无旋扰动 0.55 m/s²、0.18m 子步；`MatchConfig::legacy_ball_physics = true` 可逐位回退旧版。
 
 ### 4.4 `examples/ps1`（PS1 模拟器前端，2,430 行；GPL-2.0-or-later）
@@ -304,7 +306,7 @@ boxctl stop --host 192.168.31.164:8765
 1. **GLES2 是硬约束**：所有 GL 代码（host/soccer/planet3d/ps1）不得依赖 GLES3/wgpu/Vulkan 特性；`egui` 仅启 `glow` feature。
 2. **渲染与逻辑分层**：soccer/ps1 均把重活放后台线程（soccer 为固定 1/60s 逻辑 + 渲染插值；ps1 为 emu/gpu/UI 三线程），UI 线程只做提交与 egui 绘制。
 3. **跨平台降级**：`wifi/bluetooth/audio/hotkey` 四个硬件模块在非 Linux 或工具缺失时给明确提示，不阻断桌面运行；测试可通过环境变量覆盖外部命令（`KIDBOX_WPCTL`、`KIDBOX_WPA_CLI`、`KIDBOX_BLUETOOTHCTL`、`KIDBOX_PW_PLAY` 等）。
-4. **测试布局**：主机侧单测贴近模块（`#[cfg(test)]` 在各自文件末尾）；soccer 现有 59 个测试（`main.rs` 53 个流程/手感测试 + `physics.rs` 6 个物理内核测试）；测试常用“假外部命令脚本 + 临时目录”验证。
+4. **测试布局**：主机侧单测贴近模块（`#[cfg(test)]` 在各自文件末尾）；soccer 现有 60 个测试（`main.rs` 53 个流程/手感测试 + `physics.rs` 6 个物理内核测试 + `record.rs` 1 个 AVI 容器测试）；测试常用“假外部命令脚本 + 临时目录”验证。
 5. **二进制产物不入库**：`examples/*/bin/` 与 `examples/ps1/games/` 已在 `.gitignore`；部署前需先交叉编译并手动拷贝产物。
 6. **许可证差异**：根 MIT，但 `examples/ps1` + `vendor/psoxide` 为 GPL-2.0-or-later，分发固件/整包时需注意合规。
 7. **待整理项**：根 `README.md` 仅有标题；`ballsim_tmp.py` 为未跟踪草稿（若还需用于长传调参，建议归档为 `tools/` 下脚本或删除）；`.workbuddy/`、`.ui-shots/` 为本地数据。
