@@ -3,6 +3,7 @@
 use crate::audio::Sfx;
 use crate::input::FrameInput;
 use crate::math::{angle_diff, lerp, lerp_angle, look_at, mat4_mul, perspective, wrap_angle, Mat4, Quat, Rng, Vec2, Vec3};
+use crate::physics::{self, BallTuning};
 use crate::teams::{resolve_away_kit, Condition, Formation, Kit, PlayerRole, TeamDef, TEAMS};
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, PI};
@@ -210,6 +211,10 @@ pub struct MatchConfig {
     pub ai_home: bool,
     pub penalty_shootout_only: bool,
     pub practice_mode: bool,
+    /// 自动比赛（CPU vs CPU）：双方 AI 自主比赛，半场/加时休息自动推进，用于演示与整机验证。
+    pub auto_play: bool,
+    /// 回退到重构前的球体物理参数（`BallTuning::legacy()`），用于 A/B 对比。
+    pub legacy_ball_physics: bool,
 }
 
 impl Default for MatchConfig {
@@ -229,6 +234,8 @@ impl Default for MatchConfig {
             ai_home: false,
             penalty_shootout_only: false,
             practice_mode: false,
+            auto_play: false,
+            legacy_ball_physics: false,
         }
     }
 }
@@ -525,6 +532,12 @@ pub struct Ball {
     pub in_goal: Option<usize>, // 进球方 (0/1)
     pub was_shot: bool,
     pub shot_team: usize,
+    /// 无旋球（电梯球）随机扰动：独立于 `MatchSim::rng` 的确定性种子
+    pub knuckle_seed: u32,
+    /// 距离下次更换扰动方向的时间（秒）
+    pub knuckle_timer: f32,
+    /// 当前无旋扰动加速度（m/s²，水平垂直于速度方向为主）
+    pub knuckle_accel: Vec3,
 }
 
 impl Default for Ball {
@@ -543,6 +556,9 @@ impl Default for Ball {
             in_goal: None,
             was_shot: false,
             shot_team: 0,
+            knuckle_seed: 0x5EED_2002,
+            knuckle_timer: 0.0,
+            knuckle_accel: Vec3::ZERO,
         }
     }
 }
@@ -804,10 +820,24 @@ pub struct MatchSim {
     /// 玩家手动切人后的自动切人冷却（秒），避免手动选择的光标被下一帧立刻抢回
     pub cursor_lock_timer: f32,
     l1_combo_used: bool,
+    /// 当前生效的球体物理参数（默认阶段 1 新模型，可由 `cfg.legacy_ball_physics` 切回旧版）
+    pub ball_tuning: BallTuning,
 }
 
 impl MatchSim {
     pub fn new(cfg: MatchConfig, seed: u32) -> Self {
+        let mut cfg = cfg;
+        if cfg.auto_play {
+            // 自动比赛：双方均由 AI 驱动，且不进入练习/点球专用入口
+            cfg.ai_home = true;
+            cfg.practice_mode = false;
+            cfg.penalty_shootout_only = false;
+        }
+        let ball_tuning = if cfg.legacy_ball_physics {
+            BallTuning::legacy()
+        } else {
+            BallTuning::v2()
+        };
         let mut rng = Rng::new(seed);
         let home_def = &TEAMS[cfg.home_team % TEAMS.len()];
         let away_def = &TEAMS[cfg.away_team % TEAMS.len()];
@@ -956,6 +986,7 @@ impl MatchSim {
             practice_long_passes: 0,
             cursor_lock_timer: 0.0,
             l1_combo_used: false,
+            ball_tuning,
         };
 
         if cfg.practice_mode {
@@ -1556,7 +1587,9 @@ impl MatchSim {
                 self.step_ball_physics(dt, true);
                 self.step_celebration(dt);
                 self.step_referee(dt);
-                if self.phase_timer <= 0.0 || (!self.title_demo && (input.pass.pressed || input.start.pressed)) {
+                if self.phase_timer <= 0.0
+                    || (!self.title_demo && !self.cfg.auto_play && (input.pass.pressed || input.start.pressed))
+                {
                     if self.replay_buf.len() > 60 && !self.title_demo {
                         self.phase = MatchPhase::Replay;
                         self.replay_active = true;
@@ -1570,7 +1603,7 @@ impl MatchSim {
             }
             MatchPhase::HalfTime => {
                 self.phase_timer -= dt;
-                if self.title_demo {
+                if self.title_demo || self.cfg.auto_play {
                     if self.phase_timer <= 0.0 {
                         self.advance_from_halftime();
                     }
@@ -1580,7 +1613,10 @@ impl MatchSim {
             }
             MatchPhase::ExtraTimeBreak => {
                 self.phase_timer -= dt;
-                if input.pass.pressed || input.start.pressed || self.title_demo && self.phase_timer <= 0.0 {
+                if input.pass.pressed
+                    || input.start.pressed
+                    || (self.title_demo || self.cfg.auto_play) && self.phase_timer <= 0.0
+                {
                     self.advance_from_et_break();
                 }
             }
@@ -3183,6 +3219,7 @@ impl MatchSim {
     }
 
     pub fn perform_pass(&mut self, passer: usize, input_dir: Vec2, power: f32, is_through: bool, lofted: bool) {
+        let tuning = self.ball_tuning;
         let team = self.players[passer].team;
         let is_human = team == 0 && !self.cfg.ai_home;
         let mode = if is_human { self.cfg.pass_mode } else { PassMode::Auto };
@@ -3260,13 +3297,13 @@ impl MatchSim {
                     // 水平初速，让球落在提前点附近（旧公式越远越飞过头）
                     let flight_t = ((d_ball / 17.0) + 0.42).clamp(0.62, 1.55);
                     let v_y = (0.5 * GRAVITY * flight_t).clamp(6.0, 11.0);
-                    let v_h = air_pass_vh_for((d_ball - 1.0).max(1.5), v_y);
+                    let v_h = physics::air_pass_vh_for((d_ball - 1.0).max(1.5), v_y, &tuning);
                     (a, v_h, v_y)
                 } else {
                     // 地滚直塞按真实空气+草皮阻尼反推初速：近距卸力不爆射、远距加大力度
                     // 送到提前点（旧 clamp(11.5, 27.5) 远距球只滚 27m，停在接球人身后）
                     let arrive_v = (2.8 + d_ball * 0.06 + power * 1.2).clamp(2.8, 6.2);
-                    let v0 = ground_pass_v0_for(d_ball.max(1.5), arrive_v).clamp(6.0, 56.0);
+                    let v0 = physics::ground_pass_v0_for(d_ball.max(1.5), arrive_v, &tuning).clamp(6.0, 56.0);
                     (a, v0, 0.30)
                 }
             } else {
@@ -3301,10 +3338,10 @@ impl MatchSim {
                 // 短传力度按「目标距离 + 期望到达速度」反推草皮/空气阻尼：近距离卸力柔和，
                 // 远距离提高初速仍能带速度送到脚下（不再被 26 m/s 旧上限卡死在 26m 内）。
                 let arrive_v = (5.0 + d_t * 0.075 + power * 2.5).clamp(5.0, 12.0);
-                ground_pass_v0_for(d_t.max(1.2), arrive_v).clamp(7.0, 48.0)
+                physics::ground_pass_v0_for(d_t.max(1.2), arrive_v, &tuning).clamp(7.0, 48.0)
             } else {
                 // 方向锥内无人（空当传球）：按蓄力想送出的距离把球滚到落点附近自然停住
-                ground_pass_v0_for((dist + 2.0).max(4.0), 1.2).clamp(7.0, 48.0)
+                physics::ground_pass_v0_for((dist + 2.0).max(4.0), 1.2, &tuning).clamp(7.0, 48.0)
             };
             let v_y = if lofted { 6.2 + power * 4.4 } else { 0.35 };
             (a, v0, v_y)
@@ -3334,6 +3371,7 @@ impl MatchSim {
     }
 
     pub fn perform_long_pass(&mut self, passer: usize, input_dir: Vec2, power: f32, lofted: bool) {
+        let tuning = self.ball_tuning;
         let team = self.players[passer].team;
         let is_human = team == 0 && !self.cfg.ai_home;
         let mode = if is_human { self.cfg.pass_mode } else { PassMode::Auto };
@@ -3374,7 +3412,7 @@ impl MatchSim {
         let desired_long = 18.0 + power * 36.0;
         let (speed, vy) = if lofted {
             let angle_deg = 32.0 + power * 5.0;
-            lofted_pass_velocity_for(desired_long, angle_deg)
+            physics::lofted_pass_velocity_for(desired_long, angle_deg, &tuning)
         } else {
             (25.5 + power * 13.5, 1.8 + power * 1.6)
         };
@@ -3404,17 +3442,19 @@ impl MatchSim {
         let overcharge = (power - 0.84).max(0.0) * 4.5; // >84% 蓄力容易踢飞
         let err_z = (1.0 - acc) * 1.8 + overcharge * 0.65;
         let target_z = aim_z + self.rng.range(-err_z, err_z);
+        // 目标高度按"门线处实际到达高度"标定（旧版无旋闭式解被空气阻力压低约 1m，
+        // 现求解器会精确抵达目标点，因此公式改为与旧版实际有效高度一致）：
+        // 中低蓄力贴地/半高球，高蓄力升向上角，过蓄力（>84%）继续抬高 + 横向误差 = 容易踢飞。
         let target_y = if chip {
-            2.45 + power * 1.15
+            (2.10 + power * 0.95).clamp(0.28, 4.4)
         } else if is_header {
-            0.35 + power * 1.45
+            (0.35 + power * 1.45).clamp(0.28, 4.4)
         } else {
-            (0.45 + power * 2.15 + overcharge * 1.5).clamp(0.28, 4.4)
+            (0.12 + power * 1.50 + overcharge * 0.55).clamp(0.28, 4.4)
         };
 
         let dx = gx - self.ball.pos.x;
         let dz = target_z - self.ball.pos.z;
-        let dist = (dx * dx + dz * dz).sqrt().max(1.0);
         let base_speed = if chip {
             18.5 + power * 9.5
         } else if is_header {
@@ -3424,17 +3464,23 @@ impl MatchSim {
         } else {
             (25.5 + power * 19.5) * (0.86 + pwr_stat * 0.30)
         };
-        let t = dist / base_speed;
-        let vy = (target_y - self.ball.pos.y + 0.5 * GRAVITY * t * t) / t.max(0.18);
         let spin_y = if finesse {
             -aim_z.signum() * (11.0 + power * 6.5)
         } else {
             self.rng.range(-2.2, 2.2)
         };
-        let vx = dx / dist * base_speed;
-        let vz = dz / dist * base_speed;
+        // 带旋/阻力危机的瞄准求解：初值仍为旧闭式弹道（保证力度手感不变），
+        // 再用真实积分内核迭代修正 3 轮，让搓射/普通射门的旋转真正被"算进去"
+        let target = Vec3::new(gx, target_y, target_z);
+        let vel = physics::solve_shot_velocity(
+            self.ball.pos,
+            target,
+            base_speed,
+            Vec3::new(0.0, spin_y, 0.0),
+            &self.ball_tuning,
+        );
 
-        self.kick_ball(shooter, Vec3::new(vx, vy.clamp(0.4, 15.5), vz), Vec3::new(0.0, spin_y, 0.0), true, !is_header && power > 0.35);
+        self.kick_ball(shooter, vel, Vec3::new(0.0, spin_y, 0.0), true, !is_header && power > 0.35);
         self.players[shooter].action = if is_header { PlayerAction::Jumping } else { PlayerAction::Kicking };
         self.players[shooter].action_timer = 0.38;
         self.players[shooter].facing = dz.atan2(dx);
@@ -3530,6 +3576,15 @@ impl MatchSim {
         self.ball.owner = None;
         self.ball.vel = vel;
         self.ball.spin = spin;
+        // 无旋球扰动状态随每次触球重置：种子只由上一颗种子与踢球者派生，不消耗主 RNG 流
+        self.ball.knuckle_seed = self
+            .ball
+            .knuckle_seed
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223)
+            ^ (kicker as u32).wrapping_mul(0x9E37_79B9);
+        self.ball.knuckle_timer = 0.0;
+        self.ball.knuckle_accel = Vec3::ZERO;
         self.ball.last_touch_team = team;
         self.ball.last_touch_player = Some(kicker);
         self.ball.was_shot = is_shot;
@@ -3557,42 +3612,24 @@ impl MatchSim {
 
     /// 轻量预测足球未来 2.2s 内的可拦截点与到达时间（用于高球落点与直塞提前量跑位）。
     pub fn predict_ball_intercept(&self, player_pos: Vec3, player_speed: f32) -> (Vec3, f32) {
-        let mut p = self.ball.pos;
-        let mut v = self.ball.vel;
+        let mut b = physics::free_ball_at(self.ball.pos, self.ball.vel, self.ball.spin);
         let step_dt = 0.06f32;
-        let mut best_p = p;
+        let mut best_p = b.pos;
         let mut best_t = 0.0f32;
         let mut best_gap = f32::MAX;
         let spd = player_speed.max(4.5);
+        // 预测不打开无旋扰动（确定性），但保留旋转/阻力危机/子步，让接应与门将预判"看得见弧线"
+        let mut tuning = self.ball_tuning;
+        tuning.knuckle_accel = 0.0;
 
         for k in 1..=64 {
             let t = k as f32 * step_dt;
-            let sp = v.len();
-            let drag = (-0.016 * sp * step_dt).max(-0.45);
-            v = v.add(v.scale(drag));
-            v.y -= GRAVITY * step_dt;
-            p = p.add(v.scale(step_dt));
-            if p.y < BALL_RADIUS {
-                p.y = BALL_RADIUS;
-                if v.y < -1.1 {
-                    v.y = -v.y * 0.58;
-                    v.x *= 0.90;
-                    v.z *= 0.90;
-                } else {
-                    v.y = 0.0;
-                    let fric = (-step_dt * 0.72).exp();
-                    v.x *= fric;
-                    v.z *= fric;
-                    let hs = v.xz_len();
-                    if hs > 0.01 {
-                        let decel = (hs - 0.45 * step_dt).max(0.0) / hs;
-                        v.x *= decel;
-                        v.z *= decel;
-                    }
-                }
-            }
-            p.x = p.x.clamp(-PITCH_HALF_X + 0.5, PITCH_HALF_X - 0.5);
-            p.z = p.z.clamp(-PITCH_HALF_Z + 0.5, PITCH_HALF_Z - 0.5);
+            physics::step_ball_free(&mut b, step_dt, &tuning);
+            let p = Vec3::new(
+                b.pos.x.clamp(-PITCH_HALF_X + 0.5, PITCH_HALF_X - 0.5),
+                b.pos.y,
+                b.pos.z.clamp(-PITCH_HALF_Z + 0.5, PITCH_HALF_Z - 0.5),
+            );
 
             if p.y <= 1.75 {
                 let d = player_pos.dist_xz(p);
@@ -4847,47 +4884,10 @@ impl MatchSim {
             return;
         }
 
-        // 重力 + 空气阻力 + 马格努斯香蕉球弧线力
-        let speed = self.ball.vel.len();
-        let drag = (-0.016 * speed * dt).max(-0.45);
-        self.ball.vel = self.ball.vel.add(self.ball.vel.scale(drag));
-        let magnus = self.ball.spin.cross(self.ball.vel).scale(0.032 * dt);
-        self.ball.vel = self.ball.vel.add(magnus);
-        self.ball.vel.y -= GRAVITY * dt;
-        self.ball.spin = self.ball.spin.scale((-dt * 0.72).exp());
-
+        // 自由球飞行/弹跳/滚动：统一走 physics.rs 内核（二次阻力 + 阻力危机 + Magnus +
+        // 旋减 + 无旋扰动 + 高速子步 + 草皮弹跳滚动），与传球/射门求解、落点预测同源。
         let prev_x = self.ball.pos.x;
-        self.ball.pos = self.ball.pos.add(self.ball.vel.scale(dt));
-
-        // 地面弹跳与草皮滚动摩擦
-        if self.ball.pos.y < BALL_RADIUS {
-            self.ball.pos.y = BALL_RADIUS;
-            if self.ball.vel.y < -1.1 {
-                self.ball.vel.y = -self.ball.vel.y * 0.58;
-                self.ball.vel.x *= 0.90;
-                self.ball.vel.z *= 0.90;
-            } else {
-                self.ball.vel.y = 0.0;
-                let fric = (-dt * 0.72).exp();
-                self.ball.vel.x *= fric;
-                self.ball.vel.z *= fric;
-                let hs = self.ball.vel.xz_len();
-                if hs > 0.01 {
-                    let decel = (hs - 0.45 * dt).max(0.0) / hs;
-                    self.ball.vel.x *= decel;
-                    self.ball.vel.z *= decel;
-                }
-            }
-        }
-
-        // 球体滚动旋转
-        let horiz = self.ball.vel.xz_len();
-        if horiz > 0.05 {
-            let axis = Vec3::new(self.ball.vel.z, 0.0, -self.ball.vel.x).normalize_or(Vec3::X);
-            self.ball.rot = Quat::axis_angle(axis, horiz * dt / BALL_RADIUS)
-                .mul(self.ball.rot)
-                .normalize();
-        }
+        physics::step_ball_free(&mut self.ball, dt, &self.ball_tuning);
 
         // 球门柱与横梁碰撞检测（两端球门）
         for side in [-1.0f32, 1.0f32] {
@@ -5617,128 +5617,6 @@ impl MatchSim {
 
 /// 3D 点到线段 [a, b] 的最近点。
 #[inline]
-/// 按给定出球仰角反推高球长传的初速，返回 (水平初速, 竖直初速)。
-/// 采用与 `step_ball_physics` 一致的逐帧空气阻力模型二分求解，使球在目标水平距离处落地。
-pub(crate) fn lofted_pass_velocity_for(dist: f32, angle_deg: f32) -> (f32, f32) {
-    let step = 1.0 / 60.0;
-    let th = angle_deg.to_radians();
-    let (sin_t, cos_t) = (th.sin(), th.cos());
-    let land_x = |v: f32| -> f32 {
-        let mut x = 0.0f32;
-        let mut y = BALL_RADIUS;
-        let mut vx = v * cos_t;
-        let mut vy = v * sin_t;
-        for _ in 0..480 {
-            let spd = (vx * vx + vy * vy).sqrt();
-            let drag = (-0.016 * spd * step).max(-0.45);
-            vx += vx * drag;
-            vy += vy * drag;
-            vy -= GRAVITY * step;
-            x += vx * step;
-            y += vy * step;
-            if y <= BALL_RADIUS && vy < 0.0 {
-                return x;
-            }
-        }
-        x
-    };
-    let (mut lo, mut hi) = (6.0f32, 64.0f32);
-    for _ in 0..20 {
-        let mid = 0.5 * (lo + hi);
-        if land_x(mid) >= dist {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    let v = 0.5 * (lo + hi);
-    (v * cos_t, v * sin_t)
-}
-
-/// 反推带空气阻力的高球水平初速：给定落点水平距离与竖直初速，二分求解使球在该距离附近落地。
-pub(crate) fn air_pass_vh_for(dist: f32, vy0: f32) -> f32 {
-    let step = 1.0 / 60.0;
-    let (mut lo, mut hi) = (4.0f32, 48.0f32);
-    for _ in 0..18 {
-        let mid = 0.5 * (lo + hi);
-        let mut x = 0.0f32;
-        let mut y = BALL_RADIUS;
-        let mut vx = mid;
-        let mut vy = vy0;
-        let mut land = None;
-        for _ in 0..360 {
-            let spd = (vx * vx + vy * vy).sqrt();
-            let drag = (-0.016 * spd * step).max(-0.45);
-            vx += vx * drag;
-            vy += vy * drag;
-            vy -= GRAVITY * step;
-            x += vx * step;
-            y += vy * step;
-            if y <= BALL_RADIUS && vy < 0.0 {
-                land = Some(x);
-                break;
-            }
-        }
-        if land.map_or(false, |lx| lx >= dist) {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    0.5 * (lo + hi)
-}
-
-/// 反推地滚短传初速：给定目标距离与期望到达球速，按与 `step_ball_physics`
-/// 一致的空气阻尼 + 草皮滚阻模型二分求解，使短传近距离柔和、远距离仍带速度到位。
-pub(crate) fn ground_pass_v0_for(dist: f32, arrive_v: f32) -> f32 {
-    let step = 1.0 / 60.0;
-    let (mut lo, mut hi) = (1.0f32, 64.0f32);
-    for _ in 0..18 {
-        let mid = 0.5 * (lo + hi);
-        let mut x = 0.0f32;
-        let mut y = BALL_RADIUS;
-        let mut vx = mid;
-        let mut vy = 0.35f32;
-        let mut ok = false;
-        for _ in 0..480 {
-            let spd = (vx * vx + vy * vy).sqrt();
-            let drag = (-0.016 * spd * step).max(-0.45);
-            vx += vx * drag;
-            vy += vy * drag;
-            vy -= GRAVITY * step;
-            x += vx * step;
-            y += vy * step;
-            if y < BALL_RADIUS {
-                y = BALL_RADIUS;
-                if vy < -1.1 {
-                    vy = -vy * 0.58;
-                    vx *= 0.90;
-                } else {
-                    vy = 0.0;
-                    vx *= (-step * 0.72).exp();
-                    let hs = vx.abs();
-                    if hs > 0.01 {
-                        vx *= (hs - 0.45 * step).max(0.0) / hs;
-                    }
-                }
-            }
-            if x >= dist {
-                ok = vx.abs() >= arrive_v;
-                break;
-            }
-            if vx.abs() < 0.03 {
-                break;
-            }
-        }
-        if ok {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    0.5 * (lo + hi)
-}
-
 fn closest_point_on_segment_3d(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     let ab = b.sub(a);
     let len2 = ab.dot(ab);

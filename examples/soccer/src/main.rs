@@ -9,6 +9,7 @@ mod audio;
 mod hud;
 mod input;
 mod math;
+mod physics;
 mod renderer;
 mod sim;
 mod teams;
@@ -34,6 +35,8 @@ struct Cli {
     font: Option<PathBuf>,
     headless: Option<u32>,
     demo: bool,
+    /// 自动比赛（CPU vs CPU）：图形界面直接开赛；与 --headless 搭配做整场系统验证
+    auto_play: bool,
     shot: Option<PathBuf>,
     stats: bool,
 }
@@ -53,10 +56,11 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.headless = Some(n);
             }
             "--demo" => cli.demo = true,
+            "--auto" | "--autoplay" => cli.auto_play = true,
             "--stats" => cli.stats = true,
             "--shot" => cli.shot = Some(PathBuf::from(args.next().ok_or("--shot 需要路径")?)),
             "-h" | "--help" => {
-                println!("KidBox 实况足球 3D\n用法: soccer [--font <字体>] [--stats] [--headless <帧数> --demo --shot <输出.ppm>]");
+                println!("KidBox 实况足球 3D\n用法: soccer [--font <字体>] [--stats] [--auto] [--headless <帧数> --demo --shot <输出.ppm>]");
                 std::process::exit(0);
             }
             other => return Err(format!("未知参数: {other}")),
@@ -127,10 +131,13 @@ struct SoccerApp {
     fps_frames: u32,
     fps: f32,
     seed: u32,
+    /// 是否处于 CPU vs CPU 自动比赛模式（终场后自动开下一场）
+    auto_mode: bool,
+    auto_restart_timer: f32,
 }
 
 impl SoccerApp {
-    fn new(cc: &eframe::CreationContext<'_>, show_stats: bool) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, show_stats: bool, auto_start: bool) -> Self {
         let mut gl = None;
         let mut gl_error = None;
         match cc.gl.as_ref() {
@@ -150,7 +157,7 @@ impl SoccerApp {
         demo_cfg.time_of_day = TimeOfDay::Night;
         let mut sim = MatchSim::new(demo_cfg, 200206);
         sim.title_demo = true;
-        Self {
+        let mut app = Self {
             gl,
             gl_error,
             input: InputHub::new(),
@@ -168,7 +175,35 @@ impl SoccerApp {
             fps_frames: 0,
             fps: 60.0,
             seed: 20020630,
+            auto_mode: false,
+            auto_restart_timer: 0.0,
+        };
+        if auto_start {
+            app.launch_auto_match();
         }
+        app
+    }
+
+    /// 启动一场 CPU vs CPU 自动比赛（沿用友谊赛设置里的球队、阵型、难度、时段）。
+    fn launch_auto_match(&mut self) {
+        let cfg = self.setup_cfg;
+        self.launch_auto_with(cfg);
+    }
+
+    fn launch_auto_with(&mut self, mut cfg: MatchConfig) {
+        cfg.ai_home = true;
+        cfg.auto_play = true;
+        cfg.practice_mode = false;
+        cfg.penalty_shootout_only = false;
+        let seed = self.next_seed();
+        self.sim = MatchSim::new(cfg, seed);
+        self.sim.title_demo = false;
+        self.screen = ScreenState::InMatch;
+        self.cursor = 0;
+        self.in_cup_match = false;
+        self.auto_mode = true;
+        self.auto_restart_timer = 0.0;
+        self.audio.play(Sfx::WhistleShort);
     }
 
     fn next_seed(&mut self) -> u32 {
@@ -187,9 +222,15 @@ impl SoccerApp {
         self.screen = ScreenState::Title;
         self.cursor = 0;
         self.in_cup_match = false;
+        self.auto_mode = false;
+        self.auto_restart_timer = 0.0;
     }
 
     fn launch_match(&mut self, mut cfg: MatchConfig) {
+        if cfg.auto_play {
+            self.launch_auto_with(cfg);
+            return;
+        }
         cfg.ai_home = false;
         cfg.practice_mode = false;
         let seed = self.next_seed();
@@ -197,6 +238,8 @@ impl SoccerApp {
         self.sim.title_demo = false;
         self.screen = ScreenState::InMatch;
         self.cursor = 0;
+        self.auto_mode = false;
+        self.auto_restart_timer = 0.0;
         self.audio.play(Sfx::WhistleShort);
     }
 
@@ -212,6 +255,8 @@ impl SoccerApp {
         self.in_cup_match = false;
         self.screen = ScreenState::InMatch;
         self.cursor = 0;
+        self.auto_mode = false;
+        self.auto_restart_timer = 0.0;
         self.audio.play(Sfx::MenuConfirm);
     }
 
@@ -223,7 +268,7 @@ impl SoccerApp {
         match self.screen {
             ScreenState::Title => {
                 if dy != 0 {
-                    self.cursor = (self.cursor as i32 + dy as i32).rem_euclid(6) as usize;
+                    self.cursor = (self.cursor as i32 + dy as i32).rem_euclid(7) as usize;
                     self.audio.play(Sfx::MenuMove);
                 }
                 if confirm {
@@ -245,8 +290,9 @@ impl SoccerApp {
                             self.screen = ScreenState::PenaltySetup;
                             self.cursor = 0;
                         }
-                        3 => self.launch_practice(),
-                        4 => self.screen = ScreenState::ControlsHelp,
+                        3 => self.launch_auto_match(),
+                        4 => self.launch_practice(),
+                        5 => self.screen = ScreenState::ControlsHelp,
                         _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                     }
                 }
@@ -481,8 +527,21 @@ impl eframe::App for SoccerApp {
                 }
                 self.audio.set_excitement(self.sim.crowd_excitement);
 
+                // 自动比赛（CPU vs CPU）：终场统计停留 8 秒后自动开下一场（× / Start 立即开始）
+                if self.auto_mode && self.sim.phase == MatchPhase::FullTime {
+                    self.auto_restart_timer += raw_dt;
+                    if (inp.pass.pressed || inp.start.pressed) || self.auto_restart_timer >= 8.0 {
+                        self.launch_auto_match();
+                    }
+                } else {
+                    self.auto_restart_timer = 0.0;
+                }
+
                 // 终场结算（若在国际杯中自动更新对阵表）
-                if self.sim.phase == MatchPhase::FullTime && (inp.pass.pressed || inp.start.pressed) {
+                if !self.auto_mode
+                    && self.sim.phase == MatchPhase::FullTime
+                    && (inp.pass.pressed || inp.start.pressed)
+                {
                     if self.in_cup_match {
                         let hs = self.sim.score[0];
                         let as_ = self.sim.score[1];
@@ -584,13 +643,12 @@ impl eframe::App for SoccerApp {
             ScreenState::InMatch => {
                 hud::draw_match_hud(ui, full, &self.sim, vp, self.show_stats, self.fps);
                 if self.sim.phase == MatchPhase::FullTime {
-                    hud::draw_match_stats(
-                        ui,
-                        full,
-                        &self.sim,
-                        "全场结束 FULL TIME",
-                        "× / Start 继续",
-                    );
+                    let hint = if self.auto_mode {
+                        "自动比赛 · 下一场即将开始（× / Start 立即开始）"
+                    } else {
+                        "× / Start 继续"
+                    };
+                    hud::draw_match_stats(ui, full, &self.sim, "全场结束 FULL TIME", hint);
                 }
             }
             ScreenState::PauseOverlay => {
@@ -606,13 +664,21 @@ impl eframe::App for SoccerApp {
 
 fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
     let mut cfg = MatchConfig::default();
-    cfg.ai_home = cli.demo;
+    cfg.ai_home = cli.demo || cli.auto_play;
+    cfg.auto_play = cli.auto_play;
     cfg.difficulty = Difficulty::Professional;
-    let mut sim = MatchSim::new(cfg, 20020630);
+    let mut seed = 20020630u32;
+    let mut sim = MatchSim::new(cfg, seed);
     let empty = FrameInput::default();
     let t0 = Instant::now();
+    let mut done_frames = 0u32;
+    let mut played = 0u32;
+    let mut total_goals = 0u32;
+    let mut total_shots = 0u32;
+    let team_count = crate::teams::TEAMS.len();
     for _ in 0..frames {
         sim.step(FIXED_DT, &empty);
+        done_frames += 1;
         if !sim.ball.pos.is_finite() || !sim.ball.vel.is_finite() {
             return Err("球物理出现 NaN/Inf".to_string());
         }
@@ -620,6 +686,46 @@ fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
             if !p.pos.is_finite() || !p.vel.is_finite() {
                 return Err(format!("球员 {} 位置/速度出现 NaN/Inf", p.name));
             }
+        }
+        // 自动比赛验证：终场即结算并自动开下一场（换对手、换种子），把整套规则/物理/AI 连跑多场
+        if cli.auto_play && sim.phase == MatchPhase::FullTime {
+            played += 1;
+            total_goals += sim.score[0] + sim.score[1];
+            total_shots += sim.stats[0].shots + sim.stats[1].shots;
+            let (hp, ap) = sim.possession_pct();
+            println!(
+                "[soccer] 自动比赛 #{played} 完场（累计 {done_frames} 帧）: {} {}-{} {} | 射门 {}-{}（射正 {}-{}）| 传球 {}-{} | 铲球 {}-{} | 犯规 {}-{} | 角球 {}-{} | 越位 {}-{} | 黄牌 {}-{} | 控球 {hp}%/{ap}% | 胜者 {:?}",
+                sim.home_def().name_zh,
+                sim.score[0],
+                sim.score[1],
+                sim.away_def().name_zh,
+                sim.stats[0].shots,
+                sim.stats[1].shots,
+                sim.stats[0].shots_on_target,
+                sim.stats[1].shots_on_target,
+                sim.stats[0].passes,
+                sim.stats[1].passes,
+                sim.stats[0].tackles,
+                sim.stats[1].tackles,
+                sim.stats[0].fouls,
+                sim.stats[1].fouls,
+                sim.stats[0].corners,
+                sim.stats[1].corners,
+                sim.stats[0].offsides,
+                sim.stats[1].offsides,
+                sim.stats[0].yellow_cards,
+                sim.stats[1].yellow_cards,
+                sim.winner,
+            );
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_903_223);
+            cfg.home_team = (played as usize * 3 + 1) % team_count;
+            cfg.away_team = (played as usize * 5 + 2) % team_count;
+            if cfg.home_team == cfg.away_team {
+                cfg.away_team = (cfg.away_team + 1) % team_count;
+            }
+            cfg.home_formation = crate::teams::TEAMS[cfg.home_team].default_formation;
+            cfg.away_formation = crate::teams::TEAMS[cfg.away_team].default_formation;
+            sim = MatchSim::new(cfg, seed);
         }
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -634,6 +740,41 @@ fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
         sim.stats[1].passes,
         sim.formatted_clock()
     );
+    if cli.auto_play {
+        let (hp, ap) = sim.possession_pct();
+        println!(
+            "[soccer] 自动比赛进行中: {} vs {} @ {:?} 半场 {} | 控球 {hp}%/{ap}% | 射正 {}-{} | 传球 {}-{} | 铲球 {}-{} | 犯规 {}-{} | 角球 {}-{} | 越位 {}-{} | 黄牌 {}-{}",
+            sim.home_def().name_zh,
+            sim.away_def().name_zh,
+            sim.phase,
+            sim.half,
+            sim.stats[0].shots_on_target,
+            sim.stats[1].shots_on_target,
+            sim.stats[0].passes_completed,
+            sim.stats[1].passes_completed,
+            sim.stats[0].tackles,
+            sim.stats[1].tackles,
+            sim.stats[0].fouls,
+            sim.stats[1].fouls,
+            sim.stats[0].corners,
+            sim.stats[1].corners,
+            sim.stats[0].offsides,
+            sim.stats[1].offsides,
+            sim.stats[0].yellow_cards,
+            sim.stats[1].yellow_cards,
+        );
+        if played > 0 {
+            println!(
+                "[soccer] 自动比赛汇总: {played} 场完场，共 {total_goals} 球，场均 {:.1} 球 / {:.1} 次射门",
+                total_goals as f64 / played as f64,
+                total_shots as f64 / played as f64
+            );
+        }
+        println!(
+            "[soccer] 球体物理: {}",
+            if sim.cfg.legacy_ball_physics { "legacy" } else { "v2（阻力危机 + 子步 + 无旋扰动）" }
+        );
+    }
 
     if let Some(shot_path) = &cli.shot {
         write_tactical_ppm(shot_path, &sim).map_err(|e| format!("写出 PPM 失败: {e}"))?;
@@ -742,12 +883,13 @@ fn main() {
 
     let font_cli = cli.font.clone();
     let show_stats = cli.stats;
+    let auto_cli = cli.auto_play;
     if let Err(e) = eframe::run_native(
         "实况足球 3D",
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx, font_cli.as_deref());
-            Ok(Box::new(SoccerApp::new(cc, show_stats)))
+            Ok(Box::new(SoccerApp::new(cc, show_stats, auto_cli)))
         }),
     ) {
         eprintln!("[soccer] 启动失败: {e}");
@@ -3693,13 +3835,12 @@ mod tests {
             let mut apex = 0.0f32;
             let mut land_x = None;
             for _ in 0..240 {
-                let prev_y = sim.ball.pos.y;
+                let prev_vy = sim.ball.vel.y;
                 sim.step_ball_physics(FIXED_DT, true);
                 apex = apex.max(sim.ball.pos.y);
-                if land_x.is_none()
-                    && prev_y > BALL_RADIUS + 0.01
-                    && sim.ball.pos.y <= BALL_RADIUS + 0.002
-                {
+                // 高速子步下落地发生在帧内子步里（帧末球已被反弹离地），
+                // 因此用"法向速度由负转正"识别首次触地。
+                if land_x.is_none() && prev_vy < -1.0 && sim.ball.vel.y > 0.0 {
                     land_x = Some(sim.ball.pos.x);
                 }
             }
@@ -4069,4 +4210,101 @@ mod tests {
         let mid_goals = run(0.78, 28.0, 0.0, 0.88, 16) + run(0.78, 28.0, 0.0, 0.88, 16);
         assert_eq!(mid_goals, 0, "中路远射应被门将扑出，实际进 {mid_goals}/32");
     }
+    #[test]
+    fn cpu_vs_cpu_auto_match_runs_to_full_time_without_input() {
+        // 自动比赛模式：双方 AI 自主踢完整场，半场休息自动推进，不需要任何输入。
+        let mut cfg = MatchConfig::default();
+        cfg.auto_play = true;
+        cfg.difficulty = Difficulty::Professional;
+        cfg.match_mins_real = 1.0; // 每半场最低 30s 实时
+        cfg.extra_time_enabled = false;
+        cfg.penalties_enabled = false;
+        let mut sim = MatchSim::new(cfg, 8801);
+        assert!(sim.cfg.ai_home, "自动比赛应强制双方均由 AI 驱动");
+        let empty = FrameInput::default();
+        let mut seen_half_time = false;
+        let mut half2_seen = false;
+        let mut full_time_frame = None;
+        for f in 0..12000 {
+            sim.step(FIXED_DT, &empty);
+            if sim.phase == MatchPhase::HalfTime {
+                seen_half_time = true;
+            }
+            if sim.half == 2 && sim.phase == MatchPhase::Playing {
+                half2_seen = true;
+            }
+            if !sim.ball.pos.is_finite() || !sim.ball.vel.is_finite() {
+                panic!("自动比赛第 {f} 帧球物理出现 NaN/Inf");
+            }
+            for p in &sim.players {
+                if !p.pos.is_finite() {
+                    panic!("自动比赛第 {f} 帧球员 {} 位置非法", p.name);
+                }
+                assert!(p.pos.x.abs() < PITCH_HALF_X + 6.0, "球员 {} 跑出球场 x={}", p.name, p.pos.x);
+                assert!(p.pos.z.abs() < PITCH_HALF_Z + 6.0, "球员 {} 跑出球场 z={}", p.name, p.pos.z);
+            }
+            if sim.phase == MatchPhase::FullTime {
+                full_time_frame = Some(f);
+                break;
+            }
+        }
+        assert!(seen_half_time, "自动比赛应能踢到中场休息");
+        assert!(half2_seen, "中场休息应自动进入下半场（无需输入）");
+        assert!(full_time_frame.is_some(), "自动比赛应在 12000 帧内踢完全场");
+        // 统计与比分一致：每粒进球都记入比分与事件列表
+        let goals_home = sim.goals.iter().filter(|g| g.team == 0).count() as u32;
+        let goals_away = sim.goals.iter().filter(|g| g.team == 1).count() as u32;
+        assert_eq!(sim.score, [goals_home, goals_away], "比分应与进球事件一致");
+        assert_eq!(sim.winner, if sim.score[0] > sim.score[1] { Some(0) } else if sim.score[1] > sim.score[0] { Some(1) } else { None });
+        assert!(sim.stats[0].passes + sim.stats[1].passes > 10, "自动比赛应有正常的传球组织");
+        assert!(sim.stats[0].shots + sim.stats[1].shots > 0, "自动比赛应有射门");
+        let (hp, ap) = sim.possession_pct();
+        assert_eq!(hp + ap, 100, "控球率应合计 100%");
+        println!(
+            "自动比赛完整场: 帧{:?} 比分 {}-{} 射门 {}-{} 射正 {}-{} 传球 {}-{} 铲球 {}-{} 犯规 {}-{} 角球 {}-{}",
+            full_time_frame, sim.score[0], sim.score[1],
+            sim.stats[0].shots, sim.stats[1].shots, sim.stats[0].shots_on_target, sim.stats[1].shots_on_target,
+            sim.stats[0].passes, sim.stats[1].passes, sim.stats[0].tackles, sim.stats[1].tackles,
+            sim.stats[0].fouls, sim.stats[1].fouls, sim.stats[0].corners, sim.stats[1].corners
+        );
+    }
+
+    #[test]
+    fn cpu_vs_cpu_auto_play_runs_penalty_shootout_with_both_ai() {
+        // 自动比赛平局进入点球大战：双方均由 AI 主罚/扑救，能自动踢到分出胜负。
+        let mut cfg = MatchConfig::default();
+        cfg.auto_play = true;
+        cfg.match_mins_real = 1.0;
+        cfg.extra_time_enabled = false;
+        cfg.penalties_enabled = true;
+        let mut sim = MatchSim::new(cfg, 8802);
+        let empty = FrameInput::default();
+        // 先推进到下半场尾声，再制造平局让终场触发点球大战
+        for _ in 0..12000 {
+            sim.step(FIXED_DT, &empty);
+            if sim.half == 2 && sim.phase == MatchPhase::Playing && sim.match_clock_secs > 89.0 * 60.0 {
+                break;
+            }
+        }
+        sim.score = [2, 2];
+        sim.match_clock_secs = 90.0 * 60.0 + sim.stoppage_secs.max(120.0) - 0.01;
+        let mut reached_shootout = false;
+        let mut finished = false;
+        for _ in 0..30000 {
+            sim.step(FIXED_DT, &empty);
+            if sim.phase == MatchPhase::PenaltyShootout {
+                reached_shootout = true;
+            }
+            if reached_shootout && sim.phase == MatchPhase::FullTime {
+                finished = true;
+                break;
+            }
+        }
+        assert!(reached_shootout, "平局且开启点球时应自动进入点球大战");
+        assert!(finished, "CPU 点球大战应能自动踢完并结束比赛");
+        let so = sim.shootout.as_ref().expect("点球大战状态应保留");
+        assert!(so.home_results.len() + so.away_results.len() >= 5, "点球大战应至少有 5 次主罚");
+        assert!(sim.winner.is_some(), "点球大战结束后应产生胜者");
+    }
+
 }

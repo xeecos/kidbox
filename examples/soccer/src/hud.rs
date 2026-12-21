@@ -195,14 +195,15 @@ pub fn draw_title_screen(ui: &mut egui::Ui, full: Rect, cursor: usize) {
         ("友谊赛", "EXHIBITION MATCH"),
         ("国际杯 (8强锦标赛)", "INTERNATIONAL CUP"),
         ("点球大战", "PENALTY SHOOTOUT"),
+        ("自动比赛", "CPU vs CPU"),
         ("自由练习", "FREE TRAINING"),
         ("操作说明", "CONTROLS"),
         ("退出游戏", "EXIT"),
     ];
-    let start_y = full.center().y - 36.0;
+    let start_y = full.center().y - 70.0;
     for (i, (zh, en)) in items.iter().enumerate() {
         let sel = i == cursor;
-        let rect = Rect::from_center_size(pos2(full.center().x, start_y + i as f32 * 52.0), vec2(380.0, 44.0));
+        let rect = Rect::from_center_size(pos2(full.center().x, start_y + i as f32 * 48.0), vec2(380.0, 42.0));
         let bg = if sel {
             Color32::from_rgba_unmultiplied(24, 92, 200, 232)
         } else {
@@ -456,7 +457,10 @@ pub fn draw_match_hud(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, vp: Mat4, s
     let ac = sim.away_kit.primary;
 
     // 1) 3D 投影头顶游标（默认只显示倒三角，不显示球员姓名，保持画面干净）
-    if !sim.title_demo && matches!(sim.phase, MatchPhase::Playing | MatchPhase::KickOff | MatchPhase::FreeKick | MatchPhase::CornerKick | MatchPhase::ThrowIn) {
+    if !sim.title_demo
+        && !sim.cfg.ai_home
+        && matches!(sim.phase, MatchPhase::Playing | MatchPhase::KickOff | MatchPhase::FreeKick | MatchPhase::CornerKick | MatchPhase::ThrowIn)
+    {
         let ap = &sim.players[sim.active_home];
         if let Some((sx, sy, _)) = world_to_screen(vp, ap.pos.add(Vec3::new(0.0, 2.28, 0.0)), full.width(), full.height()) {
             let cx = full.left() + sx;
@@ -707,6 +711,25 @@ pub fn draw_match_hud(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, vp: Mat4, s
                 p.galley(pos2(qr.center().x - gs.x * 0.5, qr.center().y - gs.y * 0.5), g, Color32::WHITE);
             }
         }
+    }
+
+    // 4.5) 自动比赛徽标（CPU vs CPU）
+    if sim.cfg.auto_play {
+        let g = p.layout_no_wrap(
+            "CPU vs CPU · 自动比赛".to_string(),
+            FontId::proportional(14.0),
+            Color32::from_rgb(190, 240, 255),
+        );
+        let gs = g.size();
+        let badge = Rect::from_center_size(pos2(full.center().x, full.top() + 30.0), vec2(gs.x + 28.0, 28.0));
+        p.rect_filled(badge, CornerRadius::same(8), Color32::from_rgba_unmultiplied(10, 22, 44, 214));
+        p.rect_stroke(
+            badge,
+            CornerRadius::same(8),
+            Stroke::new(1.2, Color32::from_rgba_unmultiplied(120, 220, 255, 160)),
+            StrokeKind::Inside,
+        );
+        p.galley(pos2(badge.center().x - gs.x * 0.5, badge.center().y - gs.y * 0.5), g, Color32::WHITE);
     }
 
     // 5) 事件横幅（GOAL! / 越位 / 黄牌 / 点球 / REPLAY / 半场）
