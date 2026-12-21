@@ -57,7 +57,7 @@ kidbox/
 │   │   └── games/                      # 测试镜像/自制程序（454 MB，已忽略）
 │   │       ├── game-pong.exe / hello-audio.exe / showcase-3d.exe
 │   │       └── we2002/{BIOS.BIN, we2002.bin, we2002.cue}
-│   └── soccer/                         # WE2002 风格 3D 足球（21,057 行，91 测试）
+│   └── soccer/                         # WE2002 风格 3D 足球（21,227 行，94 测试）
 │       ├── Cargo.toml / manifest.toml / icon.png / README.md
 │       ├── src/{main,sim,ai,renderer,teams,hud,input,audio,math,physics,record}.rs
 │       └── bin/soccer                  # 构建产物（已忽略，7.1 MB）
@@ -73,11 +73,11 @@ kidbox/
 |---|---:|---:|---:|---|
 | `crates/kidbox-host` | 14 | 11,371 | 37 | `kidbox-host` 二进制 |
 | `crates/boxctl` | 4 | 1,633 | 6 | `boxctl` 二进制 |
-| `examples/soccer` | 11 | 21,057 | 91 | `soccer` |
+| `examples/soccer` | 11 | 21,227 | 94 | `soccer` |
 | `examples/ps1` | 4 (+前端) | 2,430 | 1 | `ps1` |
 | `examples/planet3d` | 1 | 1,316 | 0 | `planet3d` |
 | `examples/hello-py` | 1 | 47 | — | `main.py`（python3） |
-| **Rust 合计** | 34 | **37,807** | **135** | — |
+| **Rust 合计** | 34 | **37,977** | **138** | — |
 
 ---
 
@@ -202,14 +202,14 @@ icon = "icon.png"            # 可选
 
 **Cargo Runner 流程**（`examples/cargo-runner-config.toml`）：项目 `.cargo/config.toml` 配 `runner = "boxctl run-bin"` → `cargo run --release` 编出 aarch64 二进制 → `run-bin` 读取二进制路径与 `Cargo.toml` 元数据 → 内存生成合法 manifest + 打包 → `POST /api/deploy?auto_launch=true` → 连接 WS `/api/logs` 实时打印 → Ctrl+C 退出（可加 `--stop-on-exit`）；`--no-logs` 只部署；额外程序参数暂不支持（忽略并警告）。
 
-### 4.3 `examples/soccer`（WE2002 风格 3D 11v11，21,057 行）
+### 4.3 `examples/soccer`（WE2002 风格 3D 11v11，21,227 行）
 
 | 文件 | 行数 | 职责与要点 |
 |---|---:|---|
-| `sim.rs` | 6,238 | **核心**：球场常量、`MatchConfig`（含 `auto_play` / `legacy_ball_physics`）、`Player/Ball/MatchSim` 数据结构（`burst_index`/`mass_index`/`bump_cd`/`pass_lead_pos`）、`step()` 主循环、球物理调用 `physics.rs`、门柱/横梁扫掠碰撞 `swept_ball_vs_capsule`、**球门网连续扫掠碰撞 `sweep_goal_net`（侧网/顶网/后网，内外两侧拦截高速球防穿网）**、三档步态位移相位（ω=4.2+0.58v，走/慢跑/冲刺 FK 标定）、加速原型缩放、无球贴身冲量对抗、门将抱球判定/强制退区/等清场发球、**真实力量头球（≤19m/s）**、**红区过蓄力射高 + 射门散布（射术×距离×压迫×跑动→横向 ±0.8~2.8m/纵向误差；满红大概率越过横梁）**、**侵略性直塞（提前量 3.2+13p+前插速度、≥1.08m 侧向避脚、到点 4.8~9.5m/s、接球人前插≥70%）**、**直塞落点记忆 + `predict_ball_intercept_lead` 前插迎球**、**半自动传球最近队友兜底与自适应方向混合 `semi_auto_blend`**、传球/射门/铲球/二过一（挑射回旋/过蓄力上旋/长传回旋）、定位球、越位判定、点球大战、回放缓冲、相机、统计 |
+| `sim.rs` | 6,341 | **核心**：球场常量、`MatchConfig`（含 `auto_play` / `legacy_ball_physics`）、`Player/Ball/MatchSim` 数据结构（`burst_index`/`mass_index`/`bump_cd`/`pass_lead_pos`）、`step()` 主循环、球物理调用 `physics.rs`、门柱/横梁连续碰撞 `resolve_goal_frame`（皮肤层去穿透、贴柱只消法向不卡死、三胶囊按时间迭代、柱顶扰动滚落）、**球门网连续扫掠碰撞 `sweep_goal_net`（侧网/顶网/后网，内外两侧拦截高速球防穿网）**、三档步态位移相位（ω=4.2+0.58v，走/慢跑/冲刺 FK 标定）、加速原型缩放、无球贴身冲量对抗、门将抱球判定/强制退区/等清场发球、**真实力量头球（≤19m/s）**、**红区过蓄力射高 + 射门散布（射术×距离×压迫×跑动→横向 ±0.8~2.8m/纵向误差；满红大概率越过横梁）**、**侵略性直塞（提前量 3.2+13p+前插速度、≥1.08m 侧向避脚、到点 4.8~9.5m/s、接球人前插≥70%）**、**直塞落点记忆 + `predict_ball_intercept_lead` 前插迎球**、**半自动传球最近队友兜底与自适应方向混合 `semi_auto_blend`**、传球/射门/铲球/二过一（挑射回旋/过蓄力上旋/长传回旋）、定位球、越位判定、点球大战、回放缓冲、相机、统计 |
 | `physics.rs` | 794 | **球体物理统一内核**：`BallTuning`（`legacy()` 旧手感 / `v2()` 默认：阻力危机 + 无旋扰动 + 子步 + 自转耦合弹跳 `bounce_friction_mu=0.42` + 滚动锁定 `v=ω×r`）、`DragCrisis`、`drag_coeff`、`step_flight/ground_contact/roll_visual/step_ball_free`、`solve_shot_velocity`、`predict_landing`、`air_pass_vh_for`、`lofted_pass_velocity_for(spin)`、`ground_pass_v0_for`；**10 个单元测试**（旧公式逐位金样、阻力危机、无旋扰动、旋转瞄准、落点预测、反推一致性、弹跳摩擦耦合、回旋/上旋落地差异、滚动约束、带旋高球落点） |
 | `record.rs` | 653 | **本地录像**：`Recorder` 按目标帧率 `Context::request_screenshot` 整窗截图（含 3D+HUD+REC 角标，回调执行时才取共享发送端，`stop()` 先释放避免在途截图导致 join 死锁）→ 有界通道丢帧不阻塞 → 独立线程按采集时间戳补重复帧到固定 fps 时间线（慢机成片时长仍与真实时间一致）→ `image` 纯 Rust JPEG 编码（`thumbnail` 快速等比缩放，>960px 才缩）→ 自写 RIFF AVI 1.0（`MJPG` 单视频流 + `idx1` 索引）；`RecordOptions/RecordSummary`、`default_record_path()`；2 个单测（AVI 容器、在途截图停录不死锁） |
-| `main.rs` | 5,882 | `SoccerApp`（eframe 集成、固定步长 1/60s 累加器、glow 回调、输入→sim、音频派发、CPU vs CPU 自动比赛循环/自动重开、录像控制与 F9/自动退出）、CLI（`--auto/--headless/--demo/--shot/--font/--stats/--record/--record-fps/--record-width/--record-seconds/--quit-after-match/--match-mins/--seed/--difficulty/--window`）、无头多场自动验证与统计汇总、PPM 输出；含 **73 个单元测试**（含球门边网/顶网/后网内外两侧高速拦截、头球力量、红条满蓄力过横梁/正常力量在门框、射门散布/压迫增散布/射术区分、远处松球两侧必追、单追球者、直塞深处前插接球、半自动边走线兜底） |
+| `main.rs` | 5,949 | `SoccerApp`（eframe 集成、固定步长 1/60s 累加器、glow 回调、输入→sim、音频派发、CPU vs CPU 自动比赛循环/自动重开、录像控制与 F9/自动退出）、CLI（`--auto/--headless/--demo/--shot/--font/--stats/--record/--record-fps/--record-width/--record-seconds/--quit-after-match/--match-mins/--seed/--difficulty/--window`）、无头多场自动验证与统计汇总、PPM 输出；含 **76 个单元测试**（含球门边网/顶网/后网内外两侧高速拦截、头球力量、红条满蓄力过横梁/正常力量在门框、射门散布/压迫增散布/射术区分、远处松球两侧必追、单追球者、直塞深处前插接球、半自动边走线兜底） |
 | `renderer.rs` | 2,212 | OpenGL ES 2.0 渲染器：约 7 次 draw call、`u16` 索引、VAO/无 VAO 回退；程序化 2048² 草坪 + **解析 SDF 抗锯齿白线**（像素足迹覆盖率混合、mipmap/三线性过滤/可选各向异性过滤；`pitch_line_sdf` 含边线/中线/中圈/禁区/点球点/罚球弧/角球弧）、广告牌、足球纹理；22 名多关节球员动态 VBO（**已移除看台/雨棚/灯塔与裁判渲染**）；**三档步态 FK**（走路 swing 0.30/直立小摆臂→慢跑 0.64/屈肘→冲刺 1.12/大前倾高抬腿大摆臂 + 加速蹬地 drive 姿态，速度 smoothstep 混合）、球网波纹、软阴影、P1 指示环、瞄准轨迹、日/黄昏/夜光影；2 个单测（白线抗锯齿、走/慢跑/冲刺/加速姿态差异） |
 | `ai.rs` | 2,172 | 现代战术 AI（门将 `predict_ball_cross_x` 接入统一物理内核 + `gk_read_error` 读球误差旋钮 + 门将抱球期间强制退区/让位、跳过逼抢分工、玩家光标同样接管 + 反扎堆站位 `spread_off_ball_target`/协防 7.5m/封线≥6.5m/球边不重复盯防、前场每帧射门评估与回传抑制、直塞空间扩展(11m/3.8m, 加成0.70~0.90)与接球人向 `pass_lead_pos` 前插、长传加成与按距反推力量 + **每队唯一追球者 `select_loose_chaser`（松球无距离上限、无 Press/Intercept 叠加、射门飞行不追、玩家光标仅在自动追球范围内接管）** + 4 单测）：动态紧凑阵型线（`TeamBlock`）、防守角色（Zone/Press/Cover/Screen/Mark/Intercept）、无球跑位（接应/斜插/包抄）、效用函数持球决策、避障盘带、任意球/界外球/门将逻辑 |
 | `teams.rs` | 1,057 | 16 支 WE2002 经典国家队/明星队数据（球员属性、肤色发色、球衣配色与花纹 `KitPattern`、`Condition` 状态箭头、6 大 `Formation`）、客场撞色处理 |
@@ -306,7 +306,7 @@ boxctl stop --host 192.168.31.164:8765
 1. **GLES2 是硬约束**：所有 GL 代码（host/soccer/planet3d/ps1）不得依赖 GLES3/wgpu/Vulkan 特性；`egui` 仅启 `glow` feature。
 2. **渲染与逻辑分层**：soccer/ps1 均把重活放后台线程（soccer 为固定 1/60s 逻辑 + 渲染插值；ps1 为 emu/gpu/UI 三线程），UI 线程只做提交与 egui 绘制。
 3. **跨平台降级**：`wifi/bluetooth/audio/hotkey` 四个硬件模块在非 Linux 或工具缺失时给明确提示，不阻断桌面运行；测试可通过环境变量覆盖外部命令（`KIDBOX_WPCTL`、`KIDBOX_WPA_CLI`、`KIDBOX_BLUETOOTHCTL`、`KIDBOX_PW_PLAY` 等）。
-4. **测试布局**：主机侧单测贴近模块（`#[cfg(test)]` 在各自文件末尾）；soccer 现有 91 个测试（`main.rs` 73 个流程/手感/AI 测试 + `ai.rs` 4 个 AI/门将测试 + `physics.rs` 10 个物理内核测试 + `record.rs` 2 个录像测试 + `renderer.rs` 2 个渲染测试）；测试常用“假外部命令脚本 + 临时目录”验证。
+4. **测试布局**：主机侧单测贴近模块（`#[cfg(test)]` 在各自文件末尾）；soccer 现有 94 个测试（`main.rs` 76 个流程/手感/AI 测试 + `ai.rs` 4 个 AI/门将测试 + `physics.rs` 10 个物理内核测试 + `record.rs` 2 个录像测试 + `renderer.rs` 2 个渲染测试）；测试常用“假外部命令脚本 + 临时目录”验证。
 5. **二进制产物不入库**：`examples/*/bin/` 与 `examples/ps1/games/` 已在 `.gitignore`；部署前需先交叉编译并手动拷贝产物。
 6. **许可证差异**：根 MIT，但 `examples/ps1` + `vendor/psoxide` 为 GPL-2.0-or-later，分发固件/整包时需注意合规。
 7. **待整理项**：根 `README.md` 仅有标题；`ballsim_tmp.py` 为未跟踪草稿（若还需用于长传调参，建议归档为 `tools/` 下脚本或删除）；`.workbuddy/`、`.ui-shots/` 为本地数据。
