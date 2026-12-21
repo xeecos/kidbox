@@ -18,9 +18,9 @@ use image::{ExtendedColorType, RgbaImage};
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -113,6 +113,9 @@ struct RawFrame {
     width: usize,
     height: usize,
     rgba: Vec<u8>,
+    /// 采集时刻（相对录像开始的秒数）：编码线程据此把画面铺到固定帧率时间线上，
+    /// 慢机器渲染帧率低于目标视频帧率时补重复帧，保证成片时长与真实时间一致。
+    t: f64,
 }
 
 /// 录像控制器（挂在 `SoccerApp` 上）：按帧率请求截图，后台线程编码写盘。
@@ -121,8 +124,10 @@ pub struct Recorder {
     interval: Duration,
     next_due: Instant,
     started: Instant,
-    tx: Option<SyncSender<RawFrame>>,
-    pending: Arc<AtomicBool>,
+    /// 共享发送端：截图回调只在真正执行时短暂取用它；`stop()` 先把它置空，
+    /// 这样即使有一帧截图在途（回调闭包尚未执行），通道也会立即断开，
+    /// 编码线程能收尾写 `idx1`，不会出现 `stop()` join 与主线程互相等待的死锁。
+    tx: Arc<Mutex<Option<SyncSender<RawFrame>>>>,
     dropped: Arc<AtomicU32>,
     requested: u32,
     join: Option<JoinHandle<Result<RecordSummary, String>>>,
@@ -151,8 +156,7 @@ impl Recorder {
             interval: Duration::from_secs_f64(1.0 / opts.fps as f64),
             next_due: Instant::now(),
             started: Instant::now(),
-            tx: Some(tx),
-            pending: Arc::new(AtomicBool::new(false)),
+            tx: Arc::new(Mutex::new(Some(tx))),
             dropped: Arc::new(AtomicU32::new(0)),
             requested: 0,
             join: Some(join),
@@ -169,20 +173,22 @@ impl Recorder {
 
     /// 每帧末尾调用：到点就请求一次整窗截图（截图回调里把像素塞进发送队列）。
     ///
-    /// 只允许一个在途截图请求；若上一张还没回来（窗口最小化/后端延迟）则本帧跳过。
+    /// 不设“单张在途”闸门：egui/eframe 把截图命令排到下一帧绘制后统一回调，
+    /// 若等回调回来才发下一张，低帧率机器上会每两帧才能采一张（22fps 渲染只录到 11fps）。
+    /// 这里按目标间隔持续发请求；回调只在执行时才短暂持有通道发送端（见 `stop()`）。
     pub fn poll(&mut self, ctx: &egui::Context) {
-        let Some(tx) = self.tx.clone() else {
-            return;
-        };
-        let now = Instant::now();
-        if now < self.next_due || self.pending.load(Ordering::Relaxed) {
+        if self.tx.lock().map(|g| g.is_none()).unwrap_or(true) {
             return;
         }
-        self.pending.store(true, Ordering::Relaxed);
-        let pending = Arc::clone(&self.pending);
+        let now = Instant::now();
+        if now < self.next_due {
+            return;
+        }
         let dropped = Arc::clone(&self.dropped);
+        let tx = Arc::clone(&self.tx);
+        let started = self.started;
         ctx.request_screenshot(move |image: Arc<ColorImage>| {
-            pending.store(false, Ordering::Relaxed);
+            let t = started.elapsed().as_secs_f64();
             let width = image.width();
             let height = image.height();
             // Color32 就是 4 字节 [r,g,b,a]；截图不透明（alpha=255），整块 memcpy 即可，
@@ -196,13 +202,19 @@ impl Recorder {
                 width,
                 height,
                 rgba,
+                t,
             };
-            match tx.try_send(frame) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    dropped.fetch_add(1, Ordering::Relaxed);
+            // 回调执行时才取发送端：若此时录像已停止（发送端已置空）直接丢帧，
+            // 不持有任何长生命周期的 Sender 克隆。
+            let guard = tx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sender) = guard.as_ref() {
+                match sender.try_send(frame) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(TrySendError::Disconnected(_)) => {}
                 }
-                Err(TrySendError::Disconnected(_)) => {}
             }
         });
         self.requested = self.requested.saturating_add(1);
@@ -215,8 +227,12 @@ impl Recorder {
 
     /// 停止录像并等待编码线程写完 AVI 索引；返回摘要（无有效帧则返回 `None` 并清理空文件）。
     pub fn stop(&mut self) -> Option<RecordSummary> {
-        let tx = self.tx.take()?;
-        drop(tx);
+        // 先释放共享发送端：即便还有一帧截图在途，回调也不再持有 Sender 克隆，
+        // 通道立即断开，编码线程收尾写 idx1，join 不会卡住主线程。
+        {
+            let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
         let join = self.join.take()?;
         match join.join() {
             Ok(Ok(mut sum)) => {
@@ -250,6 +266,10 @@ fn record_worker(rx: Receiver<RawFrame>, opts: RecordOptions) -> Result<RecordSu
     let mut writer: Option<AviMjpegWriter> = None;
     let mut out_w = 0u32;
     let mut out_h = 0u32;
+    // 成片固定为 opts.fps 的时间线：第 N 帧覆盖 [N/fps, (N+1)/fps) 秒。
+    // 采集帧率低于目标 fps 时用重复帧补齐（单帧最多铺 1 秒，防长时间卡顿拖爆时长）；
+    // 采集快于目标 fps 时跳过多余的帧。
+    let mut first_t: Option<f64> = None;
 
     while let Ok(frame) = rx.recv() {
         if frame.width == 0 || frame.height == 0 {
@@ -286,8 +306,21 @@ fn record_worker(rx: Receiver<RawFrame>, opts: RecordOptions) -> Result<RecordSu
             out_h = h;
         }
         let wr = writer.as_mut().expect("writer initialized above");
-        wr.write_frame(&jpg)
-            .map_err(|e| format!("写入录像帧失败: {e}"))?;
+        let t0 = *first_t.get_or_insert(frame.t);
+        if frame.t < t0 {
+            continue;
+        }
+        let target = ((frame.t - t0) * opts.fps as f64).round() as u64 + 1;
+        let written = wr.frames as u64;
+        let need = target.saturating_sub(written).min(opts.fps as u64);
+        if need == 0 {
+            // 采集快于视频时间线：这一帧跳过，不写重复
+            continue;
+        }
+        for _ in 0..need {
+            wr.write_frame(&jpg)
+                .map_err(|e| format!("写入录像帧失败: {e}"))?;
+        }
     }
 
     let Some(mut wr) = writer else {
@@ -566,6 +599,7 @@ mod tests {
                 width: w,
                 height: h,
                 rgba,
+                t: i as f64 / 10.0,
             })
             .unwrap();
         }
@@ -582,6 +616,37 @@ mod tests {
         let opts2 = RecordOptions::new(&empty_path);
         assert!(record_worker(rx2, opts2).is_err());
         assert!(!empty_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_does_not_deadlock_with_screenshot_callback_still_in_flight() {
+        // 回归：截图请求在途时 stop()（--record-seconds 到点 / 关窗 on_exit）应能立即收尾写索引。
+        // 旧实现把 Sender 克隆进回调闭包，若该回调在窗口关闭时不再执行，join 会永久阻塞。
+        let dir = std::env::temp_dir().join(format!("kidbox_soccer_rec_inflight_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("inflight.avi");
+        let _ = std::fs::remove_file(&path);
+        let opts = RecordOptions {
+            path: path.clone(),
+            fps: 10,
+            max_width: 64,
+            quality: 70,
+        };
+        let mut rec = Recorder::start(opts).expect("启动录像");
+        // 模拟一帧在途截图：闭包已创建、持有共享句柄，但尚未执行
+        let in_flight = Arc::clone(&rec.tx);
+        let t0 = Instant::now();
+        let sum = rec.stop();
+        assert!(t0.elapsed().as_secs_f32() < 3.0, "stop() 不应被在途截图回调阻塞");
+        if let Some(sum) = sum {
+            // 无有效帧时 worker 报错并清理；若首帧尚未生成则 stop 返回 None
+            assert!(sum.frames == 0 || path.exists());
+        }
+        // 在途回调迟到执行：发送端已置空，安全丢弃
+        let guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.is_none(), "停止后共享发送端应已释放");
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

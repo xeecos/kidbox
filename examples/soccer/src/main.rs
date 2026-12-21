@@ -49,13 +49,24 @@ struct Cli {
     quit_after_match: bool,
     /// 覆盖自动比赛/友谊赛的半场时长参数（分钟，真实时间；最低按 30s/半场）
     match_mins: Option<f32>,
+    /// 指定首场比赛的模拟随机种子（可复现自动比赛/录像；后续场次仍按 LCG 递推）
+    seed: Option<u32>,
+    /// 覆盖 AI 难度（beginner / amateur / professional / top）
+    difficulty: Option<Difficulty>,
+    /// 桌面窗口内尺寸 `宽x高`（默认 1280x720；低配机器录制时可调小以提帧率）
+    window: Option<(u32, u32)>,
     shot: Option<PathBuf>,
     stats: bool,
 }
 
 fn parse_cli() -> Result<Cli, String> {
+    parse_cli_args(std::env::args().skip(1))
+}
+
+/// 解析命令行参数（独立成可注入迭代器的函数，便于单元测试 `--seed`/`--difficulty` 等解析）。
+fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
     let mut cli = Cli::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--font" => cli.font = Some(PathBuf::from(args.next().ok_or("--font 需要路径")?)),
@@ -115,11 +126,41 @@ fn parse_cli() -> Result<Cli, String> {
                 }
                 cli.match_mins = Some(v);
             }
+            "--seed" => {
+                let v: u32 = args
+                    .next()
+                    .ok_or("--seed 需要整数种子")?
+                    .parse()
+                    .map_err(|_| "--seed 种子无效（需 0–4294967295 整数）")?;
+                cli.seed = Some(v);
+            }
+            "--difficulty" => {
+                let raw = args.next().ok_or("--difficulty 需要难度名（beginner/amateur/professional/top）")?;
+                cli.difficulty = Some(match raw.to_ascii_lowercase().as_str() {
+                    "beginner" | "b" => Difficulty::Beginner,
+                    "amateur" | "a" => Difficulty::Amateur,
+                    "professional" | "pro" | "p" => Difficulty::Professional,
+                    "top" | "topplayer" | "t" => Difficulty::TopPlayer,
+                    other => return Err(format!("未知难度: {other}（可选 beginner/amateur/professional/top）")),
+                });
+            }
+            "--window" => {
+                let raw = args.next().ok_or("--window 需要 宽x高（如 960x540）")?;
+                let (w, h) = raw
+                    .split_once(['x', 'X'])
+                    .ok_or_else(|| format!("--window 格式应为 宽x高: {raw}"))?;
+                let w: u32 = w.parse().map_err(|_| format!("--window 宽度无效: {raw}"))?;
+                let h: u32 = h.parse().map_err(|_| format!("--window 高度无效: {raw}"))?;
+                if !(320..=4096).contains(&w) || !(180..=4096).contains(&h) {
+                    return Err(format!("--window 尺寸超出范围（320x180 ~ 4096x4096）: {raw}"));
+                }
+                cli.window = Some((w, h));
+            }
             "--stats" => cli.stats = true,
             "--shot" => cli.shot = Some(PathBuf::from(args.next().ok_or("--shot 需要路径")?)),
             "-h" | "--help" => {
                 println!(
-                    "KidBox 实况足球 3D\n用法:\n  soccer [--font <字体>] [--stats] [--auto] [--match-mins <分钟>]\n         [--record <输出.avi>] [--record-fps <1-60>] [--record-width <像素|0>] [--record-seconds <秒>] [--quit-after-match]\n  soccer --headless <帧数> [--demo|--auto] [--match-mins <分钟>] [--shot <输出.ppm>]\n\n说明:\n  --auto              CPU vs CPU 自动比赛（CPU 双方 AI，半场/加时自动推进，点球双方 AI 主罚）\n  --record <path>     本地录像（MJPEG AVI，含 3D 画面与 HUD；F9 可随时开始/停止）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
+                    "KidBox 实况足球 3D\n用法:\n  soccer [--font <字体>] [--stats] [--auto] [--match-mins <分钟>] [--seed <整数>]\n         [--record <输出.avi>] [--record-fps <1-60>] [--record-width <像素|0>] [--record-seconds <秒>] [--quit-after-match]\n  soccer --headless <帧数> [--demo|--auto] [--match-mins <分钟>] [--seed <整数>] [--shot <输出.ppm>]\n\n说明:\n  --auto              CPU vs CPU 自动比赛（CPU 双方 AI，半场/加时自动推进，点球双方 AI 主罚）\n  --seed <n>          指定首场比赛的模拟随机种子（复现同一场比赛/录像；后续场次按 LCG 递推）\n  --difficulty <d>    覆盖 AI 难度：beginner / amateur / professional / top（默认 amateur）\n  --window <WxH>      桌面窗口内尺寸（默认 1280x720；录屏低配机可调小提帧率）\n  --record <path>     本地录像（MJPEG AVI，含 3D 画面与 HUD；F9 可随时开始/停止）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
                 );
                 std::process::exit(0);
             }
@@ -205,6 +246,8 @@ struct SoccerApp {
     exit_after_record: bool,
     /// `--quit-after-match`：自动比赛首次终场统计停留数秒后退出
     quit_after_match: bool,
+    /// `--seed`：首场比赛使用的指定种子（用后清空，后续场次按 LCG 递推）
+    first_seed: Option<u32>,
 }
 
 /// 启动选项（由 CLI 归一化而来）。
@@ -215,6 +258,8 @@ struct RunOptions {
     record_seconds: Option<f32>,
     quit_after_match: bool,
     match_mins: Option<f32>,
+    seed: Option<u32>,
+    difficulty: Option<Difficulty>,
 }
 
 impl Default for RunOptions {
@@ -226,6 +271,8 @@ impl Default for RunOptions {
             record_seconds: None,
             quit_after_match: false,
             match_mins: None,
+            seed: None,
+            difficulty: None,
         }
     }
 }
@@ -254,6 +301,9 @@ impl SoccerApp {
         let mut setup_cfg = MatchConfig::default();
         if let Some(m) = run.match_mins {
             setup_cfg.match_mins_real = m;
+        }
+        if let Some(d) = run.difficulty {
+            setup_cfg.difficulty = d;
         }
         let rec_features = run
             .record
@@ -286,6 +336,7 @@ impl SoccerApp {
             record_deadline: None,
             exit_after_record: false,
             quit_after_match: run.quit_after_match,
+            first_seed: run.seed,
         };
         // 先启动录像再开自动比赛，保证开场哨也在视频里
         if let Some(opts) = run.record {
@@ -358,7 +409,10 @@ impl SoccerApp {
         cfg.auto_play = true;
         cfg.practice_mode = false;
         cfg.penalty_shootout_only = false;
-        let seed = self.next_seed();
+        let seed = match self.first_seed.take() {
+            Some(s) => s,
+            None => self.next_seed(),
+        };
         self.sim = MatchSim::new(cfg, seed);
         self.sim.title_demo = false;
         self.screen = ScreenState::InMatch;
@@ -866,11 +920,11 @@ fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
     let mut cfg = MatchConfig::default();
     cfg.ai_home = cli.demo || cli.auto_play;
     cfg.auto_play = cli.auto_play;
-    cfg.difficulty = Difficulty::Professional;
+    cfg.difficulty = cli.difficulty.unwrap_or(Difficulty::Professional);
     if let Some(m) = cli.match_mins {
         cfg.match_mins_real = m;
     }
-    let mut seed = 20020630u32;
+    let mut seed = cli.seed.unwrap_or(20020630);
     let mut sim = MatchSim::new(cfg, seed);
     let empty = FrameInput::default();
     let t0 = Instant::now();
@@ -1065,9 +1119,10 @@ fn main() {
             .with_decorations(false)
             .with_fullscreen(true)
     } else {
+        let (win_w, win_h) = cli.window.unwrap_or((1280, 720));
         egui::ViewportBuilder::default()
             .with_title("实况足球 3D — KidBox")
-            .with_inner_size([1280.0, 720.0])
+            .with_inner_size([win_w as f32, win_h as f32])
     };
 
     let glow_options = eframe::egui_glow::GlowConfiguration {
@@ -1102,6 +1157,8 @@ fn main() {
         record_seconds: cli.record_seconds,
         quit_after_match: cli.quit_after_match,
         match_mins: cli.match_mins,
+        seed: cli.seed,
+        difficulty: cli.difficulty,
     };
     if let Err(e) = eframe::run_native(
         "实况足球 3D",
@@ -4838,6 +4895,28 @@ mod tests {
             "冷却期内不应再次冲量: {}",
             sim.players[light].vel.x
         );
+    }
+
+    #[test]
+    fn cli_parses_seed_and_difficulty_and_rejects_invalid_values() {
+        let parse = |args: &[&str]| -> Result<Cli, String> {
+            parse_cli_args(args.iter().map(|s| s.to_string()))
+        };
+        let cli = parse(&["--auto", "--seed", "13", "--difficulty", "amateur", "--match-mins", "3"]).unwrap();
+        assert!(cli.auto_play);
+        assert_eq!(cli.seed, Some(13));
+        assert!(matches!(cli.difficulty, Some(Difficulty::Amateur)));
+        assert_eq!(cli.match_mins, Some(3.0));
+        // 别名与大小写
+        assert!(matches!(parse(&["--difficulty", "TOP"]).unwrap().difficulty, Some(Difficulty::TopPlayer)));
+        assert!(matches!(parse(&["--difficulty", "pro"]).unwrap().difficulty, Some(Difficulty::Professional)));
+        assert!(parse(&["--seed"]).is_err(), "缺少种子值应报错");
+        assert!(parse(&["--seed", "-1"]).is_err(), "负种子应报错");
+        assert!(parse(&["--difficulty", "godlike"]).is_err(), "未知难度应报错");
+        assert_eq!(parse(&["--window", "960x540"]).unwrap().window, Some((960, 540)));
+        assert!(parse(&["--window", "64x64"]).is_err(), "过小窗口应报错");
+        assert!(parse(&["--window", "abc"]).is_err(), "窗口格式错误应报错");
+        assert!(parse(&["--unknown"]).is_err(), "未知参数应报错");
     }
 
 }

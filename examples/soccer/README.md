@@ -45,7 +45,7 @@ soccer --auto
 soccer --headless 40000 --auto
 ```
 
-说明：自动比赛沿用当前「友谊赛设置」里的球队、阵型、难度与时段；`--headless --auto` 默认 Professional 难度、4 分钟一场并让两队逐场轮换。需要对照旧球体物理时，可在代码里把 `MatchConfig::legacy_ball_physics` 置为 `true`（`BallTuning::legacy()` 与旧版逐位一致，`physics.rs` 有金样测试保证）。
+说明：自动比赛沿用当前「友谊赛设置」里的球队、阵型、难度与时段；`--headless --auto` 默认 Professional 难度、4 分钟一场并让两队逐场轮换。`--seed <整数>` 指定首场模拟随机种子、`--difficulty <beginner|amateur|professional|top>` 覆盖 AI 难度，图形界面与 `--headless` 共用同一模拟，可先在无头模式下用同样的 `--seed/--difficulty/--match-mins` 预览结果再录视频。需要对照旧球体物理时，可在代码里把 `MatchConfig::legacy_ball_physics` 置为 `true`（`BallTuning::legacy()` 与旧版逐位一致，`physics.rs` 有金样测试保证）。
 
 ## 本地录像（MJPEG AVI）
 
@@ -54,17 +54,19 @@ soccer --headless 40000 --auto
 soccer --auto --match-mins 0.25 --record demo.avi --record-seconds 20
 
 # 录完整一场：--quit-after-match 在首次终场统计停留约 4 秒后退出（不自动开下一场），
-# --record-seconds 只是安全上限
-soccer --auto --match-mins 0.25 --record full_match.avi --quit-after-match --record-seconds 170
+# --record-seconds 只是安全上限；配合 --seed/--difficulty 可复现同一场比赛
+soccer --auto --seed 13 --match-mins 3.0 --difficulty amateur --record full_match.avi --quit-after-match --record-seconds 330
 
-# 可选参数：--record-fps <1-60>（默认 30）、--record-width <px|0>（默认 960，0=窗口原生分辨率）
+# 可选参数：--record-fps <1-60>（默认 30）、--record-width <px|0>（默认 960，0=窗口原生分辨率）、
+#           --seed <整数>（首场种子）、--difficulty <beginner|amateur|professional|top>、--window <宽>x<高>
 # 图形界面里也可随时按 F9 开始/停止，默认保存到 ~/kidbox_data/soccer/records/
 ```
 
 - 编码：每帧经 egui/eframe 整窗截图（glow 后端读回帧缓冲，含 3D 场景、HUD、REC 角标）→ 后台线程 `image` 纯 Rust JPEG 编码（超宽画面先 `thumbnail` 快速等比缩放）→ 自写 RIFF AVI 1.0（单 `vids` 流、fourcc `MJPG`、`idx1` 索引）。
 - 不依赖 ffmpeg / C++ 库，桌面与 RK3528 通用；`--record` 必须走图形界面，`--headless` 不能录像。
 - 转 H.264 MP4（体积约缩小 10 倍）：`ffmpeg -i full_match.avi -c:v libx264 -crf 23 -preset veryfast -pix_fmt yuv420p full_match.mp4`。
-- 30 fps @ 960×540 在桌面实测 0 丢帧；编码跟不上时自动丢弃新帧并计入“丢 N 帧”，不会阻塞比赛。
+- 慢机器渲染帧率低于目标视频帧率时，编码线程按采集时间戳把画面铺到固定 fps 时间线（补重复帧，单帧最多铺 1 秒），成片时长与真实时间一致；采集快于目标帧率则跳过冗余帧，编码队列满时丢新帧并计入“丢 N 帧”，不阻塞比赛。
+- 桌面窗口默认 1280×720，可用 `--window <宽>x<高>`（如 `960x540`）调整；`--record-width` 只影响输出缩放。
 
 ## 构建与部署
 
