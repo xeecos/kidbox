@@ -5304,7 +5304,20 @@ impl MatchSim {
                 self.post_hit_cd = 0.25;
             }
 
-            // 球门网内部阻尼与波纹
+            // 球门网（侧网/顶网/后网）连续扫掠碰撞：内外两侧都拦截，高速球不穿网
+            if let Some((np, nv)) = sweep_goal_net(prev_bp, self.ball.pos, self.ball.vel, side) {
+                self.ball.pos = np;
+                self.ball.vel = nv;
+                if self.net_ripple_amp < 0.2 {
+                    self.net_ripple_team = Some(if side > 0.0 { 1 } else { 0 });
+                    self.net_ripple_pos = np;
+                    self.net_ripple_amp = 0.65;
+                    self.net_ripple_time = 0.0;
+                    self.sfx_queue.push(Sfx::NetSwish);
+                }
+            }
+
+            // 球门网内部阻尼与波纹（兜底：处理已嵌在网内的静止/低速球）
             let in_goal_mouth = self.ball.pos.z.abs() < GOAL_HALF_Z - BALL_RADIUS * 0.4
                 && self.ball.pos.y < GOAL_HEIGHT - BALL_RADIUS * 0.3;
             let past_line = if side > 0.0 {
@@ -5996,6 +6009,120 @@ fn closest_point_on_segment_3d(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
 /// 连续扫掠球轨迹 `[prev_bp, bp]` 与静态胶囊体 `[axis_a, axis_b, radius]` 的首次碰撞，
 /// 返回 `(碰撞点, 单位法线)`。沿球心轨迹取 16 段采样并二分细化进入点，
 /// 用于门柱/横梁的高速防穿透（球每帧位移可超过柱半径 + 球半径）。
+/// 扫掠球（`prev → cur`）与球门网（侧网 `z=±GOAL_HALF_Z`、顶网 `y=GOAL_HEIGHT`、
+/// 后网 `x=±(PITCH_HALF_X+GOAL_DEPTH)`）的碰撞检测，返回修正后的 `(位置, 速度)`。
+///
+/// 旧实现只在“帧末球仍在门内（in_goal_mouth）”时做位置钳制：高速球一帧跨出侧网/顶网后
+/// 条件立刻失效，球直接穿网而出；从门侧外飞向球门的球也能反向穿透侧网进网。
+/// 这里对 `prev → cur` 线段与四面网片求交（内外两侧都拦截），并把球放回网面内侧/外侧后
+/// 衰减反弹，保证边网/顶网/后网都能兜住球。
+fn sweep_goal_net(prev: Vec3, cur: Vec3, vel: Vec3, side: f32) -> Option<(Vec3, Vec3)> {
+    let gx = side * PITCH_HALF_X;
+    let back_plane = side * (PITCH_HALF_X + GOAL_DEPTH);
+    let (xmin, xmax) = (gx.min(back_plane), gx.max(back_plane));
+    let d = cur.sub(prev);
+    let mut best: Option<(f32, usize, f32, Vec3)> = None;
+    {
+        let mut try_face = |axis: usize, plane: f32, kind: usize| {
+            let da = match axis {
+                0 => d.x,
+                1 => d.y,
+                _ => d.z,
+            };
+            if da.abs() < 1e-6 {
+                return;
+            }
+            let pa = match axis {
+                0 => prev.x,
+                1 => prev.y,
+                _ => prev.z,
+            };
+            let t = (plane - pa) / da;
+            if !(0.0..=1.0).contains(&t) {
+                return;
+            }
+            let q = prev.add(d.scale(t));
+            let inside = match kind {
+                0 => {
+                    q.x >= xmin - 0.02
+                        && q.x <= xmax + 0.02
+                        && q.y >= -0.02
+                        && q.y <= GOAL_HEIGHT + 0.02
+                }
+                1 => {
+                    q.x >= xmin - 0.02
+                        && q.x <= xmax + 0.02
+                        && q.z.abs() <= GOAL_HALF_Z + 0.02
+                }
+                _ => {
+                    q.y >= -0.02
+                        && q.y <= GOAL_HEIGHT + 0.02
+                        && q.z.abs() <= GOAL_HALF_Z + 0.02
+                }
+            };
+            if !inside {
+                return;
+            }
+            if best.map_or(true, |(bt, _, _, _)| t < bt) {
+                best = Some((t, axis, plane, q));
+            }
+        };
+        // 两侧边网、顶网、后网
+        try_face(2, GOAL_HALF_Z, 0);
+        try_face(2, -GOAL_HALF_Z, 0);
+        try_face(1, GOAL_HEIGHT, 1);
+        try_face(0, back_plane, 2);
+    }
+    let (_, axis, plane, q) = best?;
+    let mut p = q;
+    let mut v = vel;
+    let pa = match axis {
+        0 => prev.x,
+        1 => prev.y,
+        _ => prev.z,
+    };
+    let vc = match axis {
+        0 => vel.x,
+        1 => vel.y,
+        _ => vel.z,
+    };
+    // 球原本在网面的哪一侧（+1 = 坐标更大的一侧，-1 = 更小的一侧）
+    let side_sign = if (pa - plane).abs() > 1e-4 {
+        (pa - plane).signum()
+    } else if vc.abs() > 1e-5 {
+        -vc.signum()
+    } else {
+        -1.0
+    };
+    match axis {
+        2 => {
+            p.z = plane + side_sign * BALL_RADIUS;
+            if v.z * side_sign < 0.0 {
+                v.z = -v.z * 0.22;
+                v.x *= 0.45;
+                v.y *= 0.55;
+            }
+        }
+        1 => {
+            p.y = plane + side_sign * BALL_RADIUS;
+            if v.y * side_sign < 0.0 {
+                v.y = -v.y * 0.22;
+                v.x *= 0.55;
+                v.z *= 0.55;
+            }
+        }
+        _ => {
+            p.x = plane + side_sign * BALL_RADIUS;
+            if v.x * side_sign < 0.0 {
+                v.x = -v.x * 0.18;
+                v.z *= 0.45;
+                v.y *= 0.5;
+            }
+        }
+    }
+    Some((p, v))
+}
+
 fn swept_ball_vs_capsule(
     prev_bp: Vec3,
     bp: Vec3,

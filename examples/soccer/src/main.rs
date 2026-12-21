@@ -5775,4 +5775,74 @@ mod tests {
         assert!(err_press > err * 1.15, "贴身逼抢下射门散布应更大: press={err_press:.2} free={err:.2}");
     }
 
+    #[test]
+    fn goal_side_and_top_nets_stop_high_speed_balls_from_both_sides() {
+        use crate::sim::{GOAL_DEPTH, GOAL_HALF_Z, GOAL_HEIGHT};
+        let make = |seed: u32| {
+            let mut cfg = MatchConfig::default();
+            cfg.offside_enabled = false;
+            let mut sim = MatchSim::new(cfg, seed);
+            sim.phase = MatchPhase::Playing;
+            sim.ball.owner = None;
+            sim.ball.spin = Vec3::ZERO;
+            sim
+        };
+        let gx = PITCH_HALF_X;
+        let back_center_x = gx + GOAL_DEPTH - BALL_RADIUS;
+
+        // 1) 门内高速冲向侧网（一帧位移 0.75m，旧实现帧末已越过 in_goal_mouth 判定 → 直接穿网）
+        let mut sim = make(9901);
+        sim.ball.pos = Vec3::new(gx + 0.8, 1.0, GOAL_HALF_Z - 0.35);
+        sim.ball.vel = Vec3::new(0.0, 0.0, 45.0);
+        sim.step_ball_physics(FIXED_DT, true);
+        assert!(
+            sim.ball.pos.z <= GOAL_HALF_Z - BALL_RADIUS + 0.03,
+            "45m/s 正面打侧网应被拦在网内: pos={:?} vel={:?}",
+            sim.ball.pos,
+            sim.ball.vel
+        );
+        assert!(sim.ball.vel.z <= 0.5, "撞侧网后 z 向速度应被反弹/衰减: {:?}", sim.ball.vel);
+
+        // 2) 从球门侧外高速飞向球门：不得穿透侧网钻进网内
+        let mut sim = make(9902);
+        sim.ball.pos = Vec3::new(gx + 0.8, 1.0, GOAL_HALF_Z + 1.0);
+        sim.ball.vel = Vec3::new(0.0, 0.0, -40.0);
+        for _ in 0..6 {
+            sim.step_ball_physics(FIXED_DT, true);
+            assert!(
+                sim.ball.pos.z >= GOAL_HALF_Z + BALL_RADIUS - 0.03,
+                "外部球不得穿过侧网进入球门: pos={:?} vel={:?}",
+                sim.ball.pos,
+                sim.ball.vel
+            );
+        }
+        assert!(sim.ball.vel.z >= -0.5, "撞侧网外侧应被弹回/停住: {:?}", sim.ball.vel);
+
+        // 3) 门内高速向上冲顶网
+        let mut sim = make(9903);
+        sim.ball.pos = Vec3::new(gx + 0.8, GOAL_HEIGHT - 0.30, 0.5);
+        sim.ball.vel = Vec3::new(0.0, 32.0, 0.0);
+        sim.step_ball_physics(FIXED_DT, true);
+        assert!(
+            sim.ball.pos.y <= GOAL_HEIGHT - BALL_RADIUS + 0.04,
+            "高速上冲应被顶网拦下: pos={:?} vel={:?}",
+            sim.ball.pos,
+            sim.ball.vel
+        );
+        assert!(sim.ball.vel.y <= 0.5, "撞顶网后应回落/衰减: {:?}", sim.ball.vel);
+
+        // 4) 门内高速冲后网（原逻辑可拦，回归确认）
+        let mut sim = make(9904);
+        sim.ball.pos = Vec3::new(back_center_x - 0.3, 1.0, 0.5);
+        sim.ball.vel = Vec3::new(45.0, 0.0, 0.0);
+        sim.step_ball_physics(FIXED_DT, true);
+        assert!(
+            sim.ball.pos.x <= back_center_x + 0.03,
+            "高速球应被后网拦住: pos={:?} vel={:?}",
+            sim.ball.pos,
+            sim.ball.vel
+        );
+        assert!(sim.ball.vel.x <= 0.5, "撞后网后应回弹/衰减: {:?}", sim.ball.vel);
+    }
+
 }
