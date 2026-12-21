@@ -1193,21 +1193,21 @@ pub fn evaluate_best_pass_target(sim: &MatchSim, oi: usize) -> Option<(usize, f3
         // 前方空当适合直塞
         let mut prefer_through = false;
         let mut through_bonus = 0.0f32;
-        // 直塞提前空间：允许塞向禁区/防线身后（旧上限把 m_u>36.5 的致命区域全部排除），
-        // 并检查提前 9m 落点附近 4.5m 内无人；距离越深/空间越大加成越高
-        if m_u > carrier_u + 3.0 && !offside && m_u + 8.0 < PITCH_HALF_X - 2.5 {
-            let lead_pt = Vec3::new(mp.x + atk * 9.0, 0.0, mp.z);
+        // 直塞提前空间：允许塞向禁区/防线身后，并检查提前 11m 落点附近 3.8m 内无人
+        // （侵略性：放宽到更深的空当、更远的提前量，直塞打身后而不是送脚下）
+        if m_u > carrier_u + 3.0 && !offside && m_u + 11.0 < PITCH_HALF_X - 1.5 {
+            let lead_pt = Vec3::new(mp.x + atk * 11.0, 0.0, mp.z);
             let mut space_open = true;
             for os in 1..11 {
                 let j = opp * 11 + os;
-                if !sim.players[j].red_card && sim.players[j].pos.dist_xz(lead_pt) < 4.5 {
+                if !sim.players[j].red_card && sim.players[j].pos.dist_xz(lead_pt) < 3.8 {
                     space_open = false;
                     break;
                 }
             }
             if space_open {
                 prefer_through = true;
-                through_bonus = 0.58 + (delta_u / 40.0).clamp(0.0, 0.16);
+                through_bonus = 0.70 + (delta_u / 40.0).clamp(0.0, 0.20);
             }
         }
 
@@ -1411,7 +1411,8 @@ fn ai_ball_carrier(sim: &mut MatchSim, oi: usize, dt: f32, diff: f32, can_decide
                 (hold_t >= min_pass_hold
                     && ((nearest_opp < 6.5 && delta_u >= 1.0 && sc > 0.40)
                         || (nearest_opp < 5.0 && sc > 0.18)
-                        || sc > 0.55))
+                        || sc > 0.55
+                        || (prefer_through && sc > 0.42)))
                     || (sudden_pressure && sc > -0.1)
             };
             if should_pass {

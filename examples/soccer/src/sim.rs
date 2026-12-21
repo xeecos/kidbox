@@ -3364,19 +3364,25 @@ impl MatchSim {
                 } else {
                     Vec3::new(atk, 0.0, 0.0)
                 };
-                // 提前量始终以进攻方向为主：接球人前插跑动只小幅叠加，侧向/回撤跑动
-                // 不会把落点带到侧后方，保证直塞传到接球人进攻方向身前。
-                let fwd_dir = if recv_vel.xz_len() > 1.2 {
-                    let along = (run_dir.x * atk).max(0.0);
-                    Vec3::new(atk, 0.0, 0.0)
-                        .scale(0.86)
-                        .add(run_dir.scale(0.14 * along))
-                        .add(Vec3::new(0.0, 0.0, run_dir.z * 0.10))
-                        .normalize_or(Vec3::new(atk, 0.0, 0.0))
+                // 提前量方向：接球人正在向前跑时顺着他的前插方向多送一段（斜插/边路内切
+                // 直塞才真正打到身后空当），回撤/横移时不往侧后方带，仍以进攻方向为准。
+                let recv_spd = recv_vel.xz_len();
+                let fwd_dir = if recv_spd > 1.8 {
+                    let along = (run_dir.x * atk).clamp(0.0, 1.0);
+                    if along > 0.25 {
+                        Vec3::new(atk, 0.0, 0.0)
+                            .scale(0.55)
+                            .add(run_dir.scale(0.45 + 0.25 * along))
+                            .normalize_or(Vec3::new(atk, 0.0, 0.0))
+                    } else {
+                        Vec3::new(atk, 0.0, 0.0)
+                    }
                 } else {
                     Vec3::new(atk, 0.0, 0.0)
                 };
-                let lead_dist = 2.2 + power * 10.0;
+                // 侵略性提前量：旧版 2.2+10p（轻点仅 4m，几乎送到脚下）→ 3.2+13p
+                // 并按接球人前插速度再多送 0~2.2m，形成真正打防线身后的直塞。
+                let lead_dist = 3.2 + power * 13.0 + recv_spd.min(7.5) * 0.30;
                 let steer_z = input_dir.y * 2.2;
                 let mut lead_pos = recv_pos
                     .add(fwd_dir.scale(lead_dist))
@@ -3403,6 +3409,61 @@ impl MatchSim {
                     }
                 }
 
+                // 3.5) 线路避脚：若提前落点正好与接球人当前位置、球心共线，球会先撞到
+                // 接球人脚下被原地停住（就是“直塞总传到脚下”）。把落点向侧方偏移，使
+                // 传球线在接球人处横向让开 ≥1.08m；接球人斜向前插追球，球从身侧滚进空当。
+                {
+                    let ab = lead_pos.sub(self.ball.pos);
+                    let ab_len = ab.xz_len();
+                    if ab_len > 1.5 {
+                        let dirx = ab.x / ab_len;
+                        let dirz = ab.z / ab_len;
+                        let (nx, nz) = (-dirz, dirx);
+                        let rel = recv_pos.sub(self.ball.pos);
+                        let along = rel.x * dirx + rel.z * dirz;
+                        if along > 0.8 && along < ab_len {
+                            let side = rel.x * nx + rel.z * nz;
+                            let clearance = 1.08f32;
+                            if side.abs() < clearance {
+                                let sign = if side.abs() > 0.15 {
+                                    side.signum()
+                                } else {
+                                    let mut nearest_d = 99.0f32;
+                                    let mut near_z = 0.0f32;
+                                    for os in 1..11 {
+                                        let oi = opp * 11 + os;
+                                        if self.players[oi].red_card {
+                                            continue;
+                                        }
+                                        let d = self.players[oi].pos.dist_xz(recv_pos);
+                                        if d < nearest_d {
+                                            nearest_d = d;
+                                            near_z = self.players[oi].pos.z;
+                                        }
+                                    }
+                                    if nearest_d < 8.0 && (near_z - recv_pos.z).abs() > 0.35 {
+                                        -(near_z - recv_pos.z).signum()
+                                    } else if recv_pos.z > 0.5 {
+                                        -1.0
+                                    } else if recv_pos.z < -0.5 {
+                                        1.0
+                                    } else if ((recv_pos.x + recv_pos.z) as i32).rem_euclid(2) == 0 {
+                                        1.0
+                                    } else {
+                                        -1.0
+                                    }
+                                };
+                                let need = sign * clearance - side;
+                                let delta = need * ab_len / along;
+                                lead_pos.x = (lead_pos.x + nx * delta)
+                                    .clamp(-PITCH_HALF_X + 2.0, PITCH_HALF_X - 2.0);
+                                lead_pos.z = (lead_pos.z + nz * delta)
+                                    .clamp(-PITCH_HALF_Z + 2.0, PITCH_HALF_Z - 2.0);
+                            }
+                        }
+                    }
+                }
+
                 // 4) 按提前落点与真实球物理阻尼反推直塞初速
                 let to_lead = lead_pos.sub(self.ball.pos);
                 let d_ball = to_lead.xz_len().max(2.0);
@@ -3425,9 +3486,10 @@ impl MatchSim {
                     let v_h = physics::air_pass_vh_for((d_ball - 1.0).max(1.5), v_y, &tuning);
                     (a, v_h, v_y)
                 } else {
-                    // 地滚直塞按真实空气+草皮阻尼反推初速：近距卸力不爆射、远距加大力度
-                    // 送到提前点（旧 clamp(11.5, 27.5) 远距球只滚 27m，停在接球人身后）
-                    let arrive_v = (2.8 + d_ball * 0.06 + power * 1.2).clamp(2.8, 6.2);
+                    // 地滚直塞带速度穿透防线：到提前点仍保持 4.8~9.5m/s（旧版仅 2.8~6.2，
+                    // 球到点就软下来像“传到脚下”），接球人前插可顺势带走。
+                    let arrive_v =
+                        (4.8 + d_ball * 0.085 + power * 2.2 + recv_spd * 0.25).clamp(4.8, 9.5);
                     let v0 = physics::ground_pass_v0_for(d_ball.max(1.5), arrive_v, &tuning).clamp(6.0, 56.0);
                     (a, v0, 0.30)
                 }
@@ -3579,16 +3641,45 @@ impl MatchSim {
         };
         let acc = self.players[shooter].shoot_acc;
         let pwr_stat = self.players[shooter].shoot_power;
-        let overcharge = (power - 0.84).max(0.0) * 4.5; // >84% 蓄力横向误差增大
-        let err_z = (1.0 - acc) * 1.8 + overcharge * 0.65;
-        let target_z = aim_z + self.rng.range(-err_z, err_z);
-        // 红色力量条（HUD 在 >=0.82 变红）：0=未进红区，1=红条蓄满。
-        // 旧版满力 target_y 仅 2.02m（横梁 2.44m）且纵向无误差，求解器又总精确命中，
-        // 导致“射门永远不会踢飞”。现在红区目标高度会越过横梁，并叠加射高随机误差：
-        //  - <=0.82（绿/黄）：贴地~半高，稳定在门框内；
-        //  - 0.88 左右：刚进红区，略升高但基本仍在门内；
-        //  - 0.95+ / 满红：目标点升到横梁上方并带明显纵向误差，大概率/几乎必踢飞。
+        // 射门精度：旧版横向误差仅 ±(1-acc)·1.8（场均 ~0.5m，小于门柱余量 0.63m），
+        // 纵向几乎无误差，求解器又精确命中，结果射门像制导导弹。现在按
+        // 射术(acc) × 距离 × 贴身压迫 × 高速跑动 放大横向/纵向散布：
+        //  - 顶级射术(0.95+) 近距离仍可靠，但 25m+ 也有 0.3~0.5m 偏差；
+        //  - 普通球员(0.7 左右) 远射常偏出立柱或被压迫时打飞；
+        //  - 被贴身逼抢(<2.8m) 或高速带球中起脚，散布再额外加 0.4~1.8m。
+        let shot_dist = ((gx - self.ball.pos.x).powi(2) + self.ball.pos.z.powi(2)).sqrt();
+        let mut nearest_opp = 99.0f32;
+        for os in 1..11 {
+            let oi = (1 - team) * 11 + os;
+            let op = &self.players[oi];
+            if op.red_card {
+                continue;
+            }
+            let d = op.pos.dist_xz(self.players[shooter].pos);
+            if d < nearest_opp {
+                nearest_opp = d;
+            }
+        }
+        let pressure = ((2.8 - nearest_opp).max(0.0) * 0.42).min(1.15);
+        let mover_err = ((self.players[shooter].vel.xz_len() - 3.5).max(0.0) * 0.16).min(0.85);
+        let dist_scale = (shot_dist / 22.0).clamp(0.60, 1.65);
         let red = ((power - 0.82) / 0.18).clamp(0.0, 1.0);
+        let overcharge = (power - 0.84).max(0.0) * 4.5;
+        // 即使顶级射术(acc≈0.95)也保留 0.8m 级基准散布（随距离缩放），避免"指哪打哪"
+        let err_z = ((0.85 + (1.0 - acc) * 5.0) * dist_scale
+            + pressure
+            + mover_err
+            + red * 0.55 * dist_scale)
+            * if finesse { 0.82 } else { 1.0 }
+            * if is_header { 1.25 } else { 1.0 };
+        let target_z = aim_z + self.rng.range(-err_z, err_z);
+
+        // 射高：红色力量条（HUD >=0.82 变红）=0 未进红区、1 红条蓄满。
+        //  - <=0.82（绿/黄）：目标贴地~半高 + 射术/压迫/跑动纵向误差，稳定在门框内；
+        //  - 0.88 左右：刚进红区略升高，基本仍在门内；
+        //  - 0.95+ / 满红：目标点升到横梁上方并叠加明显纵向误差，大概率/几乎必踢飞。
+        let err_y = ((1.0 - acc) * 1.6 * dist_scale + pressure * 0.45 + mover_err * 0.35 + red * 0.55)
+            .clamp(0.0, 1.6);
         let target_y = if chip {
             (2.10 + power * 0.95).clamp(0.28, 4.4)
         } else if is_header {
@@ -3596,8 +3687,7 @@ impl MatchSim {
             (0.22 + power * 1.05).clamp(0.28, 4.4)
         } else {
             let base_y = 0.15 + power * 1.35 + red.powf(1.25) * 1.3;
-            let err_y = ((1.0 - acc) * 0.5 + red * 0.55).clamp(0.0, 1.2);
-            (base_y + self.rng.range(-err_y * 0.3, err_y)).clamp(0.20, 5.2)
+            (base_y + self.rng.range(-err_y * 0.35, err_y)).clamp(0.20, 5.2)
         };
 
         let dx = gx - self.ball.pos.x;
@@ -3813,7 +3903,9 @@ impl MatchSim {
             return self.predict_ball_intercept(player_pos, player_speed);
         }
         let dir = Vec3::new(dir_v.x / d_len, 0.0, dir_v.z / d_len);
-        let min_ahead = 1.3f32;
+        // 至少向落点方向前插 70% 剩余距离（旧 1.3m 只能算“迎前一步”，球从身边一过
+        // 仍像传到脚下）；上限 8m，避免落点过远时跑过头。
+        let min_ahead = (d_len * 0.72).clamp(1.5, 8.0);
         let mut b = physics::free_ball_at(self.ball.pos, self.ball.vel, self.ball.spin);
         let step_dt = 0.06f32;
         let mut best_p = b.pos;

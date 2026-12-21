@@ -4187,7 +4187,8 @@ mod tests {
             sim.perform_pass(10, Vec2::new(1.0, 0.0), p, true, false);
             assert_eq!(sim.pass_receiver, Some(9), "直传应锁定前方 9 号");
             let v0 = sim.ball.vel.xz_len();
-            let lead_dist = 2.2 + p * 10.0;
+            // 侵略性提前量：3.2 + 13p，并按接球人前插速度(4m/s)多送 1.2m
+            let lead_dist = 3.2 + p * 13.0 + 4.0 * 0.30;
             let lead_x = d_recv + lead_dist;
             let mut hit = None;
             for f in 0..300 {
@@ -4210,19 +4211,19 @@ mod tests {
                 sim.ball.pos.x
             );
             assert!(
-                (2.4..=7.0).contains(&v_lead),
-                "d={d_recv} p={p}: 到提前点球速应适中可接: v={v_lead:.1}"
+                (4.5..=11.5).contains(&v_lead),
+                "d={d_recv} p={p}: 直塞到提前点仍应带速度(4.5~11.5 m/s): v={v_lead:.1}"
             );
             table.push((d_recv, p, v0, v_lead));
         }
         let near_v0 = table[0].2;
         let far_v0 = table[2].2;
         assert!(
-            near_v0 < 10.8,
+            near_v0 < 18.0,
             "近距离直传不应爆射: near_v0={near_v0:.1} m/s"
         );
         assert!(
-            far_v0 > 40.0 && far_v0 > near_v0 * 3.0,
+            far_v0 > 40.0 && far_v0 > near_v0 * 2.0,
             "远距离直传应显著加力（旧上限 27.5）：near={near_v0:.1}, far={far_v0:.1}"
         );
     }
@@ -5585,8 +5586,8 @@ mod tests {
         assert_eq!(sim.pass_receiver, Some(9), "直塞应锁定 9 号");
         let lead = sim.pass_lead_pos.expect("直塞应记录提前落点");
         assert!(
-            lead.x > 10.0 + 2.5,
-            "直塞落点应在接球人身前数米的空当: lead={lead:?}"
+            lead.x > 10.0 + 6.0,
+            "直塞落点应深入接球人身前 6m+ 的空当（有侵略性）: lead={lead:?}"
         );
 
         let start9 = sim.players[9].pos;
@@ -5603,12 +5604,12 @@ mod tests {
         }
         assert!(caught, "9 号应前插接到直塞球: ball={:?} recv={:?}", sim.ball.pos, sim.players[9].pos);
         assert!(
-            catch_lead > 1.5,
-            "直塞应传到空当让接球人前插接球，而不是传到原地脚下: catch_lead={catch_lead:.2}m"
+            catch_lead > 4.0,
+            "直塞应深入空当让接球人大幅前插接球，而不是传到原地脚下: catch_lead={catch_lead:.2}m"
         );
         assert!(
-            sim.players[9].pos.x > start9.x + 1.0,
-            "接球人应向前跑动迎球: start={start9:?} now={:?}",
+            sim.players[9].pos.x > start9.x + 3.0,
+            "接球人应大幅向前跑动迎球: start={start9:?} now={:?}",
             sim.players[9].pos
         );
         let _ = &mut sim;
@@ -5684,6 +5685,94 @@ mod tests {
                 "power={power} 时射门应稳定在门框内，实际 {on_frame}/10"
             );
         }
+    }
+
+
+    #[test]
+    fn shots_are_not_laser_accurate_and_pressure_increases_spread() {
+        use crate::math::Vec2;
+        use crate::sim::{GOAL_HEIGHT, GOAL_HALF_Z};
+        // 统计 24 个种子下：22m 斜角射门（摇杆瞄右侧）越过门线时的实际落点，
+        // 返回 (命中门框内次数, 偏出/打高次数, 平均横向偏差)。
+        let shoot = |acc: f32, pressure: bool, seeds: u32| -> (u32, u32, f32) {
+            let mut on_frame = 0u32;
+            let mut miss = 0u32;
+            let mut abs_err = 0.0f32;
+            let mut cnt = 0u32;
+            for seed in 0..seeds {
+                let mut cfg = MatchConfig::default();
+                cfg.offside_enabled = false;
+                cfg.ai_home = true;
+                let mut sim = MatchSim::new(cfg, 9800 + seed);
+                sim.phase = MatchPhase::Playing;
+                for i in 0..22 {
+                    sim.players[i].red_card = i != 10 && !(pressure && i == 19);
+                    sim.players[i].vel = Vec3::ZERO;
+                    sim.players[i].action = PlayerAction::Normal;
+                    sim.players[i].action_timer = 0.0;
+                }
+                let gx = PITCH_HALF_X;
+                sim.players[10].pos = Vec3::new(gx - 22.0, 0.0, 6.0);
+                sim.players[10].facing = -0.2;
+                sim.players[10].shoot_acc = acc;
+                sim.players[10].shoot_power = 0.85;
+                sim.players[10].shoot_power = 0.85;
+                sim.players[10].has_ball = true;
+                sim.ball.owner = Some(10);
+                sim.ball.pos = Vec3::new(gx - 21.5, BALL_RADIUS, 6.0);
+                sim.ball.vel = Vec3::ZERO;
+                sim.ball.last_touch_team = 0;
+                if pressure {
+                    // 贴身防守者 1.3m（压迫散布）
+                    sim.players[19].pos = Vec3::new(gx - 22.8, 0.0, 6.8);
+                }
+                // 摇杆瞄近柱死角（0.90 = 门框内侧 0.63m 余量，模拟玩家推死角）
+                let aim = Vec2::new(0.44, 0.90);
+                sim.perform_shot(10, aim, 0.62, false, false, false);
+                let aim_z = 0.90 * GOAL_HALF_Z * 0.92;
+                let mut prev = sim.ball.pos;
+                let mut cross = None;
+                for _ in 0..240 {
+                    sim.step_ball_physics(FIXED_DT, true);
+                    let cur = sim.ball.pos;
+                    if prev.x < gx && cur.x >= gx {
+                        let f = ((gx - prev.x) / (cur.x - prev.x).max(1e-5)).clamp(0.0, 1.0);
+                        cross = Some((prev.y + (cur.y - prev.y) * f, prev.z + (cur.z - prev.z) * f));
+                        break;
+                    }
+                    prev = cur;
+                }
+                match cross {
+                    Some((y, z)) => {
+                        let in_goal = z.abs() < GOAL_HALF_Z - BALL_RADIUS * 0.25
+                            && y < GOAL_HEIGHT - BALL_RADIUS * 0.2
+                            && y > -0.1;
+                        if in_goal { on_frame += 1; } else { miss += 1; }
+                        if y < GOAL_HEIGHT && z.abs() < GOAL_HALF_Z {
+                            abs_err += (z - aim_z).abs();
+                            cnt += 1;
+                        }
+                    }
+                    None => miss += 1,
+                }
+            }
+            (on_frame, miss, abs_err / cnt.max(1) as f32)
+        };
+
+        // 普通射术 0.80，22m 斜角射门：必须有相当比例偏出/打高（旧版几乎 100% 命中门框）
+        let (on, miss, err) = shoot(0.80, false, 24);
+        assert!(miss >= 6, "22m 射门应有不少偏出/打高（不再指哪打哪）: on={on} miss={miss}");
+        assert!(on >= 6, "也不应全部打飞: on={on} miss={miss}");
+
+        // 近距离/高射术也应有散布（不是零误差）
+        let (_, _, err_elite) = shoot(0.96, false, 16);
+        let (_, _, err_weak) = shoot(0.60, false, 16);
+        assert!(err_elite > 0.35, "顶级射术也应有可感知散布: {err_elite:.2}m");
+        assert!(err_weak > err_elite * 1.4, "射术差的球员散布应明显更大: weak={err_weak:.2} elite={err_elite:.2}");
+
+        // 贴身压迫下散布进一步增大
+        let (_, _, err_press) = shoot(0.80, true, 20);
+        assert!(err_press > err * 1.15, "贴身逼抢下射门散布应更大: press={err_press:.2} free={err:.2}");
     }
 
 }
