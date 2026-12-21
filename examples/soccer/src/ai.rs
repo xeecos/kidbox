@@ -3,8 +3,9 @@
 //! 同时保留守门员 100% 自主扑救/抱球/出击逻辑。
 
 use crate::math::{lerp, Vec2, Vec3};
+use crate::physics::{self, BallTuning};
 use crate::sim::{
-    MatchSim, PlayerAction, GOAL_HALF_Z, GOAL_HEIGHT, GRAVITY, PENALTY_BOX_HALF_Z, PENALTY_BOX_X,
+    MatchSim, PlayerAction, GOAL_HALF_Z, GOAL_HEIGHT, PENALTY_BOX_HALF_Z, PENALTY_BOX_X,
     PITCH_HALF_X, PITCH_HALF_Z,
 };
 use crate::teams::PlayerRole;
@@ -1238,48 +1239,34 @@ fn ai_ball_carrier(sim: &mut MatchSim, oi: usize, dt: f32, diff: f32, can_decide
 
 /// 按与 `step_ball_physics` 一致的重力、空气阻力、马格努斯旋转与草皮弹跳/滚阻模型，
 /// 预测无主球到达指定 X 平面（门将拦截平面）的时间、交点位置与速度。
+/// 门将读球误差幅度（米，阶段 3.4 旋钮）：gk 属性越低、难度越低、离门越远，预判落点偏移越大。
+pub(crate) fn gk_read_error(gk: f32, diff: f32, dist_line: f32) -> f32 {
+    let dist_scale = (dist_line / 28.0).clamp(0.25, 1.3);
+    ((1.0 - gk).max(0.0) * 0.55 + (1.0 - diff).max(0.0) * 0.18) * dist_scale
+}
+
+/// 预测球飞抵 `target_x` 平面的 `(用时, 交点, 速度)`。
+///
+/// 阶段 3.4 起改用与真实飞行同源的 `physics::step_ball_free`（阻力危机、旋转弧线、
+/// 上下旋、高速子步、落地弹跳滚动），并关闭无旋随机扰动（不可预知，门将只读确定性主体）。
 fn predict_ball_cross_x(
     bp: Vec3,
     bv: Vec3,
     spin: Vec3,
     target_x: f32,
     max_t: f32,
+    tuning: &BallTuning,
 ) -> Option<(f32, Vec3, Vec3)> {
-    use crate::sim::BALL_RADIUS;
+    let mut tuning = *tuning;
+    tuning.knuckle_accel = 0.0;
     let dt = 1.0 / 60.0;
-    let mut p = bp;
-    let mut v = bv;
-    let mut sp = spin;
-    let mut t = 0.0f32;
     let steps = ((max_t / dt).ceil() as usize).max(1) + 1;
+    let mut b = physics::free_ball_at(bp, bv, spin);
+    let mut t = 0.0f32;
     for _ in 0..steps {
-        let speed = v.len();
-        let drag = (-0.016 * speed * dt).max(-0.45);
-        v = v.add(v.scale(drag));
-        v = v.add(sp.cross(v).scale(0.032 * dt));
-        v.y -= GRAVITY * dt;
-        sp = sp.scale((-dt * 0.72).exp());
-        let p_prev = p;
-        let mut np = p.add(v.scale(dt));
-        if np.y < BALL_RADIUS {
-            np.y = BALL_RADIUS;
-            if v.y < -1.1 {
-                v.y = -v.y * 0.58;
-                v.x *= 0.90;
-                v.z *= 0.90;
-            } else {
-                v.y = 0.0;
-                let fric = (-dt * 0.72).exp();
-                v.x *= fric;
-                v.z *= fric;
-                let hs = (v.x * v.x + v.z * v.z).sqrt();
-                if hs > 0.01 {
-                    let decel = (hs - 0.45 * dt).max(0.0) / hs;
-                    v.x *= decel;
-                    v.z *= decel;
-                }
-            }
-        }
+        let p_prev = b.pos;
+        physics::step_ball_free(&mut b, dt, &tuning);
+        let np = b.pos;
         if (p_prev.x - target_x) * (np.x - target_x) <= 0.0 && (np.x - p_prev.x).abs() > 1e-5 {
             let frac = ((target_x - p_prev.x) / (np.x - p_prev.x)).clamp(0.0, 1.0);
             let hit = Vec3::new(
@@ -1294,7 +1281,6 @@ fn predict_ball_cross_x(
             );
             return Some((t + frac * dt, hit, vel));
         }
-        p = np;
         t += dt;
         if t >= max_t {
             break;
@@ -1331,10 +1317,20 @@ pub(crate) fn update_goalkeeper(sim: &mut MatchSim, gk_idx: usize, dt: f32, diff
     if heading_to_goal && sim.ball.owner.is_none() {
         // 门将实际拦截平面在门线前约 1.6m
         let gk_x = own_gx + atk * 1.6;
-        if let Some((t, pred_pos, _v)) = predict_ball_cross_x(bp, bv, sim.ball.spin, gk_x, 1.35) {
-            let pred_z = pred_pos.z;
-            let pred_y = pred_pos.y.max(0.2);
-            let on_target = pred_z.abs() < GOAL_HALF_Z + 0.35 && pred_y < GOAL_HEIGHT + 0.40;
+        let tuning = sim.ball_tuning;
+        if let Some((t, pred_pos, _v)) = predict_ball_cross_x(bp, bv, sim.ball.spin, gk_x, 1.35, &tuning) {
+            // 3.4 读球误差：属性/难度/距离越低越容易误判（射门才启用；确定性伪随机相位，不吃主 RNG 流）
+            let (misread_z, misread_y) = if shot_like {
+                let base = gk_read_error(sim.players[gk_idx].gk, diff, dist_line);
+                let phase = sim.frame_count as f32 * 0.11 + bp.x * 0.73 + bp.z * 1.31 + bv.x * 0.05;
+                (phase.sin() * base, (phase * 1.7).cos() * base * 0.28)
+            } else {
+                (0.0, 0.0)
+            };
+            let pred_z = pred_pos.z + misread_z;
+            let pred_y = (pred_pos.y + misread_y).max(0.2);
+            let on_target =
+                pred_pos.z.abs() < GOAL_HALF_Z + 0.35 && pred_pos.y < GOAL_HEIGHT + 0.40;
             let dz = pred_z - sim.players[gk_idx].pos.z;
             let dive_time = if shot_like { 0.80 } else { 0.62 };
             if on_target && t <= dive_time && sim.players[gk_idx].action == PlayerAction::Normal {
@@ -1785,5 +1781,55 @@ fn move_gk_toward(sim: &mut MatchSim, gk_idx: usize, target: Vec3, speed: f32, d
         sim.players[gk_idx].steer_with_inertia(delta, speed, dt, look_ang);
     } else {
         sim.players[gk_idx].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_ang);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::physics::{self, BallTuning};
+    use crate::sim::BALL_RADIUS;
+
+    #[test]
+    fn gk_read_error_scales_with_ability_difficulty_and_distance() {
+        let weak = gk_read_error(0.55, 0.7, 28.0);
+        let strong = gk_read_error(0.95, 0.7, 28.0);
+        assert!(weak > strong * 3.0, "弱门将读球误差应显著大于强门将: {weak} vs {strong}");
+        let far = gk_read_error(0.6, 0.6, 28.0);
+        let near = gk_read_error(0.6, 0.6, 9.0);
+        assert!(far > near, "远距离门将读球误差应更大: far={far} near={near}");
+        let hard = gk_read_error(0.6, 0.4, 20.0);
+        let easy = gk_read_error(0.6, 0.9, 20.0);
+        assert!(hard > easy, "低难度下门将误差应更大: hard={hard} easy={easy}");
+    }
+
+    #[test]
+    fn keeper_cross_prediction_matches_physics_kernel_with_spin() {
+        let tuning = BallTuning::v2();
+        // 带侧旋+后旋的射门：预测过门将平面点必须与真实物理积分逐帧一致（同一内核）
+        let bp = Vec3::new(20.0, BALL_RADIUS, -2.0);
+        let bv = Vec3::new(27.0, 7.0, 3.5);
+        let spin = Vec3::new(0.0, 9.0, 3.0);
+        let gk_x = 44.9f32;
+        let (t_pred, hit, _v) =
+            predict_ball_cross_x(bp, bv, spin, gk_x, 1.35, &tuning).expect("应有过平面预测");
+        let _ = t_pred;
+        // 用真实比赛同一调用（step_ball_free + 含旋）核对交点
+        let mut b = physics::free_ball_at(bp, bv, spin);
+        let mut cross = None;
+        for _ in 0..90 {
+            let prev = b.pos;
+            physics::step_ball_free(&mut b, 1.0 / 60.0, &tuning);
+            if (prev.x - gk_x) * (b.pos.x - gk_x) <= 0.0 && (b.pos.x - prev.x).abs() > 1e-5 {
+                let frac = (gk_x - prev.x) / (b.pos.x - prev.x);
+                cross = Some((prev.y + (b.pos.y - prev.y) * frac, prev.z + (b.pos.z - prev.z) * frac));
+                break;
+            }
+        }
+        let (y, z) = cross.expect("真实飞行应越过门将平面");
+        // 关闭无旋扰动后两者逐位一致（该球旋转 9+ rad/s 本就不触发扰动）
+        assert!((hit.y - y).abs() < 1e-3, "预测高度应与真实飞行一致: pred={} actual={y}", hit.y);
+        assert!((hit.z - z).abs() < 1e-3, "预测横向应与真实飞行一致: pred={} actual={z}", hit.z);
+        assert!(hit.y.is_finite() && hit.z.is_finite());
     }
 }

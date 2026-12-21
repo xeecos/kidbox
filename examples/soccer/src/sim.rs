@@ -374,6 +374,8 @@ pub struct Player {
     pub knock_on_timer: f32,
     /// 离散带球脚踢动作计时器（秒，驱动 3D 脚背轻挑/拨球动画）
     pub dribble_kick_timer: f32,
+    /// 贴身对抗动量交换冷却（秒），防止每帧重复冲量
+    pub bump_cd: f32,
 }
 
 impl Player {
@@ -397,6 +399,21 @@ impl Player {
         base * stam_fac * spr * ball_pen
     }
 
+    /// 爆发型指数 `[-1, 1]`（阶段 3 加速原型）：
+    /// 加速度与盘带灵巧占优、绝对速度略低者 → 正（爆发型，如罗纳尔多/齐达内/亨利）；
+    /// 高大强壮的强力型（速度/头球/防守占比高、灵巧低，如科勒/斯塔姆、门将）→ 负（长距型）。
+    /// 基于 `TEAMS` 原始属性分布标定：中位数约 0.16 → 映射后约 0，极值约 ±1。
+    pub fn burst_index(&self) -> f32 {
+        let raw = (self.accel * 0.6 + self.dribble * 0.4) - self.speed * 0.55 - 0.35;
+        (raw / 0.105).clamp(-1.0, 1.0)
+    }
+
+    /// 贴身对抗冲量用的相对质量指数（≈0.85–1.18）：防守/头球/速度属性占比高者更“沉”。
+    pub fn mass_index(&self) -> f32 {
+        let core = self.defense * 0.45 + self.header * 0.35 + self.speed * 0.20;
+        (0.85 + (core - 0.55) * 0.55).clamp(0.85, 1.18)
+    }
+
     /// 统一牛顿力学移动与动作惯性解算器（三段式发力加速曲线、急停制动、速度相关转向半径、锐角折返滑步与重心倾角）。
     pub fn steer_with_inertia(
         &mut self,
@@ -410,13 +427,21 @@ impl Player {
         let spd = v.xz_len();
         let agility = 0.84 + self.dribble * 0.22 + self.accel * 0.14;
 
-        // 三段式人体冲刺力-速曲线：起步爆发快、中段匀加速、极速渐近
-        let base_accel = if spd < 2.5 {
-            11.0 + self.accel * 3.8
-        } else if spd < 5.2 {
-            6.6 + self.accel * 2.6
+        // 三段式人体冲刺力-速曲线：起步爆发快、中段匀加速、极速渐近。
+        // 阶段 3 加速原型：按 `burst_index`（b）缩放三段发力，不改 `move_speed_cap` 极速上限——
+        // 爆发型（b>0）0–5.2 m/s 更快、极速段收敛稍慢；长距型（b<0）起步稍慢、5.2 m/s 以上更猛。
+        let b = self.burst_index();
+        let (early_f, mid_f, late_f) = if b >= 0.0 {
+            (1.0 + 0.22 * b, 1.0 + 0.10 * b, 1.0 - 0.22 * b)
         } else {
-            4.2 + self.accel * 1.8
+            (1.0 + 0.10 * b, 1.0 + 0.15 * b, 1.0 - 0.45 * b)
+        };
+        let base_accel = if spd < 2.5 {
+            (11.0 + self.accel * 3.8) * early_f
+        } else if spd < 5.2 {
+            (6.6 + self.accel * 2.6) * mid_f
+        } else {
+            (4.2 + self.accel * 1.8) * late_f
         };
         let max_decel = 9.2 + self.accel * 3.0 + self.dribble * 1.2;
 
@@ -906,6 +931,7 @@ impl MatchSim {
                     dribble_intent: Vec3::ZERO,
                     knock_on_timer: 0.0,
                     dribble_kick_timer: 0.0,
+                    bump_cd: 0.0,
                 });
             }
         }
@@ -1035,6 +1061,7 @@ impl MatchSim {
             p.dribble_intent = Vec3::ZERO;
             p.knock_on_timer = 0.0;
             p.dribble_kick_timer = 0.0;
+            p.bump_cd = 0.0;
             p.red_card = true;
         }
 
@@ -4286,6 +4313,7 @@ impl MatchSim {
             p.dribble_touch_cd = (p.dribble_touch_cd - dt).max(0.0);
             p.knock_on_timer = (p.knock_on_timer - dt).max(0.0);
             p.dribble_kick_timer = (p.dribble_kick_timer - dt).max(0.0);
+            p.bump_cd = (p.bump_cd - dt).max(0.0);
             p.ai_react_timer = (p.ai_react_timer - dt).max(0.0);
             if p.has_ball {
                 p.possession_time += dt;
@@ -4435,7 +4463,12 @@ impl MatchSim {
                     p.anim_phase += dt * 3.4; // 门将待机重心弹性微跳节奏
                 }
             } else if spd > 0.25 {
-                p.anim_phase += dt * (2.2 + spd * 1.18);
+                // 阶段 3.1 脚步相位速度匹配（治滑步）：相位由**实际前进距离 / 当下步长**驱动。
+                // 步长 `stride_len(v)` 按"支撑相鞋底水平速度≈0"用渲染器腿部 FK 标定：
+                // 零滑移角速度 ω ≈ 2.2 + 0.72·v rad/s（旧式为 2.2 + 1.18·v，步频偏快导致
+                // 落地脚随身体前滑）；等价步长 v/ω：4 m/s≈0.58m、6 m/s≈0.76m、7.6 m/s≈0.99m。
+                let stride_len = (spd / (2.2 + 0.72 * spd)).max(0.12);
+                p.anim_phase += (spd * dt) / stride_len;
             } else {
                 p.anim_phase += dt * 1.6;
             }
@@ -4493,6 +4526,46 @@ impl MatchSim {
                                 self.ball.vel = Vec3::new(-nx * 6.5, 1.0, -nz * 6.5);
                                 self.ball.last_touch_team = self.players[j].team;
                                 self.sfx_queue.push(Sfx::KickSoft);
+                            }
+                        } else if self.players[i].action == PlayerAction::Normal
+                            && self.players[j].action == PlayerAction::Normal
+                            && !self.players[i].has_ball
+                            && !self.players[j].has_ball
+                            && self.players[i].bump_cd <= 0.0
+                            && self.players[j].bump_cd <= 0.0
+                            && self.players[i].role != PlayerRole::Gk
+                            && self.players[j].role != PlayerRole::Gk
+                        {
+                            // 阶段 3.3 无球贴身对抗动量交换：非铲球、双方正常跑动且迎面接近时，
+                            // 按质量指数（防守/头球/速度派生）做一维冲量碰撞（e=0.10），
+                            // 轻的一方被顶开更远且可能踉跄；**不改变球权**。
+                            // 持球人/上抢者的贴身碰撞仍走既有抢断、护球与概率判定（避免破坏自动逼抢手感）。
+                            let (vix, viz) = (self.players[i].vel.x, self.players[i].vel.z);
+                            let (vjx, vjz) = (self.players[j].vel.x, self.players[j].vel.z);
+                            let closing = (vix - vjx) * nx + (viz - vjz) * nz;
+                            if closing > 2.4 {
+                                let mi = self.players[i].mass_index();
+                                let mj = self.players[j].mass_index();
+                                let jimp = (1.0 + 0.10) * closing / (1.0 / mi + 1.0 / mj);
+                                let di = jimp / mi;
+                                let dj = jimp / mj;
+                                self.players[i].vel.x -= nx * di;
+                                self.players[i].vel.z -= nz * di;
+                                self.players[j].vel.x += nx * dj;
+                                self.players[j].vel.z += nz * dj;
+                                self.players[i].bump_cd = 0.85;
+                                self.players[j].bump_cd = 0.85;
+                                if di > 1.0 && mi < mj {
+                                    self.players[i].action = PlayerAction::Stumbled;
+                                    self.players[i].action_timer = 0.40;
+                                }
+                                if dj > 1.0 && mj <= mi {
+                                    self.players[j].action = PlayerAction::Stumbled;
+                                    self.players[j].action_timer = 0.40;
+                                }
+                                if di > 1.0 || dj > 1.0 {
+                                    self.sfx_queue.push(Sfx::KickSoft);
+                                }
                             }
                         }
                     }

@@ -4611,4 +4611,233 @@ mod tests {
         assert!(sim2.ball.pos.x <= PITCH_HALF_X + 0.35);
     }
 
+    /// 与 `renderer.rs::append_player_mesh` 正常跑动分支一致的腿部 FK（鞋中心世界坐标 x,y）。
+    fn gait_foot_world(pos: Vec3, facing: f32, phase: f32, anim_speed: f32, side: f32) -> (f32, f32) {
+        let run_f = (anim_speed / 6.0).clamp(0.0, 1.25);
+        let rf = run_f.min(1.18);
+        let (s, c) = phase.sin_cos();
+        let pelvis_y = 0.90 - 0.04 * rf + c.abs() * 0.078 * rf;
+        let hip_yaw = s * 0.16 * rf;
+        let swing = 0.50 + 0.48 * rf;
+        let is_left = side < 0.0;
+        let hip_a = if is_left { s * swing } else { -s * swing };
+        let rec = if is_left { (-s).max(0.0) } else { s.max(0.0) };
+        let cs = if is_left { c.max(0.0) } else { (-c).max(0.0) };
+        let knee = (0.20 + rec * (0.95 + 0.55 * rf) + 0.25 * cs * rf).min(1.68);
+        let ank = -hip_a * 0.25 + knee * 0.32;
+        let (l1, l2) = (0.41f32, 0.41f32);
+        let mut vx = l1 * hip_a.sin() + l2 * (hip_a - knee).sin();
+        let mut vy = -l1 * hip_a.cos() - l2 * (hip_a - knee).cos();
+        let fa = hip_a - knee + ank;
+        vx += 0.075 * fa.cos() - (-0.045) * fa.sin();
+        vy += 0.075 * fa.sin() + (-0.045) * fa.cos();
+        let (sy, cy) = hip_yaw.sin_cos();
+        let lz = side * 0.125;
+        let rx = cy * vx + sy * lz;
+        let rz = -sy * vx + cy * lz;
+        let ry = -0.04 + vy;
+        let (sf, cf) = facing.sin_cos();
+        (pos.x + cf * rx - sf * rz, pos.y + pelvis_y + ry)
+    }
+
+    #[test]
+    fn foot_slide_metric_improves_with_velocity_driven_gait() {
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 4501);
+        let idx = 10;
+        for i in 0..22 {
+            if i != idx {
+                sim.players[i].red_card = true;
+            }
+        }
+        let top = sim.players[idx].move_speed_cap(true, false);
+        sim.players[idx].pos = Vec3::new(-30.0, 0.0, 0.0);
+        sim.players[idx].facing = 0.0;
+        sim.players[idx].action = PlayerAction::Normal;
+
+        // 满速直线跑：每帧记录 位置/相位/动画速度（只驱动 step_players 的步态推进）
+        let mut samples = Vec::new();
+        for _ in 0..420 {
+            sim.players[idx].vel = Vec3::new(top, 0.0, 0.0);
+            sim.step_players(FIXED_DT);
+            let p = &sim.players[idx];
+            samples.push((p.pos.x, p.anim_phase, p.anim_speed));
+        }
+
+        // 同一段轨迹分别按新相位（实测位移驱动）与旧规则（2.2 + 1.18·v）重放，
+        // 统计“支撑相落地脚”（该腿髋角正在后摆、鞋底高度 ≤ 0.11m 且前后两帧都在低位）
+        // 沿前进方向的世界位移：理想落地脚应相对草皮静止（位移≈0），随身体前滑为正。
+        let mut new_disp = Vec::new();
+        let mut old_disp = Vec::new();
+        let mut old_phase = samples[59].1;
+        let mut prev_new = samples[59];
+        let mut prev_old_phase = old_phase;
+        for k in 60..samples.len() {
+            let (x, phase, anim_speed) = samples[k];
+            old_phase += FIXED_DT * (2.2 + top * 1.18);
+            let (px, _, pav) = prev_new;
+            for side in [-1.0f32, 1.0] {
+                // 新步态
+                let (cx, cy) = gait_foot_world(Vec3::new(x, 0.0, 0.0), 0.0, phase, anim_speed, side);
+                let (qx, qy) = gait_foot_world(Vec3::new(px, 0.0, 0.0), 0.0, prev_new.1, pav, side);
+                // 仅计支撑相：该腿髋角正在向后摆（左腿 cos(phase)<0，右腿 cos(phase)>0）且靠近地面
+                let stance = if side < 0.0 { phase.cos() < 0.05 } else { phase.cos() > -0.05 };
+                if stance && cy <= 0.11 && qy <= 0.11 {
+                    new_disp.push(cx - qx);
+                }
+                // 旧步态
+                let (cx, cy) = gait_foot_world(Vec3::new(x, 0.0, 0.0), 0.0, old_phase, anim_speed, side);
+                let (qx, qy) = gait_foot_world(Vec3::new(px, 0.0, 0.0), 0.0, prev_old_phase, pav, side);
+                let stance = if side < 0.0 { old_phase.cos() < 0.05 } else { old_phase.cos() > -0.05 };
+                if stance && cy <= 0.11 && qy <= 0.11 {
+                    old_disp.push(cx - qx);
+                }
+            }
+            prev_new = samples[k];
+            prev_old_phase = old_phase;
+        }
+        assert!(new_disp.len() > 15 && old_disp.len() > 15, "应采到足够多的落地脚帧: new={} old={}", new_disp.len(), old_disp.len());
+        let mean_abs = |v: &[f32]| v.iter().map(|x| x.abs()).sum::<f32>() / v.len() as f32;
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        let new_abs = mean_abs(&new_disp);
+        let old_abs = mean_abs(&old_disp);
+        let new_signed = mean(&new_disp);
+        let old_signed = mean(&old_disp);
+        eprintln!("DBG foot: new_n={} old_n={} new_abs={:.4} old_abs={:.4} new_signed={:.4} old_signed={:.4}", new_disp.len(), old_disp.len(), new_abs, old_abs, new_signed, old_signed);
+        eprintln!("DBG foot: samples={} new_n={} old_n={} new_abs={:.4} old_abs={:.4} new_signed={:.4} old_signed={:.4}", samples.len(), new_disp.len(), old_disp.len(), new_abs, old_abs, new_signed, old_signed);
+        eprintln!("DBG new_disp[0..12]={:?}", &new_disp[..new_disp.len().min(12)]);
+        eprintln!("DBG old_disp[0..12]={:?}", &old_disp[..old_disp.len().min(12)]);
+        assert!(
+            new_abs < 0.12,
+            "落地脚每帧滑移均值应低于 0.12m: new_abs={new_abs:.4} (old={old_abs:.4})"
+        );
+        assert!(
+            new_abs < old_abs * 0.68,
+            "位移驱动步态应把落地脚滑移降低 32% 以上: new={new_abs:.4} old={old_abs:.4}"
+        );
+        assert!(
+            new_signed.abs() < old_signed.abs() * 0.55,
+            "前进方向滑步漂移应明显收敛: new={new_signed:.4} old={old_signed:.4}"
+        );
+    }
+
+    #[test]
+    fn accel_archetypes_shape_burst_and_top_end() {
+        use crate::teams::PlayerRole;
+        let base_sim = MatchSim::new(MatchConfig::default(), 4502);
+        let mut explosive = base_sim.players[10].clone();
+        let mut long_range = base_sim.players[10].clone();
+        explosive.speed = 0.80;
+        explosive.accel = 0.95;
+        explosive.dribble = 1.00;
+        long_range.speed = 0.80;
+        long_range.accel = 0.52;
+        long_range.dribble = 0.42;
+        assert!(explosive.burst_index() > 0.8, "应判为爆发型: {}", explosive.burst_index());
+        assert!(long_range.burst_index() < -0.8, "应判为长距型: {}", long_range.burst_index());
+
+        let run = |mut p: crate::sim::Player| -> (f32, f32, f32) {
+            p.pos = Vec3::ZERO;
+            p.vel = Vec3::ZERO;
+            p.facing = 0.0;
+            let (mut t10, mut t_52, mut t_hi) = (None, None, None);
+            let mut t = 0.0f32;
+            for _ in 0..600 {
+                p.steer_with_inertia(Vec3::X, 7.8, FIXED_DT, None);
+                p.pos.x += p.vel.x * FIXED_DT;
+                t += FIXED_DT;
+                if t10.is_none() && p.pos.x >= 10.0 {
+                    t10 = Some(t);
+                }
+                if t_52.is_none() && p.vel.x >= 5.2 {
+                    t_52 = Some(t);
+                }
+                if t_hi.is_none() && p.vel.x >= 7.2 {
+                    t_hi = Some(t);
+                }
+            }
+            assert!(p.vel.x >= 7.79, "目标速度应由 steer_with_inertia 达到: {}", p.vel.x);
+            (t10.expect("10m"), t_52.expect("5.2m/s"), t_hi.expect("7.2m/s"))
+        };
+        let (e10, e52, ehi) = run(explosive);
+        let (l10, l52, lhi) = run(long_range);
+        assert!(e10 < l10 - 0.03, "爆发型 10m 应更快: exp={e10:.3}s long={l10:.3}s");
+        let e_top = ehi - e52;
+        let l_top = lhi - l52;
+        assert!(
+            l_top < e_top * 0.85,
+            "长距型 5.2→7.2 m/s 高速段应明显更快: long={l_top:.3}s exp={e_top:.3}s"
+        );
+        // 真实 16 队阵容里两类原型都存在
+        let bs: Vec<f32> = base_sim
+            .players
+            .iter()
+            .filter(|p| p.role != PlayerRole::Gk)
+            .map(|p| p.burst_index())
+            .collect();
+        let hi = bs.iter().cloned().fold(f32::MIN, f32::max);
+        let lo = bs.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(hi > 0.6 && lo < -0.2, "现役阵容应同时覆盖爆发型与长距型: hi={hi} lo={lo}");
+    }
+
+    #[test]
+    fn off_ball_shoulder_charge_exchanges_momentum_and_stumbles_lighter_player() {
+        let mut sim = MatchSim::new(MatchConfig::default(), 4504);
+        for i in 0..22 {
+            sim.players[i].red_card = i != 10 && i != 12;
+        }
+        // 10 号为轻量灵巧型，12 号为重型强力型（仅属性差异，无球状态）
+        let (light, heavy) = (10usize, 12usize);
+        sim.players[light].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[light].vel = Vec3::new(3.0, 0.0, 0.0);
+        sim.players[light].action = PlayerAction::Normal;
+        sim.players[light].has_ball = false;
+        sim.players[light].defense = 0.42;
+        sim.players[light].header = 0.42;
+        sim.players[light].speed = 0.45;
+        sim.players[heavy].pos = Vec3::new(0.87, 0.0, 0.0);
+        sim.players[heavy].vel = Vec3::new(-2.0, 0.0, 0.0);
+        sim.players[heavy].action = PlayerAction::Normal;
+        sim.players[heavy].has_ball = false;
+        sim.players[heavy].defense = 1.10;
+        sim.players[heavy].header = 1.10;
+        sim.players[heavy].speed = 1.00;
+        sim.ball.owner = None;
+        let mi = sim.players[light].mass_index();
+        let mj = sim.players[heavy].mass_index();
+        assert!(mj > mi + 0.15, "质量指数应有显著差异: light={mi:.3} heavy={mj:.3}");
+
+        let p_before = mi * sim.players[light].vel.x + mj * sim.players[heavy].vel.x;
+        let v_light_before = sim.players[light].vel.x;
+        sim.step_players(FIXED_DT);
+        let p_after = mi * sim.players[light].vel.x + mj * sim.players[heavy].vel.x;
+        assert!(
+            (p_after - p_before).abs() < 1e-3,
+            "冲量应保持动量守恒: {p_before:.4} → {p_after:.4}"
+        );
+        assert!(
+            sim.players[light].vel.x < v_light_before - 1.0,
+            "轻者应被明显顶开: {:.3} → {:.3}",
+            v_light_before,
+            sim.players[light].vel.x
+        );
+        assert_eq!(sim.players[light].action, PlayerAction::Stumbled, "轻者应被撞踉跄");
+        assert_eq!(sim.players[heavy].action, PlayerAction::Normal, "重者不应踉跄");
+        assert!(!sim.players[light].has_ball && !sim.players[heavy].has_ball);
+
+        // 冷却期内同样迎面撞击不应重复施加冲量
+        sim.players[light].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[heavy].pos = Vec3::new(0.87, 0.0, 0.0);
+        sim.players[light].vel = Vec3::new(3.0, 0.0, 0.0);
+        sim.players[heavy].vel = Vec3::new(-2.0, 0.0, 0.0);
+        sim.players[light].action = PlayerAction::Normal;
+        sim.players[heavy].action = PlayerAction::Normal;
+        sim.step_players(FIXED_DT);
+        assert!(
+            (sim.players[light].vel.x - 3.0).abs() < 1e-4,
+            "冷却期内不应再次冲量: {}",
+            sim.players[light].vel.x
+        );
+    }
+
 }
