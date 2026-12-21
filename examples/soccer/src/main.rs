@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 use teams::TEAMS;
 
 const FIXED_DT: f32 = 1.0 / 60.0;
+/// 主界面无操作超过该秒数后自动进入 CPU vs CPU 自动比赛模式。
+const TITLE_IDLE_AUTO_SECS: f32 = 30.0;
 
 #[derive(Default)]
 struct Cli {
@@ -235,6 +237,8 @@ struct SoccerApp {
     /// 是否处于 CPU vs CPU 自动比赛模式（终场后自动开下一场）
     auto_mode: bool,
     auto_restart_timer: f32,
+    /// 主界面连续无操作时长（秒）：达到 `TITLE_IDLE_AUTO_SECS` 自动进入自动比赛
+    title_idle_secs: f32,
     /// 当前录像会话（None = 未在录）
     recorder: Option<Recorder>,
     /// F9 手动录像时的默认帧率 / 最大宽度
@@ -330,6 +334,7 @@ impl SoccerApp {
             seed: 20020630,
             auto_mode: false,
             auto_restart_timer: 0.0,
+            title_idle_secs: 0.0,
             recorder: None,
             rec_fps: rec_features.0,
             rec_max_width: rec_features.1,
@@ -420,6 +425,7 @@ impl SoccerApp {
         self.in_cup_match = false;
         self.auto_mode = true;
         self.auto_restart_timer = 0.0;
+        self.title_idle_secs = 0.0;
         self.audio.play(Sfx::WhistleShort);
     }
 
@@ -441,6 +447,7 @@ impl SoccerApp {
         self.in_cup_match = false;
         self.auto_mode = false;
         self.auto_restart_timer = 0.0;
+        self.title_idle_secs = 0.0;
     }
 
     fn launch_match(&mut self, mut cfg: MatchConfig) {
@@ -709,6 +716,21 @@ impl SoccerApp {
     }
 }
 
+/// 主界面空闲计时：`activity` 为真（任意按键/方向）立即清零；否则累计 `dt`，
+/// 达到 `TITLE_IDLE_AUTO_SECS` 时返回触发信号并把计时归零（避免连续触发）。
+fn tick_title_idle(idle_secs: f32, activity: bool, dt: f32) -> (f32, bool) {
+    if activity {
+        (0.0, false)
+    } else {
+        let t = idle_secs + dt.max(0.0);
+        if t >= TITLE_IDLE_AUTO_SECS {
+            (0.0, true)
+        } else {
+            (t, false)
+        }
+    }
+}
+
 impl eframe::App for SoccerApp {
     /// 窗口关闭 / `--record-seconds` 到点 / `--quit-after-match` 退出时都要收尾录像（写 AVI 索引）。
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -806,6 +828,17 @@ impl eframe::App for SoccerApp {
                 }
                 let _ = self.sim.take_sfx();
                 self.audio.set_excitement(0.12);
+
+                // 主界面空闲 30 秒无任何操作：自动进入 CPU vs CPU 自动比赛模式。
+                // 任何方向/按键操作都会把计时清零；其余界面不累计计时。
+                let (idle, enter_auto) = tick_title_idle(self.title_idle_secs, inp.any_activity(), raw_dt);
+                self.title_idle_secs = idle;
+                if enter_auto {
+                    self.title_idle_secs = 0.0;
+                    self.launch_auto_match();
+                }
+            } else {
+                self.title_idle_secs = 0.0;
             }
             self.handle_menus(&inp, &ctx);
         }
@@ -842,7 +875,12 @@ impl eframe::App for SoccerApp {
 
         // 覆盖对应屏幕的 UI
         match self.screen {
-            ScreenState::Title => hud::draw_title_screen(ui, full, self.cursor),
+            ScreenState::Title => hud::draw_title_screen(
+                ui,
+                full,
+                self.cursor,
+                (TITLE_IDLE_AUTO_SECS - self.title_idle_secs).max(0.0),
+            ),
             ScreenState::ExhibitionSetup => hud::draw_exhibition_setup(
                 ui,
                 full,
@@ -5946,4 +5984,48 @@ mod tests {
         assert!(sim.ball.vel.x <= 0.5, "撞后网后应回弹/衰减: {:?}", sim.ball.vel);
     }
 
+    #[test]
+    fn title_idle_timer_triggers_auto_match_after_30s() {
+        // 29 秒无操作：只累计不触发
+        let mut idle = 0.0f32;
+        for _ in 0..(29.0 / FIXED_DT) as usize {
+            let (i, go) = tick_title_idle(idle, false, FIXED_DT);
+            idle = i;
+            assert!(!go, "未满 30 秒不应自动进入自动比赛");
+        }
+        assert!((idle - 29.0).abs() < 0.05, "空闲计时应持续累计: {idle}");
+        // 满 30 秒：触发一次并把计时归零（避免连续重复触发）
+        let mut go = false;
+        for _ in 0..70 {
+            let (i, g) = tick_title_idle(idle, false, FIXED_DT);
+            idle = i;
+            if g {
+                go = true;
+                assert_eq!(idle, 0.0, "触发瞬间计时应归零");
+                break;
+            }
+        }
+        assert!(go, "主界面 30 秒无操作应自动进入自动比赛模式");
+        // 任意操作立即清零计时
+        let (after, g) = tick_title_idle(12.5, true, FIXED_DT);
+        assert_eq!(after, 0.0);
+        assert!(!g);
+    }
+
+    #[test]
+    fn frame_input_activity_detection() {
+        assert!(!FrameInput::default().any_activity(), "无输入不应算作玩家操作");
+        let mut a = FrameInput::default();
+        a.menu_dir = (0, 1);
+        assert!(a.any_activity(), "菜单方向应算操作");
+        let mut b = FrameInput::default();
+        b.pass.held = true;
+        assert!(b.any_activity(), "按住任意按键应算操作");
+        let mut c = FrameInput::default();
+        c.exit = true;
+        assert!(c.any_activity(), "Esc/右键应算操作");
+        let mut d = FrameInput::default();
+        d.move_vec = crate::math::Vec2::new(0.8, 0.0);
+        assert!(d.any_activity(), "方向/摇杆输入应算操作");
+    }
 }

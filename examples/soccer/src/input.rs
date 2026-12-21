@@ -106,6 +106,29 @@ pub struct InputHub {
     menu_repeat_y: f32,
 }
 
+impl FrameInput {
+    /// 本帧是否有任何玩家操作（方向/摇杆/任意按键/功能键）。
+    /// 用于主界面空闲计时：超过阈值无操作则自动进入 CPU vs CPU 自动比赛。
+    pub fn any_activity(&self) -> bool {
+        self.move_vec.x != 0.0
+            || self.move_vec.y != 0.0
+            || self.menu_dir != (0, 0)
+            || self.pass.held
+            || self.long_pass.held
+            || self.shoot.held
+            || self.through.held
+            || self.switch.held
+            || self.sprint.held
+            || self.tactics.held
+            || self.finesse.held
+            || self.start.held
+            || self.select.held
+            || self.exit
+            || self.toggle_stats
+            || self.toggle_record
+    }
+}
+
 impl InputHub {
     pub fn new() -> Self {
         let gilrs = match Gilrs::new() {

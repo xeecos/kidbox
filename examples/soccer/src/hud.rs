@@ -162,7 +162,7 @@ impl CupState {
     }
 }
 
-pub fn draw_title_screen(ui: &mut egui::Ui, full: Rect, cursor: usize) {
+pub fn draw_title_screen(ui: &mut egui::Ui, full: Rect, cursor: usize, auto_in_secs: f32) {
     let p = ui.painter();
     p.rect_filled(full, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 10, 22, 118));
 
@@ -220,6 +220,16 @@ pub fn draw_title_screen(ui: &mut egui::Ui, full: Rect, cursor: usize) {
         p.text(pos2(rect.left() + 26.0, rect.center().y), Align2::LEFT_CENTER, *zh, FontId::proportional(22.0), text_col);
         p.text(pos2(rect.right() - 18.0, rect.center().y), Align2::RIGHT_CENTER, *en, FontId::proportional(13.0), Color32::from_rgba_unmultiplied(200, 220, 250, 175));
     }
+
+    // 空闲自动比赛倒计时提示（30 秒无操作自动进入 CPU vs CPU 自动比赛）
+    let secs = auto_in_secs.ceil().max(1.0) as u32;
+    p.text(
+        pos2(full.center().x, full.bottom() - 60.0),
+        Align2::CENTER_CENTER,
+        format!("{secs} 秒无操作将自动进入 CPU 自动比赛"),
+        FontId::proportional(14.0),
+        Color32::from_rgba_unmultiplied(200, 222, 255, 200),
+    );
 
     draw_bottom_pill(ui, full, "↑↓ 选择   ·   × / Enter / 空格 确认   ·   Esc / 右键 退出");
 }
