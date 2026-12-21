@@ -4685,6 +4685,73 @@ mod tests {
         assert!(sim2.ball.pos.x <= PITCH_HALF_X + 0.35);
     }
 
+    #[test]
+    fn post_hit_bounces_ball_away_without_pinning() {
+        // 正对门柱 20 m/s：反弹后必须真正飞离门柱，不能钉在门柱碰撞面上（旧版命中点略在半径
+        // 内侧，下一帧起点被当成「已在柱体内」返回起点，球位逐帧被还原而永久卡在柱上）。
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 4405);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = None;
+        sim.ball.pos = Vec3::new(PITCH_HALF_X - 2.0, 1.0, crate::sim::GOAL_HALF_Z);
+        sim.ball.vel = Vec3::new(20.0, 0.0, 0.0);
+        for _ in 0..60 {
+            sim.step_ball_physics(FIXED_DT, true);
+        }
+        let d = Vec3::new(sim.ball.pos.x - PITCH_HALF_X, 0.0, sim.ball.pos.z - crate::sim::GOAL_HALF_Z).xz_len();
+        assert!(
+            d > 2.0,
+            "撞柱后 1 秒球应远离门柱（不能卡在柱面上）: pos={:?} vel={:?}",
+            sim.ball.pos, sim.ball.vel
+        );
+    }
+
+    #[test]
+    fn glancing_post_contact_does_not_glue_ball() {
+        // 擦柱而过（离柱轴 0.30m，仅比碰撞半径 0.305m 小 5mm）：只应轻微偏折，
+        // 切向速度不能被逐帧压掉，球必须越过门柱继续飞行。
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 4406);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = None;
+        sim.ball.pos = Vec3::new(PITCH_HALF_X - 0.30, 2.0, crate::sim::GOAL_HALF_Z - 1.0);
+        sim.ball.vel = Vec3::new(0.0, 0.0, 8.0);
+        for _ in 0..18 {
+            sim.step_ball_physics(FIXED_DT, true);
+        }
+        assert!(
+            sim.ball.pos.z > crate::sim::GOAL_HALF_Z + 1.0,
+            "擦柱后球应越过门柱继续飞行: pos={:?} vel={:?}",
+            sim.ball.pos, sim.ball.vel
+        );
+        assert!(sim.ball.vel.z > 6.0, "擦柱不应吃掉大部分切向速度: vel={:?}", sim.ball.vel);
+    }
+
+    #[test]
+    fn ball_on_crossbar_top_rolls_off() {
+        // 球正压在横梁顶（法线竖直向上是不稳定平衡）：必须自己滚落，不能永久停在门楣上。
+        let cfg = MatchConfig::default();
+        let mut sim = MatchSim::new(cfg, 4407);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = None;
+        sim.ball.pos = Vec3::new(
+            PITCH_HALF_X,
+            GOAL_HEIGHT + crate::sim::POST_RADIUS + BALL_RADIUS + 0.01,
+            0.0,
+        );
+        sim.ball.vel = Vec3::ZERO;
+        for _ in 0..120 {
+            sim.step_ball_physics(FIXED_DT, true);
+        }
+        let off_top = sim.ball.pos.y < GOAL_HEIGHT - 0.1
+            || (sim.ball.pos.x - PITCH_HALF_X).abs() > 1.0;
+        assert!(
+            off_top,
+            "球落在横梁顶后应滚落，不能停在门楣上: pos={:?} vel={:?}",
+            sim.ball.pos, sim.ball.vel
+        );
+    }
+
     /// 与 `renderer.rs::append_player_mesh` 三档步态（走路/慢跑/冲刺）一致的腿部 FK（鞋中心世界坐标 x,y）。
     fn gait_foot_world(pos: Vec3, facing: f32, phase: f32, anim_speed: f32, side: f32) -> (f32, f32) {
         let sm = |e0: f32, e1: f32, x: f32| {

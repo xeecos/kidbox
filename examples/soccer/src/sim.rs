@@ -5261,41 +5261,14 @@ impl MatchSim {
         let prev_x = prev_bp.x;
         physics::step_ball_free(&mut self.ball, dt, &self.ball_tuning);
 
-        // 球门柱与横梁碰撞检测（两端球门）：用 `prev_bp → 当前 pos` 的线段扫掠胶囊体，
-        // 45 m/s 射门单帧位移 ~0.75m 远大于（球半径 + 柱半径 0.305m），逐帧点检会穿透；
-        // 扫掠命中后按法线反射（e=0.72 保留）并让切向速度略衰减（金属柱摩擦）。
+        // 球门柱与横梁碰撞（两端球门）：连续扫掠 + 迭代求解，详见 `resolve_goal_frame`。
+        // 早期实现把命中点直接放在碰撞半径边界（二分值略偏内侧），下一帧起点因此被
+        // 判成「已在柱体内」而返回起点，球位被逐帧钉回原地卡在门柱/横梁上；这里统一
+        // 求解三根胶囊、沿法线推出皮肤层、贴柱只消去法向分量不再反复弹跳。
         for side in [-1.0f32, 1.0f32] {
-            let gx = side * PITCH_HALF_X;
-            let mut hit_post = false;
-            for pz in [-GOAL_HALF_Z, GOAL_HALF_Z] {
-                let axis_a = Vec3::new(gx, 0.0, pz);
-                let axis_b = Vec3::new(gx, GOAL_HEIGHT, pz);
-                if let Some((hit, n)) =
-                    swept_ball_vs_capsule(prev_bp, self.ball.pos, axis_a, axis_b, POST_RADIUS + BALL_RADIUS)
-                {
-                    self.ball.pos = hit;
-                    let vn = self.ball.vel.dot(n);
-                    if vn < 0.0 {
-                        let vt = self.ball.vel.sub(n.scale(vn));
-                        self.ball.vel = self.ball.vel.sub(n.scale(1.72 * vn)).sub(vt.scale(0.08));
-                        hit_post = true;
-                    }
-                }
-            }
-            // 横梁（两门柱之间的水平胶囊，端部圆角与门柱自然衔接）
-            let bar_a = Vec3::new(gx, GOAL_HEIGHT, -GOAL_HALF_Z);
-            let bar_b = Vec3::new(gx, GOAL_HEIGHT, GOAL_HALF_Z);
-            if let Some((hit, n)) =
-                swept_ball_vs_capsule(prev_bp, self.ball.pos, bar_a, bar_b, POST_RADIUS + BALL_RADIUS)
-            {
-                self.ball.pos = hit;
-                let vn = self.ball.vel.dot(n);
-                if vn < 0.0 {
-                    let vt = self.ball.vel.sub(n.scale(vn));
-                    self.ball.vel = self.ball.vel.sub(n.scale(1.72 * vn)).sub(vt.scale(0.08));
-                    hit_post = true;
-                }
-            }
+            let (np, nv, hit_post) = resolve_goal_frame(prev_bp, self.ball.pos, self.ball.vel, dt, side);
+            self.ball.pos = np;
+            self.ball.vel = nv;
             if hit_post && self.post_hit_cd <= 0.0 {
                 self.sfx_queue.push(Sfx::PostHit);
                 self.sfx_queue.push(Sfx::CrowdOoh);
@@ -6121,37 +6094,69 @@ fn sweep_goal_net(prev: Vec3, cur: Vec3, vel: Vec3, side: f32) -> Option<(Vec3, 
     Some((p, v))
 }
 
-fn swept_ball_vs_capsule(
-    prev_bp: Vec3,
-    bp: Vec3,
+/// 球门框架碰撞求解参数。
+/// 命中后沿法线推出的皮肤层：球心必须离开碰撞半径一段距离，否则下一帧起点会因浮点
+/// 误差落回半径内侧，被判定为「已在柱体内」而反复去穿透/弹起（旧版卡柱的直接诱因）。
+const GOAL_FRAME_SKIN: f32 = 0.012;
+/// 法向撞击速度低于此值视为轻触/贴柱滑动，不弹起（避免球在柱面上每帧 2 mm 抖动）。
+const POST_BOUNCE_MIN_VN: f32 = 1.1;
+/// 金属柱法向恢复系数与撞击瞬间切向摩擦损失。
+const POST_RESTITUTION: f32 = 0.72;
+const POST_TANGENT_FRIC: f32 = 0.08;
+
+/// 线段 `[a, b]` 与静态胶囊体 `[axis_a, axis_b]`（半径 `radius`）的首次接触。
+/// 返回 `(命中参数 t∈[0,1], 接触点, 单位法线, 起点是否已嵌入柱体)`。
+/// 沿轨迹取 16 段采样并二分细化进入点，用于高速射门（单帧位移可大于碰撞半径）防穿透。
+fn sweep_capsule_contact(
+    a: Vec3,
+    b: Vec3,
     axis_a: Vec3,
     axis_b: Vec3,
     radius: f32,
-) -> Option<(Vec3, Vec3)> {
-    let d = bp.sub(prev_bp);
-    let steps = 16i32;
-    let mut last_t = 0.0f32;
+) -> Option<(f32, Vec3, Vec3, bool)> {
+    let d = b.sub(a);
+    let fallback = if d.xz_len() > 1e-4 {
+        Vec3::new(-d.x, 0.0, -d.z).normalize_or(Vec3::X)
+    } else {
+        Vec3::X
+    };
     let normal_at = |q: Vec3| -> Vec3 {
         let c = closest_point_on_segment_3d(q, axis_a, axis_b);
-        q.sub(c).normalize_or(if d.xz_len() > 1e-4 {
-            Vec3::new(-d.x, 0.0, -d.z).normalize_or(Vec3::X)
+        let off = q.sub(c);
+        if off.len() > 1e-5 {
+            off.normalize_or(fallback)
         } else {
-            Vec3::X
-        })
+            fallback
+        }
     };
+    // 胶囊包围盒与线段包围盒快速排斥（绝大多数帧在此退出）
+    let pad = radius + GOAL_FRAME_SKIN;
+    let (cmin_x, cmax_x) = (axis_a.x.min(axis_b.x) - pad, axis_a.x.max(axis_b.x) + pad);
+    let (cmin_y, cmax_y) = (axis_a.y.min(axis_b.y) - pad, axis_a.y.max(axis_b.y) + pad);
+    let (cmin_z, cmax_z) = (axis_a.z.min(axis_b.z) - pad, axis_a.z.max(axis_b.z) + pad);
+    if a.x.min(b.x) > cmax_x
+        || a.x.max(b.x) < cmin_x
+        || a.y.min(b.y) > cmax_y
+        || a.y.max(b.y) < cmin_y
+        || a.z.min(b.z) > cmax_z
+        || a.z.max(b.z) < cmin_z
+    {
+        return None;
+    }
+    let steps = 16i32;
+    let mut last_t = 0.0f32;
     for k in 0..=steps {
         let t = k as f32 / steps as f32;
-        let q = prev_bp.add(d.scale(t));
+        let q = a.add(d.scale(t));
         let c = closest_point_on_segment_3d(q, axis_a, axis_b);
         if q.dist(c) < radius {
             if k == 0 {
-                return Some((q, normal_at(q)));
+                return Some((0.0, q, normal_at(q), true));
             }
-            // 在 (last_t, t) 内二分找进入边界的时刻
             let (mut lo, mut hi) = (last_t, t);
             for _ in 0..10 {
                 let mid = 0.5 * (lo + hi);
-                let qm = prev_bp.add(d.scale(mid));
+                let qm = a.add(d.scale(mid));
                 let cm = closest_point_on_segment_3d(qm, axis_a, axis_b);
                 if qm.dist(cm) < radius {
                     hi = mid;
@@ -6159,12 +6164,110 @@ fn swept_ball_vs_capsule(
                     lo = mid;
                 }
             }
-            let hit = prev_bp.add(d.scale(hi));
-            return Some((hit, normal_at(hit)));
+            let hit = a.add(d.scale(hi));
+            return Some((hi, hit, normal_at(hit), false));
         }
         last_t = t;
     }
     None
+}
+
+/// 球与一侧球门框架（两根立柱 + 横梁）的连续碰撞求解，返回 `(最终位置, 最终速度, 是否实质撞击)`。
+///
+/// 行为约定：
+/// - 命中后把球沿法线推出 `GOAL_FRAME_SKIN`，球心不再停在碰撞半径边界上（杜绝下一帧
+///   起点被判为已嵌入柱体而把位置钉回旧起点，导致球卡在门柱/横梁上）；
+/// - 只有真正从外部以超过 `POST_BOUNCE_MIN_VN` 的法向速度撞入才做弹性反射（e=0.72）
+///   并施加一次性切向摩擦；贴柱滑动/轻触/去穿透只消去朝内法向分量，切向不逐帧重衰减；
+/// - 三根胶囊按时间顺序迭代求解：先处理最早命中的面，再用反射后的速度走完本帧剩余
+///   时间去检测其余胶囊，门柱顶与横梁端部圆角交接处不会互相抢位；
+/// - 柱顶/横梁顶是几何不稳定平衡点：球心几乎正压柱顶且水平速度很小时给一点朝场内的
+///   水平扰动，让球自然滚落，不会永久平衡停在横梁顶上。
+fn resolve_goal_frame(prev: Vec3, pos: Vec3, vel: Vec3, dt: f32, side: f32) -> (Vec3, Vec3, bool) {
+    let gx = side * PITCH_HALF_X;
+    let radius = POST_RADIUS + BALL_RADIUS;
+    // 左柱、右柱、横梁（横梁端部圆角与立柱顶自然衔接）
+    let caps: [(Vec3, Vec3, bool); 3] = [
+        (Vec3::new(gx, 0.0, -GOAL_HALF_Z), Vec3::new(gx, GOAL_HEIGHT, -GOAL_HALF_Z), false),
+        (Vec3::new(gx, 0.0, GOAL_HALF_Z), Vec3::new(gx, GOAL_HEIGHT, GOAL_HALF_Z), false),
+        (Vec3::new(gx, GOAL_HEIGHT, -GOAL_HALF_Z), Vec3::new(gx, GOAL_HEIGHT, GOAL_HALF_Z), true),
+    ];
+    // 整段位移的包围盒远离本侧球门框架：直接返回（绝大多数帧走这里）
+    let pad = radius + GOAL_FRAME_SKIN + 0.05;
+    if prev.x.min(pos.x) > gx + pad
+        || prev.x.max(pos.x) < gx - pad
+        || prev.z.min(pos.z) > GOAL_HALF_Z + pad
+        || prev.z.max(pos.z) < -GOAL_HALF_Z - pad
+        || prev.y.min(pos.y) > GOAL_HEIGHT + pad
+        || prev.y.max(pos.y) < -pad
+    {
+        return (pos, vel, false);
+    }
+
+    let mut seg_a = prev;
+    let mut seg_b = pos;
+    let mut vel_cur = vel;
+    let mut rem_t = dt;
+    let mut final_pos = pos;
+    let mut hit_sound = false;
+
+    for _ in 0..4 {
+        // 找本段位移上最早接触的胶囊
+        let mut best: Option<(f32, Vec3, Vec3, bool, usize)> = None;
+        for (ci, &(ca, cb, _)) in caps.iter().enumerate() {
+            if let Some((t, q, n, inside)) = sweep_capsule_contact(seg_a, seg_b, ca, cb, radius) {
+                if best.map_or(true, |(bt, ..)| t < bt - 1e-5) {
+                    best = Some((t, q, n, inside, ci));
+                }
+            }
+        }
+        let Some((t, q, n, inside, ci)) = best else {
+            final_pos = seg_b;
+            break;
+        };
+        let (ca, cb, _is_bar) = caps[ci];
+        let axis_c = closest_point_on_segment_3d(q, ca, cb);
+        // 推出到碰撞半径外一个皮肤层：非嵌入时接触点已在半径边界，再外推皮肤层；
+        // 嵌入时（球被其他逻辑瞬移进柱体）沿法线整体推回表面 + 皮肤层。
+        let np = if inside {
+            axis_c.add(n.scale(radius + GOAL_FRAME_SKIN))
+        } else {
+            q.add(n.scale(GOAL_FRAME_SKIN))
+        };
+
+        let vn = vel_cur.dot(n);
+        if vn < 0.0 {
+            let vt = vel_cur.sub(n.scale(vn));
+            if !inside && -vn > POST_BOUNCE_MIN_VN {
+                // 高速撞击：法向弹性反射 + 一次性切向摩擦
+                vel_cur = vel_cur
+                    .sub(n.scale((1.0 + POST_RESTITUTION) * vn))
+                    .sub(vt.scale(POST_TANGENT_FRIC));
+                hit_sound = true;
+            } else {
+                // 贴柱滑动 / 轻触 / 去穿透：只消去朝内法向分量，切向仅按时间轻微衰减
+                let slide = (-0.6 * rem_t).exp();
+                vel_cur = vt.scale(slide);
+            }
+        }
+
+        // 柱顶/横梁顶不稳定平衡：近乎正压圆顶且水平速度很小时给一点朝场内的水平扰动，
+        // 否则球会以 n=(0,1,0) 的竖直法线永久平衡停在横梁/立柱顶上。
+        if n.y > 0.985 && vel_cur.xz_len() < 0.35 {
+            vel_cur.x -= side * 0.45;
+        }
+
+        // 用碰撞后的速度走完本帧剩余时间，继续检测其余胶囊（门柱↔横梁角部）
+        let rem = rem_t * (1.0 - t);
+        seg_a = np;
+        seg_b = np.add(vel_cur.scale(rem));
+        final_pos = seg_b;
+        rem_t = rem;
+        if rem <= 1e-5 {
+            break;
+        }
+    }
+    (final_pos, vel_cur, hit_sound)
 }
 
 /// 连续扫掠球轨迹 [prev_bp, bp] 与胶囊体 [cap_a, cap_b, radius] 的首次碰撞点。
