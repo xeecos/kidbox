@@ -1,0 +1,7 @@
+numpy>=1.26
+maturin>=1.7,<2.0
+# Windows RTX 4060 CUDA (cu128)
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch
+tensorboard
+pyyaml

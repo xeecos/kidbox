@@ -1,0 +1,8 @@
+[package]
+name = "football-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure deterministic 3D football physics, rules, and simulation core (zero GUI/OS dependencies)"
+
+[dependencies]

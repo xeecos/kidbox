@@ -634,7 +634,7 @@ pub fn draw_match_hud(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, vp: Mat4, s
         pos2(mrect.left() + u * mrect.width(), mrect.top() + v * mrect.height())
     };
     for pl in &sim.players {
-        if pl.red_card {
+        if !pl.is_available() {
             continue;
         }
         let col = if pl.team == 0 {

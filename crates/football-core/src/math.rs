@@ -435,45 +435,4 @@ pub fn lerp_angle(from: f32, to: f32, t: f32) -> f32 {
     from + angle_diff(from, to) * t
 }
 
-/// 轻量确定性 xorshift32 随机数发生器。
-#[derive(Clone, Debug)]
-pub struct Rng(pub u32);
-
-impl Rng {
-    #[inline]
-    pub fn new(seed: u32) -> Self {
-        Self(seed.max(1))
-    }
-
-    #[inline]
-    pub fn next_u32(&mut self) -> u32 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.0 = x;
-        x
-    }
-
-    /// `[0.0, 1.0]` 均匀分布。
-    #[inline]
-    pub fn f32(&mut self) -> f32 {
-        (self.next_u32() & 0x00ff_ffff) as f32 / 16_777_215.0
-    }
-
-    /// `[min, max]` 均匀分布。
-    #[inline]
-    pub fn range(&mut self, min: f32, max: f32) -> f32 {
-        min + (max - min) * self.f32()
-    }
-
-    /// `[0, upper)` 整数。
-    #[inline]
-    pub fn usize(&mut self, upper: usize) -> usize {
-        if upper == 0 {
-            0
-        } else {
-            (self.next_u32() as usize) % upper
-        }
-    }
-}
+pub use crate::rng::{ChaCha8Rng, Rng};

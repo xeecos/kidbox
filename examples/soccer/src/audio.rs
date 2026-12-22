@@ -17,24 +17,7 @@ const SAMPLE_RATE: f32 = 44_100.0;
 const CHUNK_FRAMES: usize = 735; // 1 帧 @ 60Hz ≈ 16.67ms
 const PREFILL_BYTES: usize = 4851 * 4; // 110ms 预填静音，兼顾蓝牙 A2DP quantum
 
-#[derive(Clone, Copy, Debug)]
-pub enum Sfx {
-    KickSoft,
-    KickHard,
-    Header,
-    PostHit,
-    NetSwish,
-    SlideTackle,
-    WhistleShort,
-    WhistleDouble,
-    WhistleLong,
-    CrowdCheer,
-    CrowdOoh,
-    CrowdBoo,
-    MenuMove,
-    MenuConfirm,
-    MenuBack,
-}
+pub use football_core::events::Sfx;
 
 struct Voice {
     kind: Sfx,

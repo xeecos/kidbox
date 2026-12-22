@@ -38,5 +38,9 @@ rustc-ice-*.txt
 # vendored 子项目的构建缓存
 /vendor/psoxide/target/
 
-# Python 缓存
+# Python 缓存与离线训练隔离环境
 __pycache__/
+/training/.venv/
+/training/out/
+/crates/football-gym-pyo3/target/
+*.pyd

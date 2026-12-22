@@ -120,7 +120,7 @@ fn compute_offside_line_u(sim: &MatchSim, attacking_team: usize) -> f32 {
     let mut max2 = -PITCH_HALF_X;
     for s in 0..11 {
         let j = opp * 11 + s;
-        if sim.players[j].red_card {
+        if !sim.players[j].is_available() {
             continue;
         }
         let u = sim.players[j].pos.x * atk;
@@ -147,7 +147,7 @@ fn build_team_block(sim: &MatchSim, team: usize, has_team_ball: bool) -> TeamBlo
     let mut deepest_opp_u = PITCH_HALF_X;
     for s in 1..11 {
         let j = opp * 11 + s;
-        if sim.players[j].red_card {
+        if !sim.players[j].is_available() {
             continue;
         }
         let u = sim.players[j].pos.x * atk;
@@ -184,6 +184,24 @@ fn build_team_block(sim: &MatchSim, team: usize, has_team_ball: bool) -> TeamBlo
     }
 }
 
+/// 计算指定球队 11 名球员当前的动态阵型锚点（复用于 `obs_v1` 观测特征提取）。
+pub fn compute_team_anchors(sim: &MatchSim, team: usize) -> [Vec3; 11] {
+    let bp = sim.ball.pos;
+    let has_team_ball = sim
+        .ball
+        .owner
+        .map(|o| o / 11 == team)
+        .unwrap_or(sim.ball.last_touch_team == team);
+    let blk = build_team_block(sim, team, has_team_ball);
+    let mut anchors = [Vec3::ZERO; 11];
+    anchors[0] = Vec3::new(-blk.atk * (PITCH_HALF_X - 2.0), 0.0, 0.0);
+    for slot in 1..11 {
+        let p = &sim.players[team * 11 + slot];
+        anchors[slot] = blk.zonal_anchor(p.home_anchor, p.role, bp);
+    }
+    anchors
+}
+
 fn assign_def_roles(
     sim: &MatchSim,
     team: usize,
@@ -200,7 +218,7 @@ fn assign_def_roles(
 
     let is_eligible = |slot: usize| -> bool {
         let i = team * 11 + slot;
-        !sim.players[i].red_card && !(team == 0 && !sim.cfg.ai_home && i == sim.active_home)
+        sim.players[i].is_available() && !(team == 0 && !sim.cfg.ai_home && i == sim.active_home)
     };
 
     // 1) 机会拦截者：对方传球飞行中（owner 无、pass_team 有），最快到达拦截点的球员全速冲抢。
@@ -231,7 +249,7 @@ fn assign_def_roles(
     let human_pressing = team == 0
         && !sim.cfg.ai_home
         && sim.active_home != 0
-        && !sim.players[sim.active_home].red_card
+        && sim.players[sim.active_home].is_available()
         && sim.players[sim.active_home].pos.dist_xz(bp) < 8.5
         && sim.players[sim.active_home].pos.x * atk <= ball_u + 2.0;
 
@@ -314,7 +332,7 @@ fn assign_def_roles(
         let mut best_threat = -1e9f32;
         for os in 1..11 {
             let j = opp * 11 + os;
-            if j == oi || sim.players[j].red_card {
+            if j == oi || !sim.players[j].is_available() {
                 continue;
             }
             let op = sim.players[j].pos;
@@ -365,7 +383,7 @@ fn assign_def_roles(
         let mut best_threat = -1e9f32;
         for os in 1..11 {
             let j = opp * 11 + os;
-            if Some(j) == owner || Some(j) == screened_opp || sim.players[j].red_card {
+            if Some(j) == owner || Some(j) == screened_opp || !sim.players[j].is_available() {
                 continue;
             }
             if marked_opps[..marked_n].contains(&j) {
@@ -434,7 +452,7 @@ fn assign_atk_roles(sim: &MatchSim, team: usize, block: &TeamBlock) -> [AtkRole;
 
     let is_eligible = |slot: usize| -> bool {
         let i = team * 11 + slot;
-        !sim.players[i].red_card
+        sim.players[i].is_available()
             && owner != Some(i)
             && !(team == 0 && !sim.cfg.ai_home && i == sim.active_home)
     };
@@ -535,7 +553,7 @@ fn assign_atk_roles(sim: &MatchSim, team: usize, block: &TeamBlock) -> [AtkRole;
 /// - 已在禁区外但挡在门将前方（身前 9.5m、横向 ±3.4m 走廊）或贴身 2.4m 内的对手：侧向让开 ≥4.2m；
 /// - 退区目标若仍落在门将正前方走廊内（从禁区前沿出去时常见），改为侧向让开，
 ///   确保门将走到大禁区线附近发球时面前是空的。
-pub(crate) fn gk_retreat_target(sim: &MatchSim, i: usize, gk_idx: usize) -> Option<Vec3> {
+pub fn gk_retreat_target(sim: &MatchSim, i: usize, gk_idx: usize) -> Option<Vec3> {
     let gk_team = sim.players[gk_idx].team;
     let p = &sim.players[i];
     if p.team == gk_team || p.role == PlayerRole::Gk {
@@ -608,7 +626,7 @@ pub(crate) fn gk_retreat_target(sim: &MatchSim, i: usize, gk_idx: usize) -> Opti
 fn spread_off_ball_target(sim: &MatchSim, i: usize, team: usize, target: Vec3) -> Vec3 {
     let mut tp = target;
     for j in (team * 11)..(team * 11 + 11) {
-        if j == i || sim.players[j].red_card || sim.players[j].role == PlayerRole::Gk {
+        if j == i || !sim.players[j].is_available() || sim.players[j].role == PlayerRole::Gk {
             continue;
         }
         if sim.ball.owner == Some(j) {
@@ -638,7 +656,7 @@ fn select_loose_chaser(sim: &MatchSim, team: usize, bp: Vec3) -> Option<usize> {
     let mut best: Option<(usize, f32)> = None;
     for slot in 1..11 {
         let i = team * 11 + slot;
-        if sim.players[i].red_card {
+        if !sim.players[i].is_available() {
             continue;
         }
         if team == 0 && !sim.cfg.ai_home && i == sim.active_home {
@@ -661,13 +679,13 @@ fn select_loose_chaser(sim: &MatchSim, team: usize, bp: Vec3) -> Option<usize> {
     }
     if team == 0 && !sim.cfg.ai_home {
         let ah = sim.active_home;
-        if ah > 0 && ah < 11 && !sim.players[ah].red_card {
+        if ah > 0 && ah < 11 && sim.players[ah].is_available() {
             let ah_spd = sim.players[ah].move_speed_cap(true, false).max(1.0);
             let ah_d = sim.players[ah].pos.dist_xz(bp);
             let ah_t = ah_d / ah_spd;
             let mut nearest_opp_d = f32::MAX;
             for oi in 11..22 {
-                if !sim.players[oi].red_card {
+                if sim.players[oi].is_available() {
                     nearest_opp_d = nearest_opp_d.min(sim.players[oi].pos.dist_xz(bp));
                 }
             }
@@ -737,7 +755,7 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
     if let Some(oi) = owner {
         let team = oi / 11;
         let is_ai = team == 1 || sim.cfg.ai_home;
-        if is_ai && sim.players[oi].role != PlayerRole::Gk {
+        if is_ai && !sim.cfg.external_outfield_ai[team] && sim.players[oi].role != PlayerRole::Gk {
             ai_ball_carrier(sim, oi, dt, diff, can_decide);
         }
     }
@@ -745,7 +763,7 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
     // 2) 全场无球 AI 球员移动、逼抢、盯人、抢断与门将逻辑
     for i in 0..22 {
         let p_role = sim.players[i].role;
-        if sim.players[i].red_card {
+        if !sim.players[i].is_available() {
             continue;
         }
         let team = i / 11;
@@ -820,6 +838,11 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
                 };
                 p.steer_with_inertia(Vec3::ZERO, 0.0, dt, look_ang);
             }
+            continue;
+        }
+
+        // 外场由外部控制器接管时，仍保留上方门将逻辑与门将抱球强制退区规则
+        if sim.cfg.external_outfield_ai[team] {
             continue;
         }
 
@@ -976,7 +999,7 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
                     let opp = 1 - team;
                     for os in 1..11 {
                         let oi = opp * 11 + os;
-                        if !sim.players[oi].red_card
+                        if sim.players[oi].is_available()
                             && point_to_segment_dist_xz(sim.players[oi].pos, bp, tp) < 2.2
                         {
                             tp.z = (tp.z + side_f * 3.0)
@@ -1101,7 +1124,7 @@ pub fn evaluate_best_pass_target(sim: &MatchSim, oi: usize) -> Option<(usize, f3
 
     for slot in 1..11 {
         let m = team * 11 + slot;
-        if m == oi || sim.players[m].red_card {
+        if m == oi || !sim.players[m].is_available() {
             continue;
         }
         let mp = sim.players[m].pos;
@@ -1115,7 +1138,7 @@ pub fn evaluate_best_pass_target(sim: &MatchSim, oi: usize) -> Option<(usize, f3
         let mut recv_space = f32::MAX;
         for os in 1..11 {
             let j = opp * 11 + os;
-            if sim.players[j].red_card {
+            if !sim.players[j].is_available() {
                 continue;
             }
             let op = sim.players[j].pos;
@@ -1200,7 +1223,7 @@ pub fn evaluate_best_pass_target(sim: &MatchSim, oi: usize) -> Option<(usize, f3
             let mut space_open = true;
             for os in 1..11 {
                 let j = opp * 11 + os;
-                if !sim.players[j].red_card && sim.players[j].pos.dist_xz(lead_pt) < 3.8 {
+                if sim.players[j].is_available() && sim.players[j].pos.dist_xz(lead_pt) < 3.8 {
                     space_open = false;
                     break;
                 }
@@ -1260,7 +1283,7 @@ fn ai_ball_carrier(sim: &mut MatchSim, oi: usize, dt: f32, diff: f32, can_decide
     let mut nearest_opp = f32::MAX;
     for s in 0..11 {
         let j = opp * 11 + s;
-        if sim.players[j].red_card {
+        if !sim.players[j].is_available() {
             continue;
         }
         let d = sim.players[j].pos.dist_xz(pos);
@@ -1306,7 +1329,7 @@ fn ai_ball_carrier(sim: &mut MatchSim, oi: usize, dt: f32, diff: f32, can_decide
         let mut shot_lane_clear = f32::MAX;
         for os in 1..11 {
             let j = opp * 11 + os;
-            if sim.players[j].red_card {
+            if !sim.players[j].is_available() {
                 continue;
             }
             let op = sim.players[j].pos;
@@ -1356,7 +1379,7 @@ fn ai_ball_carrier(sim: &mut MatchSim, oi: usize, dt: f32, diff: f32, can_decide
             let mut box_mates = 0usize;
             for s in 1..11 {
                 let m = team * 11 + s;
-                if m == oi || sim.players[m].red_card {
+                if m == oi || !sim.players[m].is_available() {
                     continue;
                 }
                 let mp = sim.players[m].pos;
@@ -1464,7 +1487,7 @@ fn ai_ball_carrier(sim: &mut MatchSim, oi: usize, dt: f32, diff: f32, can_decide
         // 防守球员斥力避让
         for os in 0..11 {
             let j = opp * 11 + os;
-            if sim.players[j].red_card {
+            if !sim.players[j].is_available() {
                 continue;
             }
             let rel_x = sim.players[j].pos.x - pos.x;
@@ -1499,7 +1522,7 @@ fn ai_ball_carrier(sim: &mut MatchSim, oi: usize, dt: f32, diff: f32, can_decide
 /// 按与 `step_ball_physics` 一致的重力、空气阻力、马格努斯旋转与草皮弹跳/滚阻模型，
 /// 预测无主球到达指定 X 平面（门将拦截平面）的时间、交点位置与速度。
 /// 门将读球误差幅度（米，阶段 3.4 旋钮）：gk 属性越低、难度越低、离门越远，预判落点偏移越大。
-pub(crate) fn gk_read_error(gk: f32, diff: f32, dist_line: f32) -> f32 {
+pub fn gk_read_error(gk: f32, diff: f32, dist_line: f32) -> f32 {
     let dist_scale = (dist_line / 28.0).clamp(0.25, 1.3);
     ((1.0 - gk).max(0.0) * 0.55 + (1.0 - diff).max(0.0) * 0.18) * dist_scale
 }
@@ -1548,7 +1571,7 @@ fn predict_ball_cross_x(
     None
 }
 
-pub(crate) fn update_goalkeeper(sim: &mut MatchSim, gk_idx: usize, dt: f32, diff: f32) {
+pub fn update_goalkeeper(sim: &mut MatchSim, gk_idx: usize, dt: f32, diff: f32) {
     if matches!(
         sim.players[gk_idx].action,
         PlayerAction::GkDiving
@@ -1630,7 +1653,7 @@ pub(crate) fn update_goalkeeper(sim: &mut MatchSim, gk_idx: usize, dt: f32, diff
         let mut mate_closer = false;
         for slot in 1..11 {
             let mi = team * 11 + slot;
-            if !sim.players[mi].red_card && sim.players[mi].pos.dist_xz(bp) + 1.5 < gk_d {
+            if sim.players[mi].is_available() && sim.players[mi].pos.dist_xz(bp) + 1.5 < gk_d {
                 mate_closer = true;
                 break;
             }
@@ -1679,7 +1702,7 @@ pub fn select_best_throw_in_target(
     let mut best_score = -1e9f32;
     for slot in 1..11 {
         let i = team * 11 + slot;
-        if i == taker || sim.players[i].red_card {
+        if i == taker || !sim.players[i].is_available() {
             continue;
         }
         let mp = sim.players[i].pos;
@@ -1707,7 +1730,7 @@ pub fn select_best_throw_in_target(
         let mut lane_clear = f32::MAX;
         for os in 0..11 {
             let j = opp * 11 + os;
-            if sim.players[j].red_card {
+            if !sim.players[j].is_available() {
                 continue;
             }
             let op = sim.players[j].pos;
@@ -1759,7 +1782,7 @@ pub fn update_throw_in_ai(sim: &mut MatchSim, dt: f32) {
     let mut is_recv = [false; 11];
     for slot in 1..11 {
         let i = team * 11 + slot;
-        if i == taker || sim.players[i].red_card {
+        if i == taker || !sim.players[i].is_available() {
             continue;
         }
         let d = sim.players[i].pos.dist_xz(throw_pos);
@@ -1844,7 +1867,7 @@ pub fn update_throw_in_ai(sim: &mut MatchSim, dt: f32) {
     let bp = sim.ball.pos;
     for slot in 1..11 {
         let idx = team * 11 + slot;
-        if idx == taker || is_recv[slot] || sim.players[idx].red_card {
+        if idx == taker || is_recv[slot] || !sim.players[idx].is_available() {
             continue;
         }
         let anchor = atk_block.zonal_anchor(sim.players[idx].home_anchor, sim.players[idx].role, bp);
@@ -1892,7 +1915,7 @@ pub fn update_throw_in_ai(sim: &mut MatchSim, dt: f32) {
                 continue;
             }
             let d_idx = opp * 11 + d_slot;
-            if sim.players[d_idx].red_card {
+            if !sim.players[d_idx].is_available() {
                 continue;
             }
             let d = sim.players[d_idx].pos.dist_xz(recv_pos);
@@ -1951,7 +1974,7 @@ pub fn update_throw_in_ai(sim: &mut MatchSim, dt: f32) {
             continue;
         }
         let d_idx = opp * 11 + d_slot;
-        if sim.players[d_idx].red_card {
+        if !sim.players[d_idx].is_available() {
             continue;
         }
         let d = sim.players[d_idx].pos.dist_xz(screen_pos);
@@ -1987,7 +2010,7 @@ pub fn update_throw_in_ai(sim: &mut MatchSim, dt: f32) {
             continue;
         }
         let d_idx = opp * 11 + d_slot;
-        if sim.players[d_idx].red_card {
+        if !sim.players[d_idx].is_available() {
             continue;
         }
         let anchor = def_block.zonal_anchor(sim.players[d_idx].home_anchor, sim.players[d_idx].role, bp);

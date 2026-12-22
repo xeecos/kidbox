@@ -1,0 +1,21 @@
+[package]
+name = "football-gym-pyo3"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "High-throughput multi-core PyO3 + rust-numpy bridge for football-core"
+
+[lib]
+name = "football_gym"
+crate-type = ["cdylib"]
+
+[dependencies]
+football-core = { path = "../football-core" }
+pyo3 = { version = "0.24", features = ["extension-module"] }
+numpy = "0.24"
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

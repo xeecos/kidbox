@@ -4,16 +4,14 @@
 //!   soccer [--font <字体.ttf>] [--stats]
 //!   soccer --headless <帧数> [--demo] [--shot <输出.ppm>]
 
-mod ai;
 mod audio;
 mod hud;
 mod input;
-mod math;
-mod physics;
 mod record;
 mod renderer;
-mod sim;
-mod teams;
+pub(crate) use football_core::{math, replay, sim, teams};
+#[cfg(test)]
+pub(crate) use football_core::ai;
 
 use audio::{AudioOut, Sfx};
 use eframe::egui;
@@ -22,7 +20,7 @@ use hud::{CupState, ScreenState};
 use input::{FrameInput, InputHub};
 use record::{RecordOptions, Recorder, DEFAULT_RECORD_FPS, DEFAULT_RECORD_MAX_WIDTH, RECORD_JPEG_QUALITY};
 use renderer::{RenderSnapshot, SoccerGl};
-use sim::{Difficulty, MatchConfig, MatchPhase, MatchSim, TimeOfDay, PITCH_HALF_X, PITCH_HALF_Z};
+use sim::{Difficulty, MatchConfig, MatchPhase, MatchSim, TimeOfDay, FIXED_DT, PITCH_HALF_X, PITCH_HALF_Z};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,7 +28,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use teams::TEAMS;
 
-const FIXED_DT: f32 = 1.0 / 60.0;
 /// 主界面无操作超过该秒数后自动进入 CPU vs CPU 自动比赛模式。
 const TITLE_IDLE_AUTO_SECS: f32 = 30.0;
 
@@ -57,6 +54,8 @@ struct Cli {
     difficulty: Option<Difficulty>,
     /// 桌面窗口内尺寸 `宽x高`（默认 1280x720；低配机器录制时可调小以提帧率）
     window: Option<(u32, u32)>,
+    /// 确定性录像回放路径（`.kbrep`）
+    replay: Option<PathBuf>,
     shot: Option<PathBuf>,
     stats: bool,
 }
@@ -159,10 +158,15 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
                 cli.window = Some((w, h));
             }
             "--stats" => cli.stats = true,
+            "--replay" => {
+                cli.replay = Some(PathBuf::from(
+                    args.next().ok_or("--replay 需要 .kbrep 录像文件路径")?,
+                ));
+            }
             "--shot" => cli.shot = Some(PathBuf::from(args.next().ok_or("--shot 需要路径")?)),
             "-h" | "--help" => {
                 println!(
-                    "KidBox 实况足球 3D\n用法:\n  soccer [--font <字体>] [--stats] [--auto] [--match-mins <分钟>] [--seed <整数>]\n         [--record <输出.avi>] [--record-fps <1-60>] [--record-width <像素|0>] [--record-seconds <秒>] [--quit-after-match]\n  soccer --headless <帧数> [--demo|--auto] [--match-mins <分钟>] [--seed <整数>] [--shot <输出.ppm>]\n\n说明:\n  --auto              CPU vs CPU 自动比赛（CPU 双方 AI，半场/加时自动推进，点球双方 AI 主罚）\n  --seed <n>          指定首场比赛的模拟随机种子（复现同一场比赛/录像；后续场次按 LCG 递推）\n  --difficulty <d>    覆盖 AI 难度：beginner / amateur / professional / top（默认 amateur）\n  --window <WxH>      桌面窗口内尺寸（默认 1280x720；录屏低配机可调小提帧率）\n  --record <path>     本地录像（MJPEG AVI，含 3D 画面与 HUD；F9 可随时开始/停止）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
+                    "KidBox 实况足球 3D\n用法:\n  soccer [--font <字体>] [--stats] [--auto] [--match-mins <分钟>] [--seed <整数>]\n         [--record <输出.avi>] [--record-fps <1-60>] [--record-width <像素|0>] [--record-seconds <秒>] [--quit-after-match]\n  soccer --headless <帧数> [--demo|--auto] [--match-mins <分钟>] [--seed <整数>] [--shot <输出.ppm>]\n\n说明:\n  --auto              CPU vs CPU 自动比赛（CPU 双方 AI，半场/加时自动推进，点球双方 AI 主罚）\n  --seed <n>          指定首场比赛的模拟随机种子（复现同一场比赛/录像；后续场次按 LCG 递推）\n  --difficulty <d>    覆盖 AI 难度：beginner / amateur / professional / top（默认 amateur）\n  --window <WxH>      桌面窗口内尺寸（默认 1280x720；录屏低配机可调小提帧率）\n  --record <path>     本地录像（MJPEG AVI，含 3D 画面与 HUD；F9 可随时开始/停止）\n  --replay <path>     回放 .kbrep 确定性录像（可与 --headless 或 --record/--quit-after-match 同用）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
                 );
                 std::process::exit(0);
             }
@@ -252,6 +256,8 @@ struct SoccerApp {
     quit_after_match: bool,
     /// `--seed`：首场比赛使用的指定种子（用后清空，后续场次按 LCG 递推）
     first_seed: Option<u32>,
+    /// 当前确定性 `.kbrep` 回放器（None = 正常实时比赛）
+    replay_player: Option<replay::ReplayPlayer>,
 }
 
 /// 启动选项（由 CLI 归一化而来）。
@@ -264,6 +270,7 @@ struct RunOptions {
     match_mins: Option<f32>,
     seed: Option<u32>,
     difficulty: Option<Difficulty>,
+    replay: Option<PathBuf>,
 }
 
 impl Default for RunOptions {
@@ -277,6 +284,7 @@ impl Default for RunOptions {
             match_mins: None,
             seed: None,
             difficulty: None,
+            replay: None,
         }
     }
 }
@@ -342,8 +350,9 @@ impl SoccerApp {
             exit_after_record: false,
             quit_after_match: run.quit_after_match,
             first_seed: run.seed,
+            replay_player: None,
         };
-        // 先启动录像再开自动比赛，保证开场哨也在视频里
+        // 先启动录像再开自动比赛/回放，保证开场哨也在视频里
         if let Some(opts) = run.record {
             app.start_recording(opts, run.record_seconds);
         } else if let Some(secs) = run.record_seconds {
@@ -353,7 +362,24 @@ impl SoccerApp {
             opts.max_width = app.rec_max_width;
             app.start_recording(opts, Some(secs));
         }
-        if run.auto_start {
+        if let Some(path) = run.replay {
+            match replay::ReplayData::load(&path) {
+                Ok(data) => {
+                    let (rsim, rp) = replay::ReplayPlayer::new(data, false);
+                    app.sim = rsim;
+                    app.sim.title_demo = false;
+                    app.sim
+                        .push_banner("REPLAY", "确定性录像回放", [120, 220, 255], 2.0);
+                    app.replay_player = Some(rp);
+                    app.screen = ScreenState::InMatch;
+                    app.auto_mode = false;
+                    app.auto_restart_timer = 0.0;
+                }
+                Err(e) => {
+                    eprintln!("[soccer] 加载 .kbrep 录像失败 ({}): {e}", path.display());
+                }
+            }
+        } else if run.auto_start {
             app.launch_auto_match();
         }
         app
@@ -448,6 +474,7 @@ impl SoccerApp {
         self.auto_mode = false;
         self.auto_restart_timer = 0.0;
         self.title_idle_secs = 0.0;
+        self.replay_player = None;
     }
 
     fn launch_match(&mut self, mut cfg: MatchConfig) {
@@ -767,6 +794,37 @@ impl eframe::App for SoccerApp {
         if self.screen == ScreenState::InMatch {
             if inp.exit {
                 self.start_title_demo();
+            } else if self.replay_player.is_some() {
+                if inp.select.pressed {
+                    self.sim.camera.mode = self.sim.camera.mode.next();
+                }
+                self.accum = (self.accum + raw_dt).min(0.06);
+                while self.accum >= FIXED_DT {
+                    if let Some(rp) = &mut self.replay_player {
+                        rp.step_frame(&mut self.sim);
+                    }
+                    self.accum -= FIXED_DT;
+                }
+                for sfx in self.sim.take_sfx() {
+                    self.audio.play(sfx);
+                }
+                self.audio.set_excitement(self.sim.crowd_excitement);
+
+                let finished = self
+                    .replay_player
+                    .as_ref()
+                    .map(|rp| rp.is_finished())
+                    .unwrap_or(true)
+                    || self.sim.phase == MatchPhase::FullTime;
+                if finished {
+                    self.auto_restart_timer += raw_dt;
+                    if self.quit_after_match && self.auto_restart_timer >= 2.0 {
+                        self.stop_recording();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                } else {
+                    self.auto_restart_timer = 0.0;
+                }
             } else if inp.start.pressed && !matches!(self.sim.phase, MatchPhase::Replay | MatchPhase::GoalScored | MatchPhase::HalfTime | MatchPhase::FullTime) {
                 self.screen = ScreenState::PauseOverlay;
                 self.cursor = 0;
@@ -955,6 +1013,51 @@ impl eframe::App for SoccerApp {
 }
 
 fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
+    if let Some(path) = &cli.replay {
+        let data = replay::ReplayData::load(path)
+            .map_err(|e| format!("加载 .kbrep 失败 ({}): {e}", path.display()))?;
+        let (mut sim, mut rp) = replay::ReplayPlayer::new(data, false);
+        let t0 = Instant::now();
+        let mut played_frames = 0u32;
+        loop {
+            if (frames > 0 && played_frames >= frames)
+                || rp.is_finished()
+                || sim.phase == MatchPhase::FullTime
+            {
+                break;
+            }
+            let more = rp.step_frame(&mut sim);
+            played_frames += 1;
+            if !sim.ball.pos.is_finite() || !sim.ball.vel.is_finite() {
+                return Err("回放球物理出现 NaN/Inf".to_string());
+            }
+            for p in &sim.players {
+                if !p.pos.is_finite() || !p.vel.is_finite() {
+                    return Err(format!("回放球员 {} 位置/速度出现 NaN/Inf", p.name));
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let checksum = replay::sim_state_checksum(&sim);
+        let (done_steps, total_steps) = rp.progress();
+        println!(
+            "[soccer] replay {} 完成: {played_frames} 帧 ({done_steps}/{total_steps} 决策步, {ms:.1} ms) | 比分 {}-{} | 射门 {}-{} | 传球 {}-{} | 球 ({:.3},{:.3},{:.3}) | checksum={checksum:016x}",
+            path.display(),
+            sim.score[0],
+            sim.score[1],
+            sim.stats[0].shots,
+            sim.stats[1].shots,
+            sim.stats[0].passes,
+            sim.stats[1].passes,
+            sim.ball.pos.x,
+            sim.ball.pos.y,
+            sim.ball.pos.z,
+        );
+        return Ok(());
+    }
     let mut cfg = MatchConfig::default();
     cfg.ai_home = cli.demo || cli.auto_play;
     cfg.auto_play = cli.auto_play;
@@ -1197,6 +1300,7 @@ fn main() {
         match_mins: cli.match_mins,
         seed: cli.seed,
         difficulty: cli.difficulty,
+        replay: cli.replay.clone(),
     };
     if let Err(e) = eframe::run_native(
         "实况足球 3D",
@@ -6027,5 +6131,13 @@ mod tests {
         let mut d = FrameInput::default();
         d.move_vec = crate::math::Vec2::new(0.8, 0.0);
         assert!(d.any_activity(), "方向/摇杆输入应算操作");
+    }
+
+    #[test]
+    fn cli_parses_replay_flag() {
+        let cli = parse_cli_args(["--headless", "0", "--replay", "demo.kbrep"].map(String::from)).unwrap();
+        assert_eq!(cli.headless, Some(0));
+        assert_eq!(cli.replay, Some(PathBuf::from("demo.kbrep")));
+        assert!(parse_cli_args(["--replay"].map(String::from)).is_err());
     }
 }

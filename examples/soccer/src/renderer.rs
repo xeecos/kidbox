@@ -97,7 +97,7 @@ impl RenderSnapshot {
 
         // 22 名球员
         for p in &sim.players {
-            if p.red_card {
+            if !p.is_available() {
                 continue;
             }
             let kit = match (p.team, p.role) {
@@ -168,7 +168,7 @@ impl RenderSnapshot {
         // 半透明阴影、脚下光圈、瞄准轨迹、照明光晕
         let mut amesh = MeshBuf::new();
         for p in &sim.players {
-            if p.red_card {
+            if !p.is_available() {
                 continue;
             }
             add_shadow_disc(&mut amesh, p.pos.x, p.pos.z, 0.56, 0.36);

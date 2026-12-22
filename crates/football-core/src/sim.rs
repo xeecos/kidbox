@@ -1,6 +1,6 @@
 //! WE2002 风格 11v11 足球物理、规则、状态机、定位球、点球大战、回放缓冲与相机控制。
 
-use crate::audio::Sfx;
+use crate::events::Sfx;
 use crate::input::FrameInput;
 use crate::math::{angle_diff, lerp, lerp_angle, look_at, mat4_mul, perspective, wrap_angle, Mat4, Quat, Rng, Vec2, Vec3};
 use crate::physics::{self, BallTuning};
@@ -25,6 +25,10 @@ pub const GRAVITY: f32 = 13.0;
 pub const PLAYER_RADIUS: f32 = 0.44;
 pub const GK_DIVE_RECOVER_DUR: f32 = 0.96;
 pub const MAX_REPLAY_FRAMES: usize = 300; // 5s @ 60Hz
+/// 固定物理步长（60Hz）。
+pub const FIXED_DT: f32 = 1.0 / 60.0;
+/// 默认高层 AI 决策间隔（每 6 帧 = 10Hz 触发一次决策）。
+pub const DEFAULT_DECISION_INTERVAL: u32 = 6;
 /// 短传练习中上抢的客队防守球员（客队 15 号，非门将）。
 pub const PRACTICE_CHASER_IDX: usize = 15;
 
@@ -215,6 +219,16 @@ pub struct MatchConfig {
     pub auto_play: bool,
     /// 回退到重构前的球体物理参数（`BallTuning::legacy()`），用于 A/B 对比。
     pub legacy_ball_physics: bool,
+    /// 使用无外部依赖的 `ChaCha8Rng`（支持 `(seed, stream)` 独立并行流）。
+    pub use_chacha_rng: bool,
+    /// 快速无头模式：跳过录像缓冲、横幅、相机、音效队列、球网波纹等纯表现逻辑，并隐含跳过回放阶段。
+    pub fast_headless: bool,
+    /// 跳过进球回放阶段（`GoalScored` 后直接开球）。
+    pub skip_replays: bool,
+    /// 高层 AI 决策间隔（物理帧数，默认 6 帧 = 10Hz；合法范围 1..=12）。
+    pub decision_interval: u32,
+    /// 某队外场球员是否由外部控制器接管（仍保留门将逻辑与门将抱球退区规则）。
+    pub external_outfield_ai: [bool; 2],
 }
 
 impl Default for MatchConfig {
@@ -236,6 +250,11 @@ impl Default for MatchConfig {
             practice_mode: false,
             auto_play: false,
             legacy_ball_physics: false,
+            use_chacha_rng: false,
+            fast_headless: false,
+            skip_replays: false,
+            decision_interval: DEFAULT_DECISION_INTERVAL,
+            external_outfield_ai: [false, false],
         }
     }
 }
@@ -348,6 +367,8 @@ pub struct Player {
     pub kick_cd: f32,
     pub yellow_cards: u8,
     pub red_card: bool,
+    /// 本局是否激活参与（用于小场/课程模式与红牌纪律状态解耦）。
+    pub active: bool,
     pub one_two_sprint: f32,
     pub dive_dir: f32, // -1 left / +1 right along Z
     pub has_ball: bool,
@@ -379,6 +400,12 @@ pub struct Player {
 }
 
 impl Player {
+    /// 球员本局是否处于可上场参与状态（已激活且未被红牌罚下）。
+    #[inline]
+    pub fn is_available(&self) -> bool {
+        self.active && !self.red_card
+    }
+
     pub fn forward(&self) -> Vec3 {
         Vec3::new(self.facing.cos(), 0.0, self.facing.sin())
     }
@@ -858,8 +885,27 @@ pub struct MatchSim {
     pub ball_tuning: BallTuning,
 }
 
+/// 双频步进返回摘要。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepSummary {
+    pub substeps: u32,
+    pub score_delta: [u32; 2],
+    pub phase: MatchPhase,
+    pub frame_count: u64,
+    pub match_ended: bool,
+}
+
 impl MatchSim {
     pub fn new(cfg: MatchConfig, seed: u32) -> Self {
+        Self::new_seeded(cfg, seed as u64, 0)
+    }
+
+    pub fn new_chacha(mut cfg: MatchConfig, seed: u64, stream: u64) -> Self {
+        cfg.use_chacha_rng = true;
+        Self::new_seeded(cfg, seed, stream)
+    }
+
+    pub fn new_seeded(cfg: MatchConfig, seed: u64, stream: u64) -> Self {
         let mut cfg = cfg;
         if cfg.auto_play {
             // 自动比赛：双方均由 AI 驱动，且不进入练习/点球专用入口
@@ -872,7 +918,11 @@ impl MatchSim {
         } else {
             BallTuning::v2()
         };
-        let mut rng = Rng::new(seed);
+        let mut rng = if cfg.use_chacha_rng {
+            Rng::chacha8(seed, stream)
+        } else {
+            Rng::new(seed as u32)
+        };
         let home_def = &TEAMS[cfg.home_team % TEAMS.len()];
         let away_def = &TEAMS[cfg.away_team % TEAMS.len()];
         let home_kit = home_def.home_kit;
@@ -925,6 +975,7 @@ impl MatchSim {
                     kick_cd: 0.0,
                     yellow_cards: 0,
                     red_card: false,
+                    active: true,
                     one_two_sprint: 0.0,
                     dive_dir: 0.0,
                     has_ball: false,
@@ -986,7 +1037,11 @@ impl MatchSim {
             net_ripple_pos: Vec3::ZERO,
             net_ripple_amp: 0.0,
             net_ripple_time: 0.0,
-            replay_buf: VecDeque::with_capacity(MAX_REPLAY_FRAMES + 4),
+            replay_buf: if cfg.fast_headless || cfg.skip_replays {
+                VecDeque::new()
+            } else {
+                VecDeque::with_capacity(MAX_REPLAY_FRAMES + 4)
+            },
             replay_cursor: 0.0,
             replay_active: false,
             replay_goal_team: 0,
@@ -994,7 +1049,11 @@ impl MatchSim {
             banner: None,
             camera: CameraState::default(),
             crowd_excitement: 0.22,
-            sfx_queue: Vec::with_capacity(16),
+            sfx_queue: if cfg.fast_headless {
+                Vec::new()
+            } else {
+                Vec::with_capacity(16)
+            },
             rng,
             frame_count: 0,
             title_demo: false,
@@ -1073,6 +1132,7 @@ impl MatchSim {
             p.knock_on_timer = 0.0;
             p.dribble_kick_timer = 0.0;
             p.bump_cd = 0.0;
+            p.active = true;
             p.red_card = true;
         }
 
@@ -1159,7 +1219,7 @@ impl MatchSim {
 
         // 短传练习的客队抢球者：追球压迫 / 贴身抢断 / 抢下后带开
         if self.practice_drill == PracticeDrill::ShortPass
-            && !self.players[PRACTICE_CHASER_IDX].red_card
+            && self.players[PRACTICE_CHASER_IDX].is_available()
         {
             self.step_practice_chaser(PRACTICE_CHASER_IDX, dt, diff);
         }
@@ -1167,7 +1227,7 @@ impl MatchSim {
         let bp = self.ball.pos;
         let t_wave = self.frame_count as f32 * 0.03;
         for i in 1..11 {
-            if self.players[i].red_card {
+            if !self.players[i].is_available() {
                 continue;
             }
             self.players[i].stamina = 1.0;
@@ -1369,7 +1429,7 @@ impl MatchSim {
         self.players.iter().any(|p| {
             let dx = (p.pos.x - gx) * inw;
             p.team != gk_team
-                && !p.red_card
+                && p.is_available()
                 && p.role != PlayerRole::Gk
                 && dx > -1.0
                 && dx < PENALTY_BOX_X + margin
@@ -1384,7 +1444,7 @@ impl MatchSim {
         let gk_pos = gk.pos;
         let inw = self.attack_dir(gk.team);
         !self.players.iter().any(|p| {
-            if p.team == gk.team || p.red_card || p.role == PlayerRole::Gk {
+            if p.team == gk.team || !p.is_available() || p.role == PlayerRole::Gk {
                 return false;
             }
             let ahead = (p.pos.x - gk_pos.x) * inw;
@@ -1393,11 +1453,60 @@ impl MatchSim {
         })
     }
 
+    pub fn set_active_slots(&mut self, home_slots: &[usize], away_slots: &[usize]) {
+        for p in &mut self.players {
+            p.active = false;
+            p.has_ball = false;
+            p.vel = Vec3::ZERO;
+            p.pos = Vec3::new(0.0, 0.0, 44.0);
+        }
+        for &slot in home_slots {
+            if slot < 11 {
+                self.players[slot].active = true;
+            }
+        }
+        for &slot in away_slots {
+            if slot < 11 {
+                self.players[11 + slot].active = true;
+            }
+        }
+        if let Some(o) = self.ball.owner {
+            if !self.players[o].is_available() {
+                self.ball.owner = None;
+            }
+        }
+        if !self.players[self.active_home].is_available() {
+            let next_home = (1..11)
+                .rev()
+                .find(|&i| self.players[i].is_available())
+                .or_else(|| (0..11).find(|&i| self.players[i].is_available()))
+                .unwrap_or(0);
+            self.active_home = next_home;
+        }
+    }
+
+    pub fn available_player_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.players
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.is_available().then_some(i))
+    }
+
+    #[inline]
+    fn push_sfx(&mut self, sfx: Sfx) {
+        if !self.cfg.fast_headless {
+            self.sfx_queue.push(sfx);
+        }
+    }
+
     pub fn take_sfx(&mut self) -> Vec<Sfx> {
         std::mem::take(&mut self.sfx_queue)
     }
 
     pub fn push_banner(&mut self, title: impl Into<String>, subtitle: impl Into<String>, color: [u8; 3], dur: f32) {
+        if self.cfg.fast_headless {
+            return;
+        }
         self.banner = Some(Banner {
             title: title.into(),
             subtitle: subtitle.into(),
@@ -1468,7 +1577,7 @@ impl MatchSim {
             p.ai_cached_target = Vec3::ZERO;
             p.facing = if dir > 0.0 { 0.0 } else { PI };
 
-            if p.red_card {
+            if !p.is_available() {
                 p.pos = Vec3::new(0.0, 0.0, 44.0);
                 continue;
             }
@@ -1492,10 +1601,31 @@ impl MatchSim {
                 p.pos = Vec3::new(x, 0.0, z);
             }
         }
-        self.set_piece_taker = kicking_team * 11 + 10;
+        let taker_base = kicking_team * 11;
+        let taker = if self.players[taker_base + 10].is_available() {
+            taker_base + 10
+        } else {
+            (1..11)
+                .rev()
+                .map(|s| taker_base + s)
+                .find(|&i| self.players[i].is_available())
+                .or_else(|| (0..11).map(|s| taker_base + s).find(|&i| self.players[i].is_available()))
+                .unwrap_or(taker_base)
+        };
+        let taker_dir = self.attack_dir(kicking_team);
+        if taker % 11 != 10 && taker % 11 != 0 && self.players[taker].is_available() {
+            self.players[taker].pos = Vec3::new(-taker_dir * 0.7, 0.0, 0.0);
+        }
+        self.set_piece_taker = taker;
         self.players[self.set_piece_taker].action = PlayerAction::SetPiece;
         if kicking_team == 0 {
-            self.active_home = 10;
+            self.active_home = taker;
+        } else if !self.players[self.active_home].is_available() {
+            self.active_home = (1..11)
+                .rev()
+                .find(|&i| self.players[i].is_available())
+                .or_else(|| (0..11).find(|&i| self.players[i].is_available()))
+                .unwrap_or(0);
         }
         self.ref_pos = Vec3::new(-2.0, 0.0, 12.0);
         self.ref_facing = -FRAC_PI_2;
@@ -1528,7 +1658,7 @@ impl MatchSim {
         });
         self.setup_shootout_kick();
         self.push_banner("点球大战", "PENALTY SHOOTOUT", [255, 212, 64], 2.0);
-        self.sfx_queue.push(Sfx::WhistleShort);
+        self.push_sfx(Sfx::WhistleShort);
     }
 
     fn setup_shootout_kick(&mut self) {
@@ -1598,31 +1728,42 @@ impl MatchSim {
 
     /// 固定步长主更新（推荐 dt = 1.0 / 60.0）。
     pub fn step(&mut self, dt: f32, input: &FrameInput) {
+        self.step_with_hook(dt, input, |_, _| {});
+    }
+
+    /// 带外场控制回调的固定步长更新：在 `MatchPhase::Playing` 期间、AI 更新之前触发 `hook`。
+    pub fn step_with_hook<F>(&mut self, dt: f32, input: &FrameInput, hook: F)
+    where
+        F: FnMut(&mut MatchSim, f32),
+    {
         self.frame_count = self.frame_count.wrapping_add(1);
-        self.corner_flag_phase += dt * 2.8;
         self.post_hit_cd = (self.post_hit_cd - dt).max(0.0);
 
-        // 更新横幅
-        if let Some(b) = &mut self.banner {
-            b.timer -= dt;
-            if b.timer <= 0.0 {
-                self.banner = None;
-            }
-        }
+        if !self.cfg.fast_headless {
+            self.corner_flag_phase += dt * 2.8;
 
-        // 球网波纹衰减
-        if self.net_ripple_amp > 0.001 {
-            self.net_ripple_time += dt;
-            self.net_ripple_amp *= (-dt * 2.4).exp();
-        } else {
-            self.net_ripple_amp = 0.0;
-            self.net_ripple_team = None;
+            // 更新横幅
+            if let Some(b) = &mut self.banner {
+                b.timer -= dt;
+                if b.timer <= 0.0 {
+                    self.banner = None;
+                }
+            }
+
+            // 球网波纹衰减
+            if self.net_ripple_amp > 0.001 {
+                self.net_ripple_time += dt;
+                self.net_ripple_amp *= (-dt * 2.4).exp();
+            } else {
+                self.net_ripple_amp = 0.0;
+                self.net_ripple_team = None;
+            }
         }
 
         // 视角切换
         if input.select.pressed && !self.title_demo {
             self.camera.mode = self.camera.mode.next();
-            self.sfx_queue.push(Sfx::MenuMove);
+            self.push_sfx(Sfx::MenuMove);
             self.push_banner("视角切换", self.camera.mode.label_zh(), [140, 210, 255], 1.1);
         }
 
@@ -1631,7 +1772,7 @@ impl MatchSim {
             if input.tactics.pressed {
                 let next = self.practice_drill.next();
                 self.setup_practice_drill(next);
-                self.sfx_queue.push(Sfx::MenuMove);
+                self.push_sfx(Sfx::MenuMove);
             }
             if input.switch.pressed {
                 self.l1_combo_used = false;
@@ -1646,18 +1787,20 @@ impl MatchSim {
             }
             if input.switch.released && !self.l1_combo_used {
                 self.setup_practice_drill(self.practice_drill);
-                self.sfx_queue.push(Sfx::MenuMove);
+                self.push_sfx(Sfx::MenuMove);
             }
         } else if input.tactics.pressed && !self.title_demo && !self.cfg.ai_home {
             self.home_mentality = self.home_mentality.cycle();
-            self.sfx_queue.push(Sfx::MenuMove);
+            self.push_sfx(Sfx::MenuMove);
             self.push_banner("战术心态", self.home_mentality.label_zh(), [255, 224, 120], 1.0);
         }
 
         // 氛围热度随球距球门接近度变化
-        let goal_prox = (self.ball.pos.x.abs() / PITCH_HALF_X).clamp(0.0, 1.0);
-        let base_exc = 0.14 + goal_prox * 0.28 + if self.ball.was_shot { 0.35 } else { 0.0 };
-        self.crowd_excitement = lerp(self.crowd_excitement, base_exc.clamp(0.1, 1.0), dt * 2.5);
+        if !self.cfg.fast_headless {
+            let goal_prox = (self.ball.pos.x.abs() / PITCH_HALF_X).clamp(0.0, 1.0);
+            let base_exc = 0.14 + goal_prox * 0.28 + if self.ball.was_shot { 0.35 } else { 0.0 };
+            self.crowd_excitement = lerp(self.crowd_excitement, base_exc.clamp(0.1, 1.0), dt * 2.5);
+        }
 
         if self.phase != MatchPhase::Playing {
             self.action_queue.clear();
@@ -1676,14 +1819,18 @@ impl MatchSim {
                 if self.phase_timer <= 0.0
                     || (!self.title_demo && !self.cfg.auto_play && (input.pass.pressed || input.start.pressed))
                 {
-                    if self.replay_buf.len() > 60 && !self.title_demo {
+                    if !self.cfg.fast_headless
+                        && !self.cfg.skip_replays
+                        && self.replay_buf.len() > 60
+                        && !self.title_demo
+                    {
                         self.phase = MatchPhase::Replay;
                         self.replay_active = true;
                         self.replay_cursor = 0.0;
                         self.push_banner("REPLAY", "精彩回放 · 按 ×/Start 跳过", [255, 220, 80], 5.5);
                     } else {
                         self.setup_kickoff(1 - self.replay_goal_team, false);
-                        self.sfx_queue.push(Sfx::WhistleShort);
+                        self.push_sfx(Sfx::WhistleShort);
                     }
                 }
             }
@@ -1731,11 +1878,46 @@ impl MatchSim {
                 }
             }
             MatchPhase::Playing => {
-                self.step_playing(dt, input);
+                self.step_playing_with_hook(dt, input, hook);
             }
         }
 
-        self.update_camera(dt);
+        if !self.cfg.fast_headless {
+            self.update_camera(dt);
+        }
+    }
+
+    /// 双频步进接口：执行 `substeps`（默认 `cfg.decision_interval`，钳位至 `1..=12`）个固定 60Hz 物理帧，
+    /// 每帧在 AI 更新前调用 `apply_substep(sim, substep_idx, FIXED_DT)`，提前结束时（如 `FullTime`）返回。
+    pub fn step_decision<F>(
+        &mut self,
+        substeps: Option<u32>,
+        input: &FrameInput,
+        mut apply_substep: F,
+    ) -> StepSummary
+    where
+        F: FnMut(&mut MatchSim, u32, f32),
+    {
+        let n = substeps.unwrap_or(self.cfg.decision_interval).clamp(1, 12);
+        let start_score = self.score;
+        let mut executed = 0u32;
+        for k in 0..n {
+            self.step_with_hook(FIXED_DT, input, |sim, dt| apply_substep(sim, k, dt));
+            executed += 1;
+            if self.phase == MatchPhase::FullTime {
+                break;
+            }
+        }
+        StepSummary {
+            substeps: executed,
+            score_delta: [
+                self.score[0].saturating_sub(start_score[0]),
+                self.score[1].saturating_sub(start_score[1]),
+            ],
+            phase: self.phase,
+            frame_count: self.frame_count,
+            match_ended: self.phase == MatchPhase::FullTime,
+        }
     }
 
     fn advance_from_halftime(&mut self) {
@@ -1749,7 +1931,7 @@ impl MatchSim {
         }
         self.kickoff_team = 1 - self.kickoff_team;
         self.setup_kickoff(self.kickoff_team, true);
-        self.sfx_queue.push(Sfx::WhistleShort);
+        self.push_sfx(Sfx::WhistleShort);
     }
 
     fn advance_from_et_break(&mut self) {
@@ -1761,7 +1943,7 @@ impl MatchSim {
             p.stamina = (p.stamina + 0.14).min(1.0);
         }
         self.setup_kickoff(1 - self.kickoff_team, true);
-        self.sfx_queue.push(Sfx::WhistleShort);
+        self.push_sfx(Sfx::WhistleShort);
     }
 
     fn step_replay(&mut self, dt: f32, input: &FrameInput) {
@@ -1771,7 +1953,7 @@ impl MatchSim {
             self.replay_active = false;
             self.banner = None;
             self.setup_kickoff(1 - self.replay_goal_team, false);
-            self.sfx_queue.push(Sfx::WhistleShort);
+            self.push_sfx(Sfx::WhistleShort);
             return;
         }
         let rf = &self.replay_buf[idx];
@@ -1801,7 +1983,21 @@ impl MatchSim {
         self.net_ripple_time = rf.net_ripple_time;
     }
 
+    /// 双频步进便利接口：按 `cfg.decision_interval` 执行并由 `action_exec::apply_semantic_actions` 应用语义动作。
+    pub fn step_semantic_decision(
+        &mut self,
+        actions: &[crate::action_exec::SemanticAction; 22],
+        input: &FrameInput,
+    ) -> StepSummary {
+        self.step_decision(None, input, |sim, k, dt| {
+            crate::action_exec::apply_semantic_actions(sim, actions, k, dt);
+        })
+    }
+
     fn record_replay_frame(&mut self) {
+        if self.cfg.fast_headless || self.cfg.skip_replays {
+            return;
+        }
         let mut arr = [ReplayPlayer {
             pos: Vec3::ZERO,
             facing: 0.0,
@@ -1854,7 +2050,7 @@ impl MatchSim {
         let s_pos = self.players[scorer].pos;
         for i in 0..22 {
             let p = &mut self.players[i];
-            if p.red_card {
+            if !p.is_available() {
                 continue;
             }
             if p.team == self.replay_goal_team {
@@ -1896,7 +2092,7 @@ impl MatchSim {
             let taker = self.set_piece_taker;
             let mate = self.find_best_pass_target(taker, Vec2::new(-self.attack_dir(self.set_piece_team), 0.1), false);
             self.phase = MatchPhase::Playing;
-            self.sfx_queue.push(Sfx::WhistleShort);
+            self.push_sfx(Sfx::WhistleShort);
             if let Some(m_idx) = mate {
                 let to_m = self.players[m_idx].pos.sub(self.ball.pos).normalize_or(Vec3::new(-self.attack_dir(self.set_piece_team), 0.0, 0.0));
                 self.kick_ball(taker, to_m.scale(17.0), Vec3::ZERO, false, false);
@@ -1937,7 +2133,7 @@ impl MatchSim {
             let tp = self.set_piece_pos;
             for s in 0..11 {
                 let j = opp * 11 + s;
-                if self.players[j].red_card {
+                if !self.players[j].is_available() {
                     continue;
                 }
                 let d = self.players[j].pos.dist_xz(tp);
@@ -2098,7 +2294,7 @@ impl MatchSim {
         self.players[taker].has_ball = false;
         self.players[taker].action = PlayerAction::Kicking;
         self.players[taker].action_timer = 0.34;
-        self.sfx_queue.push(Sfx::WhistleShort);
+        self.push_sfx(Sfx::WhistleShort);
 
         match phase {
             MatchPhase::PenaltyKick => {
@@ -2249,10 +2445,10 @@ impl MatchSim {
                     self.score[1] += scored as u32;
                 }
                 if scored {
-                    self.sfx_queue.push(Sfx::CrowdCheer);
+                    self.push_sfx(Sfx::CrowdCheer);
                     self.crowd_excitement = 0.95;
                 } else {
-                    self.sfx_queue.push(Sfx::CrowdOoh);
+                    self.push_sfx(Sfx::CrowdOoh);
                     self.crowd_excitement = 0.65;
                 }
                 so.result_banner = Some(scored);
@@ -2277,7 +2473,7 @@ impl MatchSim {
                 if decided {
                     self.winner = Some(if h_s > a_s { 0 } else { 1 });
                     self.phase = MatchPhase::FullTime;
-                    self.sfx_queue.push(Sfx::WhistleLong);
+                    self.push_sfx(Sfx::WhistleLong);
                     self.push_banner("比赛结束", format!("点球大战 {h_s} - {a_s}"), [255, 224, 96], 4.0);
                     self.shootout = Some(so);
                     return;
@@ -2374,12 +2570,15 @@ impl MatchSim {
                 self.ball.vel.x = -self.ball.vel.x * 0.45;
                 self.ball.vel.z += p.dive_dir * 4.5;
                 self.ball.vel.y = self.ball.vel.y.max(2.0);
-                self.sfx_queue.push(Sfx::KickSoft);
+                self.push_sfx(Sfx::KickSoft);
             }
         }
     }
 
-    fn step_playing(&mut self, dt: f32, input: &FrameInput) {
+    fn step_playing_with_hook<F>(&mut self, dt: f32, input: &FrameInput, mut hook: F)
+    where
+        F: FnMut(&mut MatchSim, f32),
+    {
         if self.cfg.practice_mode {
             if self.practice_reset_timer > 0.0 {
                 self.practice_reset_timer -= dt;
@@ -2532,6 +2731,9 @@ impl MatchSim {
             self.apply_human_input(dt, input);
         }
 
+        // 外部控制器/语义动作子步回调（在 AI 更新前执行）
+        hook(self, dt);
+
         // 其余球员 AI 驱动（包括整支客队，及 demo 模式的主队）
         crate::ai::update_team_ai(self, dt);
 
@@ -2568,7 +2770,7 @@ impl MatchSim {
             1 => {
                 self.phase = MatchPhase::HalfTime;
                 self.phase_timer = 3.0;
-                self.sfx_queue.push(Sfx::WhistleDouble);
+                self.push_sfx(Sfx::WhistleDouble);
                 self.push_banner("中场休息", "HALF TIME · 按 ×/Start 继续", [255, 224, 96], 30.0);
             }
             2 => {
@@ -2577,7 +2779,7 @@ impl MatchSim {
                     self.match_clock_secs = 90.0 * 60.0;
                     self.stoppage_secs = 0.0;
                     self.setup_kickoff(self.kickoff_team, true);
-                    self.sfx_queue.push(Sfx::WhistleDouble);
+                    self.push_sfx(Sfx::WhistleDouble);
                     self.push_banner("加时赛", "EXTRA TIME", [255, 196, 64], 2.5);
                 } else if self.score[0] == self.score[1] && self.cfg.penalties_enabled && !self.title_demo {
                     self.start_penalty_shootout();
@@ -2595,7 +2797,7 @@ impl MatchSim {
             3 => {
                 self.phase = MatchPhase::ExtraTimeBreak;
                 self.phase_timer = 2.0;
-                self.sfx_queue.push(Sfx::WhistleShort);
+                self.push_sfx(Sfx::WhistleShort);
                 self.push_banner("加时半场换边", "ET HALF TIME", [255, 212, 80], 10.0);
             }
             _ => {
@@ -2610,7 +2812,7 @@ impl MatchSim {
 
     fn finish_match(&mut self) {
         self.phase = MatchPhase::FullTime;
-        self.sfx_queue.push(Sfx::WhistleLong);
+        self.push_sfx(Sfx::WhistleLong);
         self.crowd_excitement = 0.85;
         self.winner = if self.score[0] > self.score[1] {
             Some(0)
@@ -2637,7 +2839,7 @@ impl MatchSim {
             let mut nearest = 1;
             let mut nearest_d = f32::MAX;
             for i in 1..11 {
-                if self.players[i].red_card {
+                if !self.players[i].is_available() {
                     continue;
                 }
                 let d = self.players[i].pos.dist_xz(self.ball.pos);
@@ -2662,7 +2864,7 @@ impl MatchSim {
             let mut best = None;
             let mut best_d = f32::MAX;
             for i in 1..11 {
-                if i == self.active_home || self.players[i].red_card {
+                if i == self.active_home || !self.players[i].is_available() {
                     continue;
                 }
                 let d = self.players[i].pos.dist_xz(bp);
@@ -2683,7 +2885,7 @@ impl MatchSim {
                 let mut nearest = self.active_home;
                 let mut nearest_d = cur_d;
                 for i in 1..11 {
-                    if self.players[i].red_card {
+                    if !self.players[i].is_available() {
                         continue;
                     }
                     let d = self.players[i].pos.dist_xz(self.ball.pos);
@@ -2702,7 +2904,7 @@ impl MatchSim {
             let mut nearest = self.active_home;
             let mut nearest_d = cur_d;
             for i in 1..11 {
-                if self.players[i].red_card {
+                if !self.players[i].is_available() {
                     continue;
                 }
                 let d = self.players[i].pos.dist_xz(self.ball.pos);
@@ -2719,7 +2921,7 @@ impl MatchSim {
 
     fn apply_human_input(&mut self, dt: f32, input: &FrameInput) {
         let idx = self.active_home;
-        if idx == 0 || self.players[idx].red_card {
+        if idx == 0 || !self.players[idx].is_available() {
             return;
         }
         // 对方门将抱球时，光标球员若在禁区或挡在门将面前：本帧禁用玩家操控
@@ -2752,7 +2954,7 @@ impl MatchSim {
                 if ball_d_xz < 10.5 {
                     let mut nearest_opp_d = f32::MAX;
                     for oi in 11..22 {
-                        if !self.players[oi].red_card {
+                        if self.players[oi].is_available() {
                             let od = self.players[oi].pos.dist_xz(self.ball.pos);
                             if od < nearest_opp_d {
                                 nearest_opp_d = od;
@@ -2957,7 +3159,7 @@ impl MatchSim {
             self.ball.vel = fwd.scale((cur + 4.8).min(12.2));
             self.players[idx].dribble_touch_cd = 0.36;
             self.players[idx].knock_on_timer = 0.55;
-            self.sfx_queue.push(Sfx::KickSoft);
+            self.push_sfx(Sfx::KickSoft);
         }
 
         // 递减预输入队列计时，移除过期指令
@@ -3123,7 +3325,7 @@ impl MatchSim {
                 let mut best = None;
                 let mut best_d = f32::MAX;
                 for i in 1..11 {
-                    if i == idx || self.players[i].red_card {
+                    if i == idx || !self.players[i].is_available() {
                         continue;
                     }
                     let d = self.players[i].pos.dist_xz(bp);
@@ -3402,7 +3604,7 @@ impl MatchSim {
                 let opp = 1 - team;
                 for os in 1..11 {
                     let oi = opp * 11 + os;
-                    if !self.players[oi].red_card && self.players[oi].pos.dist_xz(mid) < 1.8 {
+                    if self.players[oi].is_available() && self.players[oi].pos.dist_xz(mid) < 1.8 {
                         let away_z = if self.players[oi].pos.z >= mid.z { -2.2 } else { 2.2 };
                         lead_pos.z = (lead_pos.z + away_z).clamp(-PITCH_HALF_Z + 2.0, PITCH_HALF_Z - 2.0);
                         break;
@@ -3432,7 +3634,7 @@ impl MatchSim {
                                     let mut near_z = 0.0f32;
                                     for os in 1..11 {
                                         let oi = opp * 11 + os;
-                                        if self.players[oi].red_card {
+                                        if !self.players[oi].is_available() {
                                             continue;
                                         }
                                         let d = self.players[oi].pos.dist_xz(recv_pos);
@@ -3652,7 +3854,7 @@ impl MatchSim {
         for os in 1..11 {
             let oi = (1 - team) * 11 + os;
             let op = &self.players[oi];
-            if op.red_card {
+            if !op.is_available() {
                 continue;
             }
             let d = op.pos.dist_xz(self.players[shooter].pos);
@@ -3749,7 +3951,7 @@ impl MatchSim {
         finesse: bool,
         already_charged: bool,
     ) {
-        if self.ball.owner != Some(shooter) || self.players[shooter].red_card {
+        if self.ball.owner != Some(shooter) || !self.players[shooter].is_available() {
             return;
         }
         let total = if already_charged {
@@ -3778,7 +3980,7 @@ impl MatchSim {
             return;
         };
         if self.ball.owner != Some(ps.shooter)
-            || self.players[ps.shooter].red_card
+            || !self.players[ps.shooter].is_available()
             || self.players[ps.shooter].action != PlayerAction::ShotWindup
         {
             self.pending_shot = None;
@@ -3836,11 +4038,11 @@ impl MatchSim {
         self.ball.shot_team = team;
         self.players[kicker].kick_cd = 0.32;
         if hard {
-            self.sfx_queue.push(Sfx::KickHard);
+            self.push_sfx(Sfx::KickHard);
         } else if self.players[kicker].action == PlayerAction::Jumping {
-            self.sfx_queue.push(Sfx::Header);
+            self.push_sfx(Sfx::Header);
         } else {
-            self.sfx_queue.push(Sfx::KickSoft);
+            self.push_sfx(Sfx::KickSoft);
         }
     }
 
@@ -3947,13 +4149,13 @@ impl MatchSim {
 
     /// 传球/长传/定位球出手时指定接球队友，并平滑将玩家操控光标切至该接球人。
     pub fn assign_pass_receiver(&mut self, team: usize, passer: usize, preferred: Option<usize>) {
-        let valid_pref = preferred.filter(|&i| i / 11 == team && i != passer && !self.players[i].red_card);
+        let valid_pref = preferred.filter(|&i| i / 11 == team && i != passer && self.players[i].is_available());
         let chosen = valid_pref.or_else(|| {
             let mut best = None;
             let mut best_score = f32::MAX;
             for slot in 0..11 {
                 let i = team * 11 + slot;
-                if i == passer || self.players[i].red_card || (slot == 0 && self.players[i].pos.dist_xz(self.ball.pos) > 14.0) {
+                if i == passer || !self.players[i].is_available() || (slot == 0 && self.players[i].pos.dist_xz(self.ball.pos) > 14.0) {
                     continue;
                 }
                 let spd = self.players[i].move_speed_cap(true, false);
@@ -4024,7 +4226,7 @@ impl MatchSim {
         let mut nearest_fallback: Option<(usize, f32)> = None;
         for slot in 0..11 {
             let i = team * 11 + slot;
-            if i == passer || self.players[i].red_card || (is_through && slot == 0) {
+            if i == passer || !self.players[i].is_available() || (is_through && slot == 0) {
                 continue;
             }
             let delta = self.players[i].pos.sub(start);
@@ -4109,7 +4311,7 @@ impl MatchSim {
             self.ball.last_touch_team = team;
             self.ball.last_touch_player = Some(tackler);
             self.stats[team].tackles += 1;
-            self.sfx_queue.push(Sfx::KickSoft);
+            self.push_sfx(Sfx::KickSoft);
         } else if self.rng.f32() < (0.11 - def * 0.08).clamp(0.02, 0.08) && !self.cfg.practice_mode {
             // 抢断未果的犯规率随防守水平降低；练习模式不吹罚犯规，避免打断训练节奏
             self.call_foul(tackler, owner, false);
@@ -4138,7 +4340,7 @@ impl MatchSim {
         self.players[tackler].kick_cd = 0.72;
         self.players[tackler].vel = d.scale(8.6);
         self.players[tackler].facing = d.z.atan2(d.x);
-        self.sfx_queue.push(Sfx::SlideTackle);
+        self.push_sfx(Sfx::SlideTackle);
         self.stats[team].tackles += 1;
     }
 
@@ -4149,8 +4351,8 @@ impl MatchSim {
         self.stats[off_team].fouls += 1;
         self.players[victim].action = PlayerAction::Stumbled;
         self.players[victim].action_timer = 0.85;
-        self.sfx_queue.push(Sfx::WhistleShort);
-        self.sfx_queue.push(Sfx::CrowdBoo);
+        self.push_sfx(Sfx::WhistleShort);
+        self.push_sfx(Sfx::CrowdBoo);
 
         // 红黄牌判定
         if severe && self.rng.f32() < 0.42 {
@@ -4208,7 +4410,7 @@ impl MatchSim {
             p.dribble_touch_cd = 0.0;
             p.possession_time = 0.0;
             p.ai_cached_target = Vec3::ZERO;
-            if p.red_card {
+            if !p.is_available() {
                 continue;
             }
             if i == taker {
@@ -4225,7 +4427,7 @@ impl MatchSim {
             }
         }
         self.push_banner("点球 PENALTY!", "罚球点对决", [255, 86, 86], 2.0);
-        self.sfx_queue.push(Sfx::CrowdCheer);
+        self.push_sfx(Sfx::CrowdCheer);
     }
 
     pub fn start_free_kick(&mut self, team: usize, pos: Vec3) {
@@ -4279,7 +4481,7 @@ impl MatchSim {
         if (gx - clamped.x).abs() < 36.0 {
             for w in 0..3 {
                 let wi = opp * 11 + 2 + w;
-                if !self.players[wi].red_card {
+                if self.players[wi].is_available() {
                     let wp = clamped.add(to_goal.scale(9.2)).add(perp.scale((w as f32 - 1.0) * 0.95));
                     self.players[wi].pos = Vec3::new(wp.x, 0.0, wp.z);
                     self.players[wi].facing = (-to_goal.z).atan2(-to_goal.x);
@@ -4343,7 +4545,7 @@ impl MatchSim {
         let mut mate_dists = [f32::MAX; 3];
         for s in 1..11 {
             let i = team * 11 + s;
-            if i == taker || self.players[i].red_card {
+            if i == taker || !self.players[i].is_available() {
                 continue;
             }
             let d = self.players[i].pos.dist_xz(pos);
@@ -4377,7 +4579,7 @@ impl MatchSim {
         let mut def_dists = [f32::MAX; 3];
         for s in 1..11 {
             let j = opp * 11 + s;
-            if self.players[j].red_card {
+            if !self.players[j].is_available() {
                 continue;
             }
             let d = self.players[j].pos.dist_xz(pos);
@@ -4410,7 +4612,7 @@ impl MatchSim {
         // 其余距离过远的场外球员向发球侧整体横移 30%
         let target_side_z = pos.z + inbound * 18.0;
         for i in 0..22 {
-            if i == taker || i % 11 == 0 || self.players[i].red_card {
+            if i == taker || i % 11 == 0 || !self.players[i].is_available() {
                 continue;
             }
             if self.players[i].pos.dist_xz(pos) > 38.0 {
@@ -4422,7 +4624,7 @@ impl MatchSim {
         // FIFA 第 15 条：开球前任何对手不得站在距发球点 2m 内
         for s in 0..11 {
             let j = opp * 11 + s;
-            if self.players[j].red_card {
+            if !self.players[j].is_available() {
                 continue;
             }
             if self.players[j].pos.dist_xz(pos) < 2.6 {
@@ -4475,7 +4677,7 @@ impl MatchSim {
             p.dribble_touch_cd = 0.0;
             p.possession_time = 0.0;
             p.ai_cached_target = Vec3::ZERO;
-            if p.red_card {
+            if !p.is_available() {
                 continue;
             }
             if i == taker {
@@ -4546,7 +4748,7 @@ impl MatchSim {
         let mut best_score = -1e9f32;
         for slot in 1..11 {
             let i = team * 11 + slot;
-            if self.players[i].red_card {
+            if !self.players[i].is_available() {
                 continue;
             }
             let p = self.players[i].pos;
@@ -4562,7 +4764,7 @@ impl MatchSim {
             let mut min_opp = f32::MAX;
             for os in 1..11 {
                 let oi = opp * 11 + os;
-                if !self.players[oi].red_card {
+                if self.players[oi].is_available() {
                     min_opp = min_opp.min(self.players[oi].pos.dist_xz(p));
                 }
             }
@@ -4580,7 +4782,7 @@ impl MatchSim {
         let mut best_d = f32::MAX;
         for slot in 1..11 {
             let i = team * 11 + slot;
-            if self.players[i].red_card {
+            if !self.players[i].is_available() {
                 continue;
             }
             let d = self.players[i].pos.dist_xz(pos);
@@ -4592,11 +4794,11 @@ impl MatchSim {
         best
     }
 
-    pub(crate) fn step_players(&mut self, dt: f32) {
+    pub fn step_players(&mut self, dt: f32) {
         let bp = self.ball.pos;
         for i in 0..22 {
             let p = &mut self.players[i];
-            if p.red_card {
+            if !p.is_available() {
                 continue;
             }
             p.kick_cd = (p.kick_cd - dt).max(0.0);
@@ -4765,11 +4967,11 @@ impl MatchSim {
 
         // 球员间柔和分离 + 铲球犯规检查
         for i in 0..22 {
-            if self.players[i].red_card {
+            if !self.players[i].is_available() {
                 continue;
             }
             for j in (i + 1)..22 {
-                if self.players[j].red_card {
+                if !self.players[j].is_available() {
                     continue;
                 }
                 let dx = self.players[j].pos.x - self.players[i].pos.x;
@@ -4801,7 +5003,7 @@ impl MatchSim {
                                 self.ball.owner = None;
                                 self.ball.vel = Vec3::new(nx * 6.5, 1.0, nz * 6.5);
                                 self.ball.last_touch_team = self.players[i].team;
-                                self.sfx_queue.push(Sfx::KickSoft);
+                                self.push_sfx(Sfx::KickSoft);
                             }
                         } else if self.players[j].action == PlayerAction::Sliding && self.players[i].action == PlayerAction::Normal {
                             if self.players[i].has_ball && self.players[j].pos.dist_xz(bp) > 0.98 {
@@ -4814,7 +5016,7 @@ impl MatchSim {
                                 self.ball.owner = None;
                                 self.ball.vel = Vec3::new(-nx * 6.5, 1.0, -nz * 6.5);
                                 self.ball.last_touch_team = self.players[j].team;
-                                self.sfx_queue.push(Sfx::KickSoft);
+                                self.push_sfx(Sfx::KickSoft);
                             }
                         } else if self.players[i].action == PlayerAction::Normal
                             && self.players[j].action == PlayerAction::Normal
@@ -4853,7 +5055,7 @@ impl MatchSim {
                                     self.players[j].action_timer = 0.40;
                                 }
                                 if di > 1.0 || dj > 1.0 {
-                                    self.sfx_queue.push(Sfx::KickSoft);
+                                    self.push_sfx(Sfx::KickSoft);
                                 }
                             }
                         }
@@ -5270,8 +5472,8 @@ impl MatchSim {
             self.ball.pos = np;
             self.ball.vel = nv;
             if hit_post && self.post_hit_cd <= 0.0 {
-                self.sfx_queue.push(Sfx::PostHit);
-                self.sfx_queue.push(Sfx::CrowdOoh);
+                self.push_sfx(Sfx::PostHit);
+                self.push_sfx(Sfx::CrowdOoh);
                 self.post_hit_cd = 0.25;
             }
 
@@ -5284,7 +5486,7 @@ impl MatchSim {
                     self.net_ripple_pos = np;
                     self.net_ripple_amp = 0.65;
                     self.net_ripple_time = 0.0;
-                    self.sfx_queue.push(Sfx::NetSwish);
+                    self.push_sfx(Sfx::NetSwish);
                 }
             }
 
@@ -5321,7 +5523,7 @@ impl MatchSim {
                     self.net_ripple_pos = self.ball.pos;
                     self.net_ripple_amp = 0.65;
                     self.net_ripple_time = 0.0;
-                    self.sfx_queue.push(Sfx::NetSwish);
+                    self.push_sfx(Sfx::NetSwish);
                 }
             }
         }
@@ -5347,8 +5549,8 @@ impl MatchSim {
                     if self.cfg.practice_mode {
                         if scoring_team == 0 && self.practice_reset_timer <= 0.0 {
                             self.practice_goals += 1;
-                            self.sfx_queue.push(Sfx::CrowdCheer);
-                            self.sfx_queue.push(Sfx::NetSwish);
+                            self.push_sfx(Sfx::CrowdCheer);
+                            self.push_sfx(Sfx::NetSwish);
                             self.push_banner("GOAL!", "精彩破门！即将重置", [255, 224, 56], 1.4);
                             self.practice_reset_timer = 1.35;
                         }
@@ -5373,14 +5575,14 @@ impl MatchSim {
                 let side_z = self.ball.pos.z;
                 let bx = self.ball.pos.x;
                 let team = 1 - self.ball.last_touch_team;
-                self.sfx_queue.push(Sfx::WhistleShort);
+                self.push_sfx(Sfx::WhistleShort);
                 self.start_throw_in(team, bx, side_z);
             } else if self.ball.pos.x.abs() > PITCH_HALF_X + BALL_RADIUS * 1.1 {
                 let side = self.ball.pos.x.signum();
                 let side_z = self.ball.pos.z;
                 // 判断哪支队伍防守此底线
                 let defending_team = if side * self.home_attack_dir > 0.0 { 1 } else { 0 };
-                self.sfx_queue.push(Sfx::WhistleShort);
+                self.push_sfx(Sfx::WhistleShort);
                 if self.ball.last_touch_team == defending_team {
                     self.start_corner_kick(1 - defending_team, side_z);
                 } else {
@@ -5413,8 +5615,8 @@ impl MatchSim {
         self.phase_timer = 2.6;
         self.pending_shot = None;
         self.crowd_excitement = 1.0;
-        self.sfx_queue.push(Sfx::CrowdCheer);
-        self.sfx_queue.push(Sfx::WhistleShort);
+        self.push_sfx(Sfx::CrowdCheer);
+        self.push_sfx(Sfx::WhistleShort);
         let tname = if scoring_team == 0 {
             self.home_def().name_zh
         } else {
@@ -5428,7 +5630,7 @@ impl MatchSim {
         );
     }
 
-    pub(crate) fn resolve_ball_interactions(&mut self, _dt: f32, prev_bp: Vec3) {
+    pub fn resolve_ball_interactions(&mut self, _dt: f32, prev_bp: Vec3) {
         if let Some(owner) = self.ball.owner {
             self.pass_receiver = None;
             self.pass_lead_pos = None;
@@ -5478,7 +5680,7 @@ impl MatchSim {
                         }
                         self.players[gk_idx].kick_cd = 0.14;
                         self.gk_hold_timer = 0.0;
-                        self.sfx_queue.push(Sfx::KickSoft);
+                        self.push_sfx(Sfx::KickSoft);
                     } else {
                         self.players[gk_idx].kick_cd = 0.35;
                     }
@@ -5492,7 +5694,7 @@ impl MatchSim {
         }
         let bp = self.ball.pos;
         for i in 0..22 {
-            let p_red = self.players[i].red_card;
+            let p_red = !self.players[i].is_available();
             let p_kick_cd = self.players[i].kick_cd;
             let p_action = self.players[i].action;
             if p_red || p_kick_cd > 0.0 || matches!(p_action, PlayerAction::Stumbled | PlayerAction::GkDiveRecover) {
@@ -5578,7 +5780,7 @@ impl MatchSim {
                     self.set_piece_pos = p_pos;
                     self.phase = MatchPhase::Offside;
                     self.phase_timer = 1.4;
-                    self.sfx_queue.push(Sfx::WhistleShort);
+                    self.push_sfx(Sfx::WhistleShort);
                     let p_name = self.players[i].name;
                     self.push_banner("越位 OFFSIDE", p_name, [255, 196, 64], 1.6);
                     self.ball.pass_team = None;
@@ -5617,7 +5819,7 @@ impl MatchSim {
                     self.ball.last_touch_team = p_team;
                     self.ball.last_touch_player = Some(i);
                     self.players[i].kick_cd = 0.24;
-                    self.sfx_queue.push(Sfx::KickSoft);
+                    self.push_sfx(Sfx::KickSoft);
                     return;
                 }
 
@@ -5651,8 +5853,8 @@ impl MatchSim {
                             self.ball.last_touch_player = Some(i);
                             self.ball.was_shot = false;
                             self.players[i].kick_cd = 0.4;
-                            self.sfx_queue.push(Sfx::KickSoft);
-                            self.sfx_queue.push(Sfx::CrowdOoh);
+                            self.push_sfx(Sfx::KickSoft);
+                            self.push_sfx(Sfx::CrowdOoh);
                             return;
                         }
                     } else {
@@ -5767,7 +5969,7 @@ impl MatchSim {
                         );
                         self.ball.pos = hit_pos;
                         if incoming_spd > 9.0 {
-                            self.sfx_queue.push(Sfx::KickSoft);
+                            self.push_sfx(Sfx::KickSoft);
                         }
                     } else {
                         self.players[i].kick_cd = 0.14;
@@ -5803,7 +6005,7 @@ impl MatchSim {
                     );
                     self.ball.pos = hit_pos;
                     if incoming_spd > 9.0 {
-                        self.sfx_queue.push(Sfx::KickSoft);
+                        self.push_sfx(Sfx::KickSoft);
                     }
                 } else {
                     self.players[i].kick_cd = 0.14;
@@ -6311,7 +6513,7 @@ pub fn compute_offside_mask(
     let mut opp_xs: Vec<f32> = Vec::with_capacity(11);
     for slot in 0..11 {
         let p = &players[opp * 11 + slot];
-        if !p.red_card {
+        if p.is_available() {
             opp_xs.push(p.pos.x * attack_dir);
         }
     }
@@ -6323,7 +6525,7 @@ pub fn compute_offside_mask(
     let mut mask = 0u32;
     for slot in 0..11 {
         let i = attacking_team * 11 + slot;
-        if i == passer_idx || players[i].red_card {
+        if i == passer_idx || !players[i].is_available() {
             continue;
         }
         let px = players[i].pos.x * attack_dir;
@@ -6338,4 +6540,156 @@ pub fn compute_offside_mask(
 #[allow(dead_code)]
 fn _keep_angle_diff() -> f32 {
     angle_diff(0.0, 0.0)
+}
+
+#[cfg(test)]
+mod m1_2_tests {
+    use super::*;
+
+    fn assert_vec3_bits_eq(a: Vec3, b: Vec3, label: &str) {
+        assert_eq!(a.x.to_bits(), b.x.to_bits(), "{label}.x mismatch: {a:?} vs {b:?}");
+        assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}.y mismatch: {a:?} vs {b:?}");
+        assert_eq!(a.z.to_bits(), b.z.to_bits(), "{label}.z mismatch: {a:?} vs {b:?}");
+    }
+
+    #[test]
+    fn fast_headless_matches_normal_step_bit_for_bit_when_replays_skipped() {
+        let mut cfg_norm = MatchConfig::default();
+        cfg_norm.auto_play = true;
+        cfg_norm.skip_replays = true;
+        cfg_norm.fast_headless = false;
+
+        let mut cfg_fast = cfg_norm;
+        cfg_fast.fast_headless = true;
+
+        let mut a = MatchSim::new_chacha(cfg_norm, 0x2002_CAFE, 13);
+        let mut b = MatchSim::new_chacha(cfg_fast, 0x2002_CAFE, 13);
+        let empty = FrameInput::default();
+
+        for _ in 0..1200 {
+            a.step(FIXED_DT, &empty);
+            b.step(FIXED_DT, &empty);
+        }
+
+        assert_eq!(a.frame_count, b.frame_count);
+        assert_eq!(a.score, b.score);
+        assert_eq!(a.phase, b.phase);
+        assert_eq!(a.rng, b.rng);
+        assert_vec3_bits_eq(a.ball.pos, b.ball.pos, "ball.pos");
+        assert_vec3_bits_eq(a.ball.vel, b.ball.vel, "ball.vel");
+        assert_vec3_bits_eq(a.ball.spin, b.ball.spin, "ball.spin");
+        for i in 0..22 {
+            assert_vec3_bits_eq(a.players[i].pos, b.players[i].pos, &format!("p[{i}].pos"));
+            assert_vec3_bits_eq(a.players[i].vel, b.players[i].vel, &format!("p[{i}].vel"));
+        }
+        assert!(b.replay_buf.is_empty());
+        assert!(b.sfx_queue.is_empty());
+        assert!(b.banner.is_none());
+    }
+
+    #[test]
+    fn chacha8_envs_with_different_streams_diverge_cleanly() {
+        let mut cfg = MatchConfig::default();
+        cfg.auto_play = true;
+        cfg.fast_headless = true;
+
+        let mut s0a = MatchSim::new_chacha(cfg, 777, 0);
+        let mut s0b = MatchSim::new_chacha(cfg, 777, 0);
+        let mut s1 = MatchSim::new_chacha(cfg, 777, 1);
+        let empty = FrameInput::default();
+
+        assert_eq!(s0a.rng, s0b.rng);
+        assert_ne!(s0a.rng, s1.rng);
+
+        for _ in 0..300 {
+            s0a.step(FIXED_DT, &empty);
+            s0b.step(FIXED_DT, &empty);
+            s1.step(FIXED_DT, &empty);
+        }
+
+        assert_eq!(s0a.rng, s0b.rng);
+        assert_vec3_bits_eq(s0a.ball.pos, s0b.ball.pos, "same_stream.ball.pos");
+        assert_ne!(s0a.rng, s1.rng);
+        let any_diff = (0..22).any(|i| s0a.players[i].pos.dist_xz(s1.players[i].pos) > 1e-3)
+            || s0a.ball.pos.dist_xz(s1.ball.pos) > 1e-3;
+        assert!(any_diff, "different streams should diverge");
+    }
+
+    #[test]
+    fn active_slots_decoupled_from_red_card_supports_small_sided_3v3() {
+        let mut cfg = MatchConfig::default();
+        cfg.auto_play = true;
+        cfg.fast_headless = true;
+        let mut sim = MatchSim::new_chacha(cfg, 42, 0);
+
+        sim.set_active_slots(&[0, 9, 10], &[0, 9, 10]);
+        assert!(sim.players.iter().all(|p| !p.red_card));
+        assert_eq!(sim.available_player_indices().count(), 6);
+
+        sim.setup_kickoff(0, false);
+        assert!(sim.players[sim.set_piece_taker].is_available());
+        let inactive_before: Vec<Vec3> = sim
+            .players
+            .iter()
+            .filter(|p| !p.active)
+            .map(|p| p.pos)
+            .collect();
+
+        let empty = FrameInput::default();
+        for _ in 0..600 {
+            sim.step(FIXED_DT, &empty);
+        }
+
+        assert!(sim.ball.pos.x.is_finite() && sim.ball.pos.y.is_finite() && sim.ball.pos.z.is_finite());
+        let inactive_after: Vec<Vec3> = sim
+            .players
+            .iter()
+            .filter(|p| !p.active)
+            .map(|p| p.pos)
+            .collect();
+        assert_eq!(inactive_before, inactive_after);
+    }
+
+    #[test]
+    fn dual_frequency_step_decision_invokes_hook_and_respects_external_outfield_ai() {
+        let mut cfg = MatchConfig::default();
+        cfg.auto_play = true;
+        cfg.fast_headless = true;
+        cfg.decision_interval = 6;
+        cfg.external_outfield_ai = [true, false];
+
+        let mut sim = MatchSim::new_chacha(cfg, 101, 2);
+        sim.phase = MatchPhase::Playing;
+        sim.home_attack_dir = 1.0;
+        sim.ball.owner = None;
+        sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 18.0);
+        sim.players[10].pos = Vec3::new(-10.0, 0.0, 0.0);
+        sim.players[10].vel = Vec3::ZERO;
+        sim.players[9].pos = Vec3::new(-18.0, 0.0, -8.0);
+        sim.players[9].vel = Vec3::ZERO;
+        let start_x_10 = sim.players[10].pos.x;
+        let start_x_9 = sim.players[9].pos.x;
+        let start_gk_home = sim.players[0].pos;
+        let empty = FrameInput::default();
+
+        let mut hook_calls = 0u32;
+        for _ in 0..20 {
+            let summary = sim.step_decision(None, &empty, |s, _k, dt| {
+                hook_calls += 1;
+                // 仅驱动主队 10 号向 +X 冲刺；9 号保持静止（验证外场未被内部 AI 接管）
+                let p10 = &mut s.players[10];
+                let spd = p10.move_speed_cap(true, false);
+                p10.steer_with_inertia(Vec3::new(1.0, 0.0, 0.0), spd, dt, None);
+            });
+            assert_eq!(summary.substeps, 6);
+            assert!(!summary.match_ended);
+        }
+
+        assert_eq!(hook_calls, 120);
+        assert!(sim.players[10].pos.x > start_x_10 + 4.0, "hook-driven player 10 should advance");
+        assert!((sim.players[9].pos.x - start_x_9).abs() < 0.5, "uncontrolled external player 9 should stay put");
+        assert!(sim.players[0].pos.x.is_finite() && start_gk_home.x.is_finite());
+        // 客队未启用 external_outfield_ai，应正常运行
+        assert!(sim.players[21].pos.x.is_finite());
+    }
 }
