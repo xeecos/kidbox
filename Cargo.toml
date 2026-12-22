@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/kidbox-host", "crates/boxctl", "crates/football-core", "examples/planet3d", "examples/ps1", "examples/soccer"]
+members = ["crates/kidbox-host", "crates/boxctl", "crates/football-core", "crates/football-ai-runtime", "examples/planet3d", "examples/ps1", "examples/soccer"]
 exclude = ["vendor/psoxide", "crates/football-gym-pyo3"]
 
 [workspace.package]
@@ -27,6 +27,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.football-core]
+opt-level = 3
+
+[profile.release.package.football-ai-runtime]
 opt-level = 3
 
 [profile.release.package.kidbox-soccer]

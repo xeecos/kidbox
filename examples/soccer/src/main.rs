@@ -7,6 +7,7 @@
 mod audio;
 mod hud;
 mod input;
+mod neural;
 mod record;
 mod renderer;
 pub(crate) use football_core::{math, replay, sim, teams};
@@ -18,8 +19,10 @@ use eframe::egui;
 use eframe::egui_glow::CallbackFn;
 use hud::{CupState, ScreenState};
 use input::{FrameInput, InputHub};
+use neural::NeuralHub;
 use record::{RecordOptions, Recorder, DEFAULT_RECORD_FPS, DEFAULT_RECORD_MAX_WIDTH, RECORD_JPEG_QUALITY};
 use renderer::{RenderSnapshot, SoccerGl};
+use football_core::scenario::{apply_scenario, ScenarioKind};
 use sim::{Difficulty, MatchConfig, MatchPhase, MatchSim, TimeOfDay, FIXED_DT, PITCH_HALF_X, PITCH_HALF_Z};
 use std::ffi::OsStr;
 use std::io::Write;
@@ -56,6 +59,12 @@ struct Cli {
     window: Option<(u32, u32)>,
     /// 确定性录像回放路径（`.kbrep`）
     replay: Option<PathBuf>,
+    /// 主队神经策略权重（`.kbm`）：`--auto` / `--headless` 下接管主队外场
+    ai_model: Option<PathBuf>,
+    /// 客队神经策略权重（`.kbm`，任意模式下接管客队外场，可与人类主队对战）
+    ai_model_away: Option<PathBuf>,
+    /// 小场/课程场景（1v0/2v1/2v2/3v3/5v5/11v11；默认常规 11v11）
+    scenario: Option<ScenarioKind>,
     shot: Option<PathBuf>,
     stats: bool,
 }
@@ -163,10 +172,31 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
                     args.next().ok_or("--replay 需要 .kbrep 录像文件路径")?,
                 ));
             }
+            "--ai-model" => {
+                cli.ai_model = Some(PathBuf::from(
+                    args.next().ok_or("--ai-model 需要 .kbm 权重文件路径")?,
+                ));
+            }
+            "--ai-model-away" => {
+                cli.ai_model_away = Some(PathBuf::from(
+                    args.next().ok_or("--ai-model-away 需要 .kbm 权重文件路径")?,
+                ));
+            }
+            "--scenario" => {
+                let raw = args.next().ok_or("--scenario 需要场景名（1v0/2v1/2v2/3v3/5v5/11v11）")?;
+                let kind = ScenarioKind::from_name(&raw).ok_or_else(|| {
+                    format!("未知场景 '{raw}'（可选：1v0/2v1/2v2/3v3/5v5/11v11）")
+                })?;
+                cli.scenario = Some(kind);
+            }
             "--shot" => cli.shot = Some(PathBuf::from(args.next().ok_or("--shot 需要路径")?)),
             "-h" | "--help" => {
                 println!(
-                    "KidBox 实况足球 3D\n用法:\n  soccer [--font <字体>] [--stats] [--auto] [--match-mins <分钟>] [--seed <整数>]\n         [--record <输出.avi>] [--record-fps <1-60>] [--record-width <像素|0>] [--record-seconds <秒>] [--quit-after-match]\n  soccer --headless <帧数> [--demo|--auto] [--match-mins <分钟>] [--seed <整数>] [--shot <输出.ppm>]\n\n说明:\n  --auto              CPU vs CPU 自动比赛（CPU 双方 AI，半场/加时自动推进，点球双方 AI 主罚）\n  --seed <n>          指定首场比赛的模拟随机种子（复现同一场比赛/录像；后续场次按 LCG 递推）\n  --difficulty <d>    覆盖 AI 难度：beginner / amateur / professional / top（默认 amateur）\n  --window <WxH>      桌面窗口内尺寸（默认 1280x720；录屏低配机可调小提帧率）\n  --record <path>     本地录像（MJPEG AVI，含 3D 画面与 HUD；F9 可随时开始/停止）\n  --replay <path>     回放 .kbrep 确定性录像（可与 --headless 或 --record/--quit-after-match 同用）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
+                    "KidBox 实况足球 3D\n用法:\n  soccer [--font <字体>] [--stats] [--auto] [--match-mins <分钟>] [--seed <整数>]\n         [--record <输出.avi>] [--record-fps <1-60>] [--record-width <像素|0>] [--record-seconds <秒>] [--quit-after-match]\n  soccer --headless <帧数> [--demo|--auto] [--match-mins <分钟>] [--seed <整数>] [--shot <输出.ppm>]
+         [--ai-model <主队.kbm>] [--ai-model-away <客队.kbm>] [--scenario <1v0|2v1|2v2|3v3|5v5|11v11>]\n\n说明:\n  --auto              CPU vs CPU 自动比赛（CPU 双方 AI，半场/加时自动推进，点球双方 AI 主罚）\n  --seed <n>          指定首场比赛的模拟随机种子（复现同一场比赛/录像；后续场次按 LCG 递推）\n  --difficulty <d>    覆盖 AI 难度：beginner / amateur / professional / top（默认 amateur）\n  --window <WxH>      桌面窗口内尺寸（默认 1280x720；录屏低配机可调小提帧率）\n  --record <path>     本地录像（MJPEG AVI，含 3D 画面与 HUD；F9 可随时开始/停止）\n  --replay <path>     回放 .kbrep 确定性录像（可与 --headless 或 --record/--quit-after-match 同用）
+  --ai-model <path>   主队纯 Rust 神经策略权重（.kbm；在 --auto/--headless 下接管主队外场，门将仍走规则 AI）
+  --ai-model-away <p> 客队神经策略权重（.kbm；任意模式下接管客队外场，可供玩家操控主队对抗）
+  --scenario <name>   小场场景（1v0/2v1/2v2/3v3/5v5/11v11；自动比赛/headless 下可用于验证 3v3 模型）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
                 );
                 std::process::exit(0);
             }
@@ -258,6 +288,10 @@ struct SoccerApp {
     first_seed: Option<u32>,
     /// 当前确定性 `.kbrep` 回放器（None = 正常实时比赛）
     replay_player: Option<replay::ReplayPlayer>,
+    /// 可选神经策略控制器（M2.4：`--ai-model` / `--ai-model-away`）
+    neural: Option<NeuralHub>,
+    /// 可选小场场景（`--scenario`）
+    scenario: Option<ScenarioKind>,
 }
 
 /// 启动选项（由 CLI 归一化而来）。
@@ -271,6 +305,8 @@ struct RunOptions {
     seed: Option<u32>,
     difficulty: Option<Difficulty>,
     replay: Option<PathBuf>,
+    neural: Option<NeuralHub>,
+    scenario: Option<ScenarioKind>,
 }
 
 impl Default for RunOptions {
@@ -285,6 +321,8 @@ impl Default for RunOptions {
             seed: None,
             difficulty: None,
             replay: None,
+            neural: None,
+            scenario: None,
         }
     }
 }
@@ -311,6 +349,7 @@ impl SoccerApp {
         let mut sim = MatchSim::new(demo_cfg, 200206);
         sim.title_demo = true;
         let mut setup_cfg = MatchConfig::default();
+        let mut neural = run.neural;
         if let Some(m) = run.match_mins {
             setup_cfg.match_mins_real = m;
         }
@@ -351,6 +390,8 @@ impl SoccerApp {
             quit_after_match: run.quit_after_match,
             first_seed: run.seed,
             replay_player: None,
+            neural: neural.take(),
+            scenario: run.scenario,
         };
         // 先启动录像再开自动比赛/回放，保证开场哨也在视频里
         if let Some(opts) = run.record {
@@ -440,11 +481,18 @@ impl SoccerApp {
         cfg.auto_play = true;
         cfg.practice_mode = false;
         cfg.penalty_shootout_only = false;
+        if let Some(h) = &mut self.neural {
+            h.configure_match(&mut cfg, true);
+        }
         let seed = match self.first_seed.take() {
             Some(s) => s,
             None => self.next_seed(),
         };
+        if let Some(h) = &mut self.neural {
+            h.reset();
+        }
         self.sim = MatchSim::new(cfg, seed);
+        apply_client_scenario(&mut self.sim, self.scenario);
         self.sim.title_demo = false;
         self.screen = ScreenState::InMatch;
         self.cursor = 0;
@@ -484,8 +532,13 @@ impl SoccerApp {
         }
         cfg.ai_home = false;
         cfg.practice_mode = false;
+        if let Some(h) = &mut self.neural {
+            h.configure_match(&mut cfg, false);
+            h.reset();
+        }
         let seed = self.next_seed();
         self.sim = MatchSim::new(cfg, seed);
+        apply_client_scenario(&mut self.sim, self.scenario);
         self.sim.title_demo = false;
         self.screen = ScreenState::InMatch;
         self.cursor = 0;
@@ -832,7 +885,19 @@ impl eframe::App for SoccerApp {
             } else {
                 self.accum = (self.accum + raw_dt).min(0.06);
                 while self.accum >= FIXED_DT {
-                    self.sim.step(FIXED_DT, &inp);
+                    let use_neural = self
+                        .neural
+                        .as_ref()
+                        .map(|h| h.controls(&self.sim))
+                        .unwrap_or(false);
+                    if use_neural {
+                        if let Some(h) = &mut self.neural {
+                            let sim = &mut self.sim;
+                            sim.step_with_hook(FIXED_DT, &inp, |s, dt| h.on_frame(s, dt));
+                        }
+                    } else {
+                        self.sim.step(FIXED_DT, &inp);
+                    }
                     self.accum -= FIXED_DT;
                 }
                 for sfx in self.sim.take_sfx() {
@@ -1012,7 +1077,16 @@ impl eframe::App for SoccerApp {
     }
 }
 
-fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
+/// 将客户端小场场景应用于新建的 `MatchSim`（`apply_scenario` 会重置比分/统计并直接进入 Playing 态）。
+fn apply_client_scenario(sim: &mut MatchSim, scenario: Option<ScenarioKind>) {
+    if let Some(kind) = scenario {
+        if kind != ScenarioKind::Full11v11 {
+            apply_scenario(sim, kind);
+        }
+    }
+}
+
+fn run_headless(cli: &Cli, frames: u32, mut neural: Option<NeuralHub>) -> Result<(), String> {
     if let Some(path) = &cli.replay {
         let data = replay::ReplayData::load(path)
             .map_err(|e| format!("加载 .kbrep 失败 ({}): {e}", path.display()))?;
@@ -1059,14 +1133,22 @@ fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
         return Ok(());
     }
     let mut cfg = MatchConfig::default();
-    cfg.ai_home = cli.demo || cli.auto_play;
+    let neural_home = neural.as_ref().map(|h| h.has_home()).unwrap_or(false);
+    cfg.ai_home = cli.demo || cli.auto_play || neural_home;
     cfg.auto_play = cli.auto_play;
     cfg.difficulty = cli.difficulty.unwrap_or(Difficulty::Professional);
     if let Some(m) = cli.match_mins {
         cfg.match_mins_real = m;
     }
+    if let Some(h) = &neural {
+        h.configure_match(&mut cfg, true);
+    }
     let mut seed = cli.seed.unwrap_or(20020630);
+    if let Some(h) = &mut neural {
+        h.reset();
+    }
     let mut sim = MatchSim::new(cfg, seed);
+    apply_client_scenario(&mut sim, cli.scenario);
     let empty = FrameInput::default();
     let t0 = Instant::now();
     let mut done_frames = 0u32;
@@ -1075,7 +1157,15 @@ fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
     let mut total_shots = 0u32;
     let team_count = crate::teams::TEAMS.len();
     for _ in 0..frames {
-        sim.step(FIXED_DT, &empty);
+        if let Some(h) = &mut neural {
+            if h.controls(&sim) {
+                sim.step_with_hook(FIXED_DT, &empty, |s, dt| h.on_frame(s, dt));
+            } else {
+                sim.step(FIXED_DT, &empty);
+            }
+        } else {
+            sim.step(FIXED_DT, &empty);
+        }
         done_frames += 1;
         if !sim.ball.pos.is_finite() || !sim.ball.vel.is_finite() {
             return Err("球物理出现 NaN/Inf".to_string());
@@ -1123,7 +1213,11 @@ fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
             }
             cfg.home_formation = crate::teams::TEAMS[cfg.home_team].default_formation;
             cfg.away_formation = crate::teams::TEAMS[cfg.away_team].default_formation;
+            if let Some(h) = &mut neural {
+                h.reset();
+            }
             sim = MatchSim::new(cfg, seed);
+            apply_client_scenario(&mut sim, cli.scenario);
         }
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1138,6 +1232,9 @@ fn run_headless(cli: &Cli, frames: u32) -> Result<(), String> {
         sim.stats[1].passes,
         sim.formatted_clock()
     );
+    if let Some(h) = &neural {
+        println!("[soccer] 纯 Rust 神经推理统计: {}", h.summary());
+    }
     if cli.auto_play {
         let (hp, ap) = sim.possession_pct();
         println!(
@@ -1236,12 +1333,19 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let neural = match NeuralHub::load(cli.ai_model.as_deref(), cli.ai_model_away.as_deref()) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[soccer] {e}");
+            std::process::exit(2);
+        }
+    };
     if let Some(frames) = cli.headless {
         if cli.record.is_some() {
             eprintln!("[soccer] --record 需要图形界面渲染，不能与 --headless 同用");
             std::process::exit(2);
         }
-        if let Err(e) = run_headless(&cli, frames) {
+        if let Err(e) = run_headless(&cli, frames, neural) {
             eprintln!("[soccer] headless 错误: {e}");
             std::process::exit(1);
         }
@@ -1301,6 +1405,8 @@ fn main() {
         seed: cli.seed,
         difficulty: cli.difficulty,
         replay: cli.replay.clone(),
+        neural,
+        scenario: cli.scenario,
     };
     if let Err(e) = eframe::run_native(
         "实况足球 3D",

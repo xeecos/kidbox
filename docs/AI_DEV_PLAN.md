@@ -15,7 +15,7 @@
 | **M2.1** | `obs_v1` 观测特征提取 + 合法动作掩码 + `scenario.rs` + PBRS 奖励 | ✅ 完成 | 6 课程场景（`1v0`–`11v11`）+ 12×8 xT PBRS + `GLOBAL_STATE_DIM=148`；256 并行 `3v3` **135,540 env_steps/s** / `11v11` **98,607 env_steps/s**；`football-core` 34 测 + `kidbox-soccer` 83 测 = **117 测全绿** |
 | **M2.2** | PyTorch MAPPO (CTDE) + 参数共享基线框架 | ✅ 完成 | `torch 2.11.0+cu128`（RTX 4060 CUDA）；`DeepSetsActor` **35,774 参数**；10 轮 1v0 冒烟训练进球率 **0.48 → 0.77**、确定性评测 **1.000 球/局**，且 `.kbrep` v2 回放实测 **1-0**（13 步破门） |
 | **M2.3** | 三阶段小场课程学习（1v0 → 2v1 → 2v2 / 3v3） | ✅ 完成 | `train_curriculum.py`：1v0 晋级（20 轮，1.000 球/局）→ 2v1 晋级（20 轮，0.531 球/局，脚本基线 0.109）→ 3v3 自博弈 100 轮；奖励 v5 + 前场压缩场景 + BC 预热；3v3 审计（64 局 self-play）0.266-0.188、间距 18.2 m、扎堆步 8.8%、前插 9.1/局、传球 1.16（受压完成 0.39）、射门 1.0（射正 97%）、回传 0；`.kbrep` 400 步回放一致；football-core 39 + kidbox-soccer 83 = **122 测全绿** |
-| **M2.4** | `crates/football-ai-runtime` + `.kbm` 扁平权重导出与批量推理 | ⬜ 待开始 | 纯 Rust 零 C++ 依赖 |
+| **M2.4** | `crates/football-ai-runtime` + `.kbm` 扁平权重导出与批量推理 | ✅ 完成 | 纯 Rust 零 C++ 依赖；Golden max abs err **3.34e-6**（标量 4.77e-6）；22 人批量 **98.9 µs**（AVX2+FMA，标量 238.9 µs）；3v3 客户端实战 2-1 / 1-1；`football-core` 39 + `football-ai-runtime` 6 + `kidbox-soccer` 85 = **130 测全绿** |
 | **M3.1** | Entity Self-Attention + GRU 记忆层（Python & Rust 同步） | ⬜ 待开始 | 在线推断陌生队友风格 |
 | **M3.2** | 动态阵型锚点 `TeamBlock` 接入与随机换位跨位置训练 | ⬜ 待开始 | 前锋/中场/后卫通用大脑 |
 | **M3.3** | PFSP 历史对手池 + Elo 天梯 + Cross-Play 种群混编 | ⬜ 待开始 | 掺入旧代际与 `scripted_ai` |
@@ -236,3 +236,49 @@ kidbox/
 - `cargo test -p football-core -p kidbox-soccer`：**122 测全绿**（39 + 83；新增 5 个奖励/势能回归测试：持球溢价排序、近射 xG 优于远射、前传优于回传、无球前插/空当优于扎堆、单人上抢势能）。
 - `verify_m2_1.py` 全通过：6 场景 active 数不变；256 并行 `3v3` **123,400 env_steps/s**（740,402 physics frames/s），`11v11` **91,842 env_steps/s**（≥10k 要求）。
 - `training/tests/test_mappo.py`（CUDA、置换不变性、动作掩码、GAE）全通过。
+
+## 七、M2.4 执行结果（纯 Rust 推理运行时 / `.kbm` / 3D 客户端接入）
+
+### 7.1 交付物
+
+| 模块 | 说明 |
+|---|---|
+| `crates/football-ai-runtime/src/weights.rs` | `.kbm` 格式 `KBM1`：magic/version/meta(`key=value`)/张量表（name+dims+f32 行主序），解析校验 magic/版本/截断/重复/形状；单文件自描述、零外部依赖 |
+| `crates/football-ai-runtime/src/nn.rs` | `ActorNet` 逐算子对齐 `DeepSetsActor`：Entity MLP+ReLU × mask → 队友/对手分组均值池化 → fc1+LN+tanh → fc2+LN+tanh → 4 头；kind logits 按 `action_mask` 填 `-1e9`（整行全非法回退 kind 0）；`forward_batch` 热路径 **零堆分配**；`PolicyAction::from_logits` 贪心解码（仅 Move/Press 用冲刺位、传射用力度位）；x86_64 **AVX2+FMA** / aarch64 **NEON** 点积核 + 纯标量回退 |
+| `crates/football-ai-runtime/src/controller.rs` | `NeuralController`：`extract_obs_into`（obs_v1）→ 本队可用非门将外场球员批量推理 → 与 PyO3 `actions_u8` 同布局的 4 字节 `SemanticAction`；门将与未激活槽位保持空闲 |
+| `crates/football-ai-runtime/src/roster.rs` | `.kbm` 摘要/目录扫描/按名解析（为 M4.3 多难度与风格权重打包预留） |
+| `training/export/export_kbm.py` | PyTorch checkpoint → `.kbm` + Golden 二进制 `KBG1`（含确定性随机输入、边界掩码、logits 与 Python 贪心动作） |
+| `examples/soccer/assets/models/` | `m2_1v0.kbm`、`m2_2v1.kbm`、`m2_3v3.kbm`（各 **35,774 参数 / 140.5 KB**，远小于 M4.3 的 1 MB 单模型预算） |
+| `examples/soccer/src/neural.rs` + CLI | `NeuralHub`：每 `decision_interval`（默认 6 帧=10 Hz）推理一次、期间逐帧复用动作并传子步号（仅子步 0 触发传射/铲球）；新增 `--ai-model`（主队，`--auto`/`--headless`）、`--ai-model-away`（客队，任意模式）、`--scenario <1v0|2v1|2v2|3v3|5v5|11v11>`（小场验证） |
+
+### 7.2 数值对齐（Golden 张量）
+
+- 模型 `m2_3v3.kbm`，48 组确定性输入（含全有效/全空实体掩码、空队友槽位、全 0 `action_mask` 边界），输出 30 维 logits：
+  - SIMD（AVX2+FMA）路径 max abs err = **3.338e-6**（< 1e-5）；
+  - 纯标量回退路径 max abs err = **4.768e-6**（< 1e-5）；
+  - 48/48 组贪心动作 `[kind, move_dir, flags, param]` 与 PyTorch `sample_and_logprob(deterministic=True)` **逐字节一致**。
+- `cargo test -p football-ai-runtime -- --nocapture`：6 测全绿（权重格式往返/坏输入、golden 数值与动作、全 0 动作掩码回退、roster 扫描、控制器仅驱动活跃外场、热路径零再分配）。
+
+### 7.3 性能（主机 RTX 4060 Laptop CPU，release）
+
+| 场景 | 实测 |
+|---|---|
+| `forward_batch` n=22（SIMD） | **98.9 µs/次**（4.5 µs/人） |
+| `forward_batch` n=22（纯标量回退） | 238.9 µs/次（SIMD 加速 2.4×） |
+| `NeuralController::decide` 11v11 单队 10 人 | 49.7 µs/次（摊到 60 Hz 帧 8.3 µs） |
+| 客户端 11v11 双方神经（2×10 人 + obs 提取） | avg 201.8 µs/决策，max 498.2 µs |
+| 客户端 3v3 单队 / 双队 | avg 19.1 µs / 39.1 µs 每决策 |
+
+> 22 人批量前向在主机上远低于 0.5 ms 预算；`aarch64-linux-android` 交叉 `cargo check` 通过（NEON 核已编译）。本机未安装 `aarch64-unknown-linux-gnu` std，**RK3528 真机单帧耗时仍是待实测项**。
+
+### 7.4 3D 客户端实战验证（`examples/soccer --headless`）
+
+| 命令（`--auto`，seed 固定） | 结果 |
+|---|---|
+| `--headless 7200 --scenario 3v3 --ai-model m2_3v3.kbm --match-mins 2 --seed 4242`（主队神经 vs 客队脚本） | **2-1** 胜；射门 3-4、射正 3-4；906 次决策 avg 19.1 µs / max 55.1 µs；7200 帧 63.4 ms（113,613 fps） |
+| `--headless 15000 --scenario 3v3 --ai-model m2_3v3.kbm --ai-model-away m2_3v3.kbm --match-mins 3 --seed 77777`（双方神经自博弈） | **1-1**；射门 6-5、射正 5-5；2075 次决策 avg 39.1 µs / max 312.9 µs；15000 帧 143.1 ms（104,823 fps） |
+| `--headless 4800 --ai-model m2_3v3.kbm --ai-model-away m2_3v3.kbm --match-mins 1 --seed 99`（11v11 稳定性） | 0-0 无 NaN；704 次决策 avg 201.8 µs / max 498.2 µs |
+
+- GUI 冒烟：`soccer --auto --scenario 3v3 --ai-model ... --ai-model-away ... --record target/neural_gui_test.avi --record-seconds 1.5 --window 640x360` 正常渲染与编码（46 帧、0 丢帧）。
+- 说明：`m2_3v3` 是 3v3 前场压缩课程权重，3v3 场景下可稳定进球与对抗；11v11 仅验证接入稳定性与吞吐，其 11v11 战术泛化属于 M3（Self-Attention/GRU + 跨位置训练）范畴。
+- 回归：`cargo test -p football-core -p football-ai-runtime -p kidbox-soccer` = **130 测全绿**（39 + 6 + 85）；`verify_m2_1.py`、`test_mappo.py` 保持通过。

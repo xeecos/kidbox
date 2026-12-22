@@ -18,6 +18,30 @@ WE2002 风格原生 Rust 3D 11v11 实况足球，针对 RK3528（Mali-450 / Lima
 - **球门网连续扫掠碰撞**：侧网/顶网/后网按帧内 `prev→cur` 线段求交（内外两侧都拦截），高速射门不会一帧穿过边网/顶网飞出，也不会从门侧外穿透侧网钻进网内。
 - **程序化球场音效**：PipeWire（`pw-play`）44.1kHz 立体声动态球迷环境音 + 踢球/门柱/球网/哨声/欢呼/嘘声。
 
+## 纯 Rust 神经策略（`.kbm`，M2.4）
+
+`--ai-model` / `--ai-model-away` 可加载由 `training/export/export_kbm.py` 导出的 `.kbm` 权重，经 `crates/football-ai-runtime`（纯 Rust、零 C++ 依赖）在本地 10 Hz 批量推理，接管指定队伍的外场球员（门将始终走规则 AI）。
+
+```bash
+# 3v3 小场：主队神经策略（m2_3v3）对抗客队脚本 AI（无头验证）
+soccer --headless 7200 --auto --scenario 3v3 --ai-model examples/soccer/assets/models/m2_3v3.kbm --match-mins 2 --seed 4242
+# → 2-1 胜；射门 3-4、射正 3-4；906 次决策 avg 19.1 µs / max 55.1 µs
+
+# 3v3 双方神经自博弈
+soccer --headless 15000 --auto --scenario 3v3 \
+  --ai-model examples/soccer/assets/models/m2_3v3.kbm \
+  --ai-model-away examples/soccer/assets/models/m2_3v3.kbm --match-mins 3 --seed 77777
+# → 1-1；射门 6-5、射正 5-5；2075 次决策 avg 39.1 µs
+
+# 图形界面自动比赛 + 录像（玩家操控主队时仅 --ai-model-away 生效）
+soccer --auto --scenario 3v3 --ai-model examples/soccer/assets/models/m2_3v3.kbm \
+  --ai-model-away examples/soccer/assets/models/m2_3v3.kbm --record neural.avi --record-seconds 20
+```
+
+- 决策节奏与训练一致（每 `decision_interval`=6 帧 = 10 Hz），动作编码 `[kind, move_dir, flags, param]` 与训练端逐字节一致；`m2_1v0/m2_2v1/m2_3v3` 为 M2.3 课程权重（各 35,774 参数 / 140.5 KB）。
+- 可用 `--scenario 1v0|2v1|2v2|3v3|5v5|11v11` 选择小场场景（默认 11v11）；`m2_3v3` 面向 3v3 前场压缩训练，11v11 下仅验证接入稳定性，完整 11v11 泛化在 M3。
+- `--headless` 结束会打印 `[soccer] 纯 Rust 神经推理统计: home=... away=... decisions=... avg=...us max=...us`。
+
 ## 操作
 
 | 按键（键盘 / 手柄） | 功能 |

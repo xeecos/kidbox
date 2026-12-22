@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 football-core = { path = "../../crates/football-core" }
+football-ai-runtime = { path = "../../crates/football-ai-runtime" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 gilrs = "0.11"
 # 本地录像：纯 Rust JPEG 编码（MJPEG AVI），不依赖 ffmpeg

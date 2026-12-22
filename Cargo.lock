@@ -1032,6 +1032,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "football-ai-runtime"
+version = "0.1.0"
+dependencies = [
+ "football-core",
+]
+
+[[package]]
 name = "football-core"
 version = "0.1.0"
 
@@ -1871,6 +1878,7 @@ name = "kidbox-soccer"
 version = "1.0.0"
 dependencies = [
  "eframe",
+ "football-ai-runtime",
  "football-core",
  "gilrs",
  "image",

@@ -1,0 +1,8 @@
+[package]
+name = "football-ai-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "纯 Rust 零外部依赖本地批量推理与分层控制运行时（.kbm 扁平权重 / Entity MLP / 神经控制器）"
+
+[dependencies]
+football-core = { path = "../football-core" }

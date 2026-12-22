@@ -84,7 +84,42 @@ training\.venv\Scripts\python.exe training\eval\eval_policy.py --scripted `
   --json-out training\out\m2_curriculum\audit_3v3_scripted_baseline.json
 ```
 
+## M2.4 `.kbm` 权重导出与 Golden 校验
+
+`training/export/export_kbm.py` 把 checkpoint 的 actor 权重导出为纯 Rust `football-ai-runtime` 可读的扁平 `.kbm`（`KBM1`），
+并可选生成 Golden 二进制（`KBG1`：确定性输入 + PyTorch logits + 贪心动作）供 Rust 侧做 `< 1e-5` 数值对齐回归。
+
+```bash
+# 导出 3v3 模型到客户端资产目录（同时生成 Golden 测试数据）
+training/.venv/Scripts/python.exe training/export/export_kbm.py \
+  --ckpt training/out/m2_curriculum/stage3_3v3_selfplay/latest.pt \
+  --out examples/soccer/assets/models/m2_3v3.kbm \
+  --name m2_3v3 --scenario 3v3 --description "M2.3 stage3 3v3 self-play final actor (100 updates)" \
+  --golden-out crates/football-ai-runtime/tests/data/golden_m2_3v3.bin
+cp examples/soccer/assets/models/m2_3v3.kbm crates/football-ai-runtime/tests/data/actor_m2_3v3.kbm
+
+# 1v0 / 2v1 同理（已提交在 examples/soccer/assets/models/）
+training/.venv/Scripts/python.exe training/export/export_kbm.py \
+  --ckpt training/out/m2_curriculum/stage2_2v1/best.pt \
+  --out examples/soccer/assets/models/m2_2v1.kbm --name m2_2v1 --scenario 2v1
+```
+
+```bash
+# Golden 数值对齐（max abs err < 1e-5 + 贪心动作逐字节一致）
+cargo test -p football-ai-runtime -- --nocapture
+
+# 22 人批量推理 / 真实对局控制器吞吐基准
+cargo run --release -p football-ai-runtime --example bench -- examples/soccer/assets/models/m2_3v3.kbm 50000
+```
+
+实测（主机 RTX 4060 Laptop，release）：Golden max abs err `3.34e-6`（SIMD）/ `4.77e-6`（标量）；22 人批量 `98.9 µs/次`（SIMD）/ `238.9 µs/次`（标量）；11v11 单队 `NeuralController::decide` `49.7 µs/次`。
+
 ## 常用单测
+
+```bash
+training/.venv/Scripts/python.exe training/tests/test_mappo.py
+cargo test -p football-core -p football-ai-runtime -p kidbox-soccer
+```
 
 ```powershell
 training\.venv\Scripts\python.exe training\tests\test_mappo.py
