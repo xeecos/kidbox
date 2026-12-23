@@ -1,0 +1,57 @@
+# Stage 1 (~40% budget, ~7-9h): New-physics Possession & Command-Responsive Evolution
+arch: "attn_gru"
+use_coma: true
+coma_coef: 0.35
+scenario: "11v11"
+num_envs: 64
+decision_interval: 6
+max_steps: 500
+horizon: 64
+chunk_len: 16
+total_updates: 2400
+ppo_epochs: 3
+minibatch_size: 1024
+lr: 6.0e-5
+lr_end: 1.0e-5
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.15
+vf_coef: 0.5
+ent_coef: 0.0045
+max_grad_norm: 0.5
+shaping_start: 0.65
+shaping_end: 0.15
+shaping_decay_updates: 2400
+team_spirit: 0.30
+team_spirit_start: 0.30
+team_spirit_end: 0.85
+team_spirit_anneal_updates: 2400
+voronoi_weight: 0.25
+randomize_positions: true
+attr_jitter: 0.08
+mid_swap_prob: 0.30
+randomize_teams: true
+synthetic_commander: true
+cmd_inject_prob: 0.55
+cmd_max_concurrent: 5
+cmd_reward_weight: 0.60
+randomize_sliders: true
+pfsp_frac: 0.55
+crossplay_hist_frac: 0.25
+crossplay_scripted_frac: 0.20
+crossplay_partner_slot_frac: 0.40
+matchup_refresh_updates: 4
+snapshot_interval: 50
+eval_games_per_opponent: 10
+eval_max_steps: 450
+max_cached_models: 6
+initial_learner_elo: 1050.0
+seed_pool_ckpts:
+  - "training/out/bc/bc_11v11_attn_gru.pt"
+  - "training/out/m3_2_11v11_crosspos/best.pt"
+  - "training/out/m3_3_league_11v11/latest.pt"
+  - "training/out/m3_4_credit_11v11/latest.pt"
+scripted_partner_difficulty: "professional"
+seed: 20261224
+out_dir: "training/out/v2_1day_possession"
+device: "cuda"

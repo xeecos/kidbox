@@ -9,7 +9,7 @@
 
 use crate::math::{mat4_mul, Mat4, Rng, Vec3};
 use crate::sim::{
-    MatchSim, PlayerAction, TimeOfDay, BALL_RADIUS, GK_DIVE_RECOVER_DUR, GOAL_BOX_HALF_Z,
+    KickStyle, MatchSim, PlayerAction, TimeOfDay, BALL_RADIUS, GK_DIVE_RECOVER_DUR, GOAL_BOX_HALF_Z,
     GOAL_BOX_X, GOAL_DEPTH, GOAL_HALF_Z, GOAL_HEIGHT, PENALTY_BOX_HALF_Z, PENALTY_BOX_X,
     PENALTY_SPOT_X, PITCH_HALF_X, PITCH_HALF_Z,
 };
@@ -97,7 +97,7 @@ impl RenderSnapshot {
 
         // 22 名球员
         for p in &sim.players {
-            if !p.is_available() {
+            if !p.active || (p.red_card && p.pos.z.abs() >= PITCH_HALF_Z + 1.4) {
                 continue;
             }
             let kit = match (p.team, p.role) {
@@ -131,8 +131,13 @@ impl RenderSnapshot {
                 p.lean_pitch,
                 p.lean_roll,
                 p.shot_windup_frac,
+                p.kick_style,
                 p.trap_high,
+                p.trap_zone,
+                p.dribble_foot,
+                p.dribble_intensity,
                 p.dribble_kick_timer,
+                p.has_ball,
                 false,
                 p.role == PlayerRole::Gk,
             );
@@ -168,7 +173,7 @@ impl RenderSnapshot {
         // 半透明阴影、脚下光圈、瞄准轨迹、照明光晕
         let mut amesh = MeshBuf::new();
         for p in &sim.players {
-            if !p.is_available() {
+            if !p.active || (p.red_card && p.pos.z.abs() >= PITCH_HALF_Z + 1.4) {
                 continue;
             }
             add_shadow_disc(&mut amesh, p.pos.x, p.pos.z, 0.56, 0.36);
@@ -297,7 +302,10 @@ impl SoccerGl {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         let is_es = unsafe { gl.get_parameter_string(glow::VERSION) }.contains("OpenGL ES");
         let prec = if is_es {
-            "precision mediump float;\n"
+            // GLES2 片元默认 float 精度是 mediump（fp16）：插值得到的 v_uv 只有 ~10 位有效位，
+            // 采样 2048² 球场贴图时 UV 被量化成 ~2 texel 的台阶，同时导数断裂导致 mipmap LOD
+            // 失效 → 白线锯齿/草地马赛克。支持 highp 的设备（Mali-450/Mesa lima 等）必须用 highp。
+            "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n"
         } else {
             ""
         };
@@ -412,7 +420,6 @@ void main() {{
             )?;
             let ad_tex = upload_tex(gl, &make_adboard_texture(1024, 128), 1024, 128, glow::REPEAT, glow::CLAMP_TO_EDGE, false)?;
             let ball_tex = upload_tex(gl, &make_ball_texture(256, 256), 256, 256, glow::REPEAT, glow::CLAMP_TO_EDGE, false)?;
-
             let (pitch_mesh, ad_mesh, stadium_col) = build_stadium_meshes();
             let ball_mesh = build_sphere_mesh(20, 14);
 
@@ -510,7 +517,6 @@ void main() {{
             ),
         };
         let identity3: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-
         unsafe {
             gl.disable(glow::SCISSOR_TEST);
             gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
@@ -784,21 +790,28 @@ fn append_player_mesh(
     lean_pitch: f32,
     lean_roll: f32,
     shot_windup_frac: f32,
+    kick_style: KickStyle,
     trap_high: bool,
+    trap_zone: u8,
+    dribble_foot: i8,
+    dribble_intensity: f32,
     dribble_kick_timer: f32,
+    has_ball: bool,
     is_ref: bool,
     is_gk: bool,
 ) {
+    let start_vert = out.verts.len();
     let run_f = (anim_speed / 6.0).clamp(0.0, 1.25);
     let s = anim_phase.sin();
     let c = anim_phase.cos();
 
-    // 骨骼标准尺寸（总身高 ~1.84m）
+    // 骨骼标准尺寸（总身高 ~1.82m，双段脊柱腰+胸 + 髋外展/外旋 + 肩水平旋转）
     const HIP_Y: f32 = 0.90;
     const HIP_HALF_Z: f32 = 0.125;
     const THIGH_LEN: f32 = 0.41;
     const SHIN_LEN: f32 = 0.41;
-    const TORSO_LEN: f32 = 0.50;
+    const WAIST_LEN: f32 = 0.20;
+    const CHEST_LEN: f32 = 0.30;
     const SHOULDER_HALF_Z: f32 = 0.27;
     const UPPER_ARM_LEN: f32 = 0.28;
     const FOREARM_LEN: f32 = 0.27;
@@ -806,81 +819,101 @@ fn append_player_mesh(
     // 生物力学关节角（局部 X=前后, Y=竖直, Z=左右）
     // rot_z(正) 让向下(-Y)的肢体向前(+X)甩动；rot_z(负) 让向下(-Y)的肢体向后(-X)弯折
     // rot_z(正) 让向上(+Y)的躯干向后(-X)仰，rot_z(负) 让躯干向前(+X)倾
+    // rot_x(正) 让向下(-Y)的肢体向右侧(+Z)外展；rot_y(正) 绕竖直轴外旋/转身
     #[allow(unused_assignments)]
-    let (mut pelvis_y, mut body_pitch, mut body_roll, mut hip_yaw, mut spine_yaw, mut spine_pitch, mut head_pitch) =
-        (HIP_Y, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut pelvis_y, mut body_pitch, mut body_roll, mut hip_yaw, mut spine_yaw, mut spine_pitch, mut spine_roll, mut head_pitch) =
+        (HIP_Y, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
     #[allow(unused_assignments)]
     let (mut hip_l, mut knee_l, mut ankle_l, mut hip_r, mut knee_r, mut ankle_r) =
         (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
     #[allow(unused_assignments)]
-    let (mut sh_l_pitch, mut sh_l_roll, mut elb_l, mut sh_r_pitch, mut sh_r_roll, mut elb_r) =
-        (0.0f32, 0.08f32, 0.22f32, 0.0f32, -0.08f32, 0.22f32);
+    let (mut hip_l_roll, mut hip_r_roll, mut hip_l_yaw, mut hip_r_yaw) =
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    #[allow(unused_assignments)]
+    let (mut sh_l_pitch, mut sh_l_roll, mut sh_l_yaw, mut elb_l, mut sh_r_pitch, mut sh_r_roll, mut sh_r_yaw, mut elb_r) =
+        (0.0f32, 0.08f32, 0.0f32, 0.22f32, 0.0f32, -0.08f32, 0.0f32, 0.22f32);
 
     match action {
         PlayerAction::GkDiving => {
-            // 修复客队门将 (facing = PI) 扑救方向反转，并拆解为起跳→滞空舒展→落地缓冲三段动作
+            // 修复客队门将 (facing = PI) 扑救方向反转；C型弧线脊柱、上下手错位伸展、剪刀腿贴草飞行
             let local_dive = if facing.cos() >= 0.0 {
                 dive_dir
             } else {
                 -dive_dir
             };
             let t = (1.0 - (action_timer / 0.68).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let (roll_mag, arm_pitch, arm_spread, elb, py, hl, hr, kl, kr) = if t < 0.22 {
+            let (roll_mag, arm_l_p, arm_r_p, arm_spread, elb, py, hl, hr, kl, kr, c_curve) = if t < 0.22 {
                 let u = t / 0.22;
                 (
-                    0.25 + u * 1.17,
-                    1.1 + u * 1.75,
-                    0.32 - u * 0.20,
-                    0.65 - u * 0.55,
-                    0.74 - u * 0.24,
-                    0.42 - u * 0.16,
-                    -0.18 - u * 0.10,
-                    0.68 - u * 0.45,
-                    0.25 + u * 0.15,
+                    0.28 + u * 1.12,
+                    1.15 + u * 1.72,
+                    0.95 + u * 1.62,
+                    0.34 - u * 0.20,
+                    0.68 - u * 0.56,
+                    0.76 - u * 0.26,
+                    0.46 - u * 0.14,
+                    -0.16 - u * 0.14,
+                    0.72 - u * 0.42,
+                    0.28 + u * 0.18,
+                    0.12 + u * 0.20,
                 )
             } else if t < 0.72 {
                 let u = (t - 0.22) / 0.50;
                 (
-                    1.44,
-                    2.95,
+                    1.40,
+                    2.98,
+                    2.72,
+                    0.12,
                     0.10,
-                    0.08,
-                    0.46 + (u * PI).sin() * 0.22,
+                    0.50 + (u * PI).sin() * 0.22,
+                    0.34,
+                    -0.26,
                     0.26,
-                    -0.28,
-                    0.18,
-                    0.48,
+                    0.56,
+                    0.32,
                 )
             } else {
                 let u = (t - 0.72) / 0.28;
                 (
-                    1.44 - u * 0.39,
-                    2.95 - u * 1.60,
-                    0.10 + u * 0.18,
-                    0.08 + u * 1.07,
-                    0.46 - u * 0.10,
-                    0.26 + u * 0.18,
-                    -0.28 + u * 0.34,
-                    0.18 + u * 0.67,
-                    0.48 + u * 0.37,
+                    1.40 - u * 0.34,
+                    2.98 - u * 1.55,
+                    2.72 - u * 1.42,
+                    0.12 + u * 0.16,
+                    0.10 + u * 1.02,
+                    0.50 - u * 0.10,
+                    0.34 + u * 0.22,
+                    -0.26 + u * 0.36,
+                    0.26 + u * 0.72,
+                    0.56 + u * 0.40,
+                    0.32 - u * 0.12,
                 )
             };
             pelvis_y = py;
             body_roll = local_dive * roll_mag;
-            body_pitch = -0.10;
-            sh_l_pitch = arm_pitch;
-            sh_r_pitch = arm_pitch;
-            sh_l_roll = arm_spread;
-            sh_r_roll = -arm_spread;
-            elb_l = elb;
-            elb_r = elb;
+            spine_roll = local_dive * c_curve;
+            body_pitch = -0.14;
+            spine_pitch = -0.12;
+            head_pitch = 0.22;
+            let lead_left = local_dive < 0.0;
+            sh_l_pitch = if lead_left { arm_l_p } else { arm_r_p };
+            sh_r_pitch = if lead_left { arm_r_p } else { arm_l_p };
+            sh_l_roll = arm_spread + if lead_left { 0.06 } else { -0.04 };
+            sh_r_roll = -arm_spread + if lead_left { 0.04 } else { -0.06 };
+            sh_l_yaw = local_dive * 0.18;
+            sh_r_yaw = -local_dive * 0.18;
+            elb_l = if lead_left { elb } else { elb + 0.14 };
+            elb_r = if lead_left { elb + 0.14 } else { elb };
             hip_l = hl;
             hip_r = hr;
             knee_l = kl;
             knee_r = kr;
+            hip_l_roll = -0.10 - local_dive * 0.08;
+            hip_r_roll = 0.10 - local_dive * 0.08;
+            ankle_l = -0.22;
+            ankle_r = -0.18;
         }
         PlayerAction::GkDiveRecover => {
-            // 扑救倒地缓冲 → 滚膝护球撑起 → 平滑站立过渡到 GkHolding
+            // 扑救倒地缓冲（双膝屈曲平躺于草皮之上，绝不穿地）→ 滚膝护球撑起 → 平滑站立过渡到 GkHolding
             let local_dive = if facing.cos() >= 0.0 {
                 dive_dir
             } else {
@@ -895,59 +928,74 @@ fn append_player_mesh(
             let roll_mag;
             if u < 0.34 {
                 let t = smooth(u / 0.34);
-                pelvis_y = lerp(0.46, 0.33, t);
+                pelvis_y = lerp(0.35, 0.28, t);
                 roll_mag = lerp(1.44, 1.38, t);
-                body_pitch = lerp(-0.10, -0.16, t);
-                spine_pitch = lerp(0.0, -0.20, t);
-                head_pitch = lerp(0.0, 0.24, t);
-                sh_l_pitch = lerp(2.65, 0.92, t);
-                sh_r_pitch = lerp(2.65, 0.92, t);
-                sh_l_roll = lerp(0.10, -0.18, t);
-                sh_r_roll = lerp(-0.10, 0.18, t);
-                elb_l = lerp(0.18, 1.38, t);
-                elb_r = lerp(0.18, 1.38, t);
-                hip_l = lerp(0.26, 0.52, t);
-                hip_r = lerp(-0.28, 0.18, t);
-                knee_l = lerp(0.22, 1.05, t);
-                knee_r = lerp(0.48, 0.92, t);
-                ankle_l = 0.0;
-                ankle_r = 0.0;
+                body_pitch = lerp(-0.14, -0.18, t);
+                spine_pitch = lerp(-0.10, -0.24, t);
+                spine_roll = -local_dive * lerp(0.06, 0.22, t);
+                head_pitch = lerp(0.08, 0.26, t);
+                sh_l_pitch = lerp(1.65, 0.94, t);
+                sh_r_pitch = lerp(1.65, 0.94, t);
+                sh_l_roll = lerp(0.08, -0.20, t);
+                sh_r_roll = lerp(-0.08, 0.20, t);
+                sh_l_yaw = lerp(0.0, 0.24, t);
+                sh_r_yaw = lerp(0.0, -0.24, t);
+                elb_l = lerp(0.36, 1.42, t);
+                elb_r = lerp(0.36, 1.42, t);
+                hip_l = lerp(0.36, 0.72, t);
+                hip_r = lerp(-0.18, 0.42, t);
+                knee_l = lerp(0.36, 1.32, t);
+                knee_r = lerp(0.56, 1.22, t);
+                hip_l_roll = lerp(-0.08, -0.14, t);
+                hip_r_roll = lerp(0.08, 0.16, t);
+                ankle_l = lerp(-0.18, 0.10, t);
+                ankle_r = lerp(-0.18, 0.08, t);
             } else if u < 0.68 {
                 let t = smooth((u - 0.34) / 0.34);
-                pelvis_y = lerp(0.33, 0.56, t);
-                roll_mag = lerp(1.38, 0.28, t);
-                body_pitch = lerp(-0.16, -0.68, t);
-                spine_pitch = lerp(-0.20, -0.10, t);
-                head_pitch = lerp(0.24, 0.18, t);
-                sh_l_pitch = lerp(0.92, 0.82, t);
-                sh_r_pitch = lerp(0.92, 0.82, t);
-                sh_l_roll = -0.18;
-                sh_r_roll = 0.18;
-                elb_l = 1.38;
-                elb_r = 1.38;
-                hip_l = lerp(0.52, 1.12, t);
-                hip_r = lerp(0.18, 0.16, t);
-                knee_l = lerp(1.05, 1.46, t);
-                knee_r = lerp(0.92, 1.54, t);
-                ankle_l = lerp(0.0, 0.32, t);
-                ankle_r = lerp(0.0, -0.40, t);
+                pelvis_y = lerp(0.28, 0.56, t);
+                roll_mag = lerp(1.32, 0.28, t);
+                body_pitch = lerp(-0.20, -0.68, t);
+                spine_pitch = lerp(-0.26, -0.12, t);
+                spine_roll = -local_dive * lerp(0.24, 0.05, t);
+                head_pitch = lerp(0.28, 0.18, t);
+                sh_l_pitch = lerp(0.96, 0.82, t);
+                sh_r_pitch = lerp(0.96, 0.82, t);
+                sh_l_roll = -0.20;
+                sh_r_roll = 0.20;
+                sh_l_yaw = 0.20;
+                sh_r_yaw = -0.20;
+                elb_l = 1.40;
+                elb_r = 1.40;
+                hip_l = lerp(0.68, 1.12, t);
+                hip_r = lerp(0.38, 0.16, t);
+                knee_l = lerp(1.28, 1.46, t);
+                knee_r = lerp(1.18, 1.54, t);
+                hip_l_roll = lerp(-0.14, -0.08, t);
+                hip_r_roll = lerp(0.16, 0.08, t);
+                ankle_l = lerp(0.10, 0.32, t);
+                ankle_r = lerp(0.08, -0.40, t);
             } else {
                 let t = smooth((u - 0.68) / 0.32);
                 pelvis_y = lerp(0.56, HIP_Y - 0.03, t);
                 roll_mag = lerp(0.28, 0.0, t);
                 body_pitch = lerp(-0.68, -0.08, t);
-                spine_pitch = lerp(-0.10, 0.0, t);
+                spine_pitch = lerp(-0.12, 0.0, t);
+                spine_roll = -local_dive * lerp(0.05, 0.0, t);
                 head_pitch = lerp(0.18, 0.0, t);
                 sh_l_pitch = lerp(0.82, 0.56, t);
                 sh_r_pitch = lerp(0.82, 0.56, t);
                 sh_l_roll = -0.18;
                 sh_r_roll = 0.18;
+                sh_l_yaw = lerp(0.20, 0.14, t);
+                sh_r_yaw = lerp(-0.20, -0.14, t);
                 elb_l = 1.38;
                 elb_r = 1.38;
                 hip_l = lerp(1.12, 0.08, t);
                 hip_r = lerp(0.16, 0.08, t);
                 knee_l = lerp(1.46, 0.18, t);
                 knee_r = lerp(1.54, 0.18, t);
+                hip_l_roll = lerp(-0.08, -0.05, t);
+                hip_r_roll = lerp(0.08, 0.05, t);
                 ankle_l = lerp(0.32, 0.0, t);
                 ankle_r = lerp(-0.40, 0.0, t);
             }
@@ -963,6 +1011,7 @@ fn append_player_mesh(
             ankle_l = -0.35;
             hip_r = 0.35;
             knee_r = 1.55;
+            hip_r_roll = 0.18;
             sh_l_pitch = -0.65;
             sh_r_pitch = -0.35;
             sh_l_roll = 0.55;
@@ -971,38 +1020,73 @@ fn append_player_mesh(
             elb_r = 0.72;
         }
         PlayerAction::Trapping => {
-            // 停球缓冲：高空胸部挺胸卸力 / 脚背与大腿抬腿缓冲卸球
+            // 三段式停球缓冲：2=胸部挺胸卸力 / 1=大腿提膝卸力 / 0=脚内侧外旋前迎后撤卸球
             let t = (1.0 - (action_timer / 0.32).clamp(0.0, 1.0)).clamp(0.0, 1.0);
             let cush = (1.0 - t).clamp(0.0, 1.0);
-            if trap_high {
-                pelvis_y = HIP_Y - 0.10 * cush;
-                body_pitch = 0.26 * cush - 0.06;
-                head_pitch = -0.18 * cush;
-                hip_l = 0.34 * cush;
-                knee_l = 0.62 * cush + 0.16;
-                hip_r = 0.26 * cush;
-                knee_r = 0.54 * cush + 0.16;
-                sh_l_pitch = 0.25 * cush;
-                sh_r_pitch = 0.25 * cush;
-                sh_l_roll = 0.72 * cush + 0.14;
-                sh_r_roll = -(0.72 * cush + 0.14);
-                elb_l = 0.65;
-                elb_r = 0.65;
+            let zone = if trap_zone > 0 {
+                trap_zone
+            } else if trap_high {
+                2
             } else {
-                pelvis_y = HIP_Y - 0.07 * cush;
-                body_pitch = 0.12 * cush - 0.06;
-                hip_yaw = -0.18 * cush;
-                spine_yaw = 0.24 * cush;
-                hip_l = 0.22 * cush;
-                knee_l = 0.46 * cush + 0.16;
-                hip_r = 0.74 * cush + 0.06;
-                knee_r = 0.82 * cush + 0.18;
-                ankle_r = 0.28 * cush;
-                sh_l_pitch = 0.42 * cush;
-                sh_r_pitch = -0.25 * cush;
-                sh_l_roll = 0.58 * cush + 0.14;
-                sh_r_roll = -(0.52 * cush + 0.14);
+                0
+            };
+            if zone == 2 {
+                // 胸部挺胸后仰缓冲
+                pelvis_y = HIP_Y - 0.11 * cush;
+                body_pitch = 0.28 * cush - 0.04;
+                spine_pitch = 0.22 * cush;
+                head_pitch = -0.22 * cush;
+                hip_l = 0.36 * cush;
+                knee_l = 0.64 * cush + 0.16;
+                hip_r = 0.28 * cush;
+                knee_r = 0.56 * cush + 0.16;
+                hip_l_roll = -0.10 * cush;
+                hip_r_roll = 0.10 * cush;
+                sh_l_pitch = 0.22 * cush;
+                sh_r_pitch = 0.22 * cush;
+                sh_l_roll = 0.78 * cush + 0.16;
+                sh_r_roll = -(0.78 * cush + 0.16);
+                elb_l = 0.62;
+                elb_r = 0.62;
+            } else if zone == 1 {
+                // 大腿高提缓冲停球
+                pelvis_y = HIP_Y - 0.06 * cush;
+                body_pitch = -0.06 + 0.14 * cush;
+                spine_yaw = 0.22 * cush;
+                hip_yaw = -0.12 * cush;
+                head_pitch = 0.18 * cush;
+                hip_l = 0.18 * cush;
+                knee_l = 0.38 * cush + 0.14;
+                hip_r = 1.24 * cush + 0.12;
+                knee_r = 1.18 * cush + 0.22;
+                hip_r_roll = 0.14 * cush;
+                ankle_r = -0.12 * cush;
+                sh_l_pitch = 0.56 * cush;
+                sh_r_pitch = -0.28 * cush;
+                sh_l_roll = 0.62 * cush + 0.14;
+                sh_r_roll = -(0.56 * cush + 0.14);
                 elb_l = 0.58;
+                elb_r = 0.72;
+            } else {
+                // 地面脚内侧停球：支撑脚屈膝降重心，接球脚外旋打开迎球并后撤卸力
+                pelvis_y = HIP_Y - 0.08 * cush;
+                body_pitch = -0.10 + 0.08 * cush;
+                hip_yaw = -0.20 * cush;
+                spine_yaw = 0.26 * cush;
+                head_pitch = 0.20 * cush;
+                hip_l = 0.26 * cush;
+                knee_l = 0.48 * cush + 0.16;
+                hip_l_roll = -0.08 * cush;
+                hip_r = 0.56 * cush + 0.08;
+                knee_r = 0.48 * cush + 0.14;
+                hip_r_yaw = 0.72 * cush;
+                hip_r_roll = 0.24 * cush;
+                ankle_r = -0.18 * cush;
+                sh_l_pitch = 0.44 * cush;
+                sh_r_pitch = -0.24 * cush;
+                sh_l_roll = 0.52 * cush + 0.16;
+                sh_r_roll = -(0.46 * cush + 0.16);
+                elb_l = 0.56;
                 elb_r = 0.68;
             }
         }
@@ -1056,37 +1140,131 @@ fn append_player_mesh(
             }
         }
         PlayerAction::Kicking => {
-            // 击球后高随摆与躯干反向释放
-            let t = (1.0 - (action_timer / 0.38).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let follow = (t * PI * 0.92).sin();
-            pelvis_y = HIP_Y - 0.03 + follow * 0.04;
-            body_pitch = -0.14 + follow * 0.30;
-            hip_yaw = 0.10 + follow * 0.28;
-            spine_yaw = 0.05 - follow * 0.48;
-            hip_l = -0.18 - follow * 0.14;
-            knee_l = 0.26;
-            ankle_l = 0.08;
-            hip_r = 0.22 + follow * 1.18;
-            knee_r = (0.28 * (1.0 - follow) + 0.06).max(0.06);
-            ankle_r = -0.32;
-            sh_l_pitch = 0.92;
-            sh_l_roll = 0.72;
-            elb_l = 0.52;
-            sh_r_pitch = -0.40 - follow * 0.25;
-            sh_r_roll = -0.36;
-            elb_r = 0.74;
-            let rf = run_f.min(1.0);
-            body_pitch -= 0.10 * rf;
-            if t > 0.52 && run_f > 0.2 {
-                let blend = ((t - 0.52) / 0.48).clamp(0.0, 1.0) * rf;
-                let str_hl = s * 0.72;
-                let str_hr = -s * 0.72;
-                let str_kl = ((-s).max(0.0) * 1.15 + 0.16).min(1.45);
-                let str_kr = (s.max(0.0) * 1.15 + 0.16).min(1.45);
-                hip_l += (str_hl - hip_l) * blend;
-                hip_r += (str_hr - hip_r) * blend;
-                knee_l += (str_kl - knee_l) * blend;
-                knee_r += (str_kr - knee_r) * blend;
+            // 按 KickStyle 区分五种出脚姿态：短传/直塞脚内侧推传、长传斜身仰摆、射门爆发鞭腿、站立抢断低重心跨步
+            match kick_style {
+                KickStyle::Pass | KickStyle::Through => {
+                    let t = (1.0 - (action_timer / 0.28).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let swing = (t * PI * 0.96).sin();
+                    let extra = if kick_style == KickStyle::Through { 0.18 } else { 0.0 };
+                    pelvis_y = HIP_Y - 0.05;
+                    body_pitch = -0.12 - extra * 0.25 + swing * 0.08;
+                    hip_yaw = -0.14 + swing * 0.18;
+                    spine_yaw = 0.22 - swing * 0.30;
+                    head_pitch = 0.18;
+                    hip_l = 0.18 - swing * 0.12;
+                    knee_l = 0.34;
+                    hip_l_roll = -0.06;
+                    hip_r = 0.12 + swing * (0.68 + extra);
+                    knee_r = 0.28 - swing * 0.12;
+                    hip_r_yaw = 0.68 * (0.4 + 0.6 * swing);
+                    hip_r_roll = 0.22 * (0.3 + 0.7 * swing);
+                    ankle_r = -0.16;
+                    sh_l_pitch = 0.54;
+                    sh_l_roll = 0.44;
+                    elb_l = 0.56;
+                    sh_r_pitch = -0.22 - swing * 0.18;
+                    sh_r_roll = -0.30;
+                    elb_r = 0.66;
+                    if t > 0.56 && run_f > 0.2 {
+                        let blend = ((t - 0.56) / 0.44).clamp(0.0, 1.0) * run_f.min(1.0);
+                        let str_hl = s * 0.72;
+                        let str_hr = -s * 0.72;
+                        hip_l += (str_hl - hip_l) * blend;
+                        hip_r += (str_hr - hip_r) * blend;
+                        hip_r_yaw *= 1.0 - blend;
+                        hip_r_roll *= 1.0 - blend;
+                    }
+                }
+                KickStyle::LongPass => {
+                    // 高球长传：斜身后仰、宽幅扫摆、高随摆跨胸、双臂大幅展开维持平衡
+                    let t = (1.0 - (action_timer / 0.34).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let follow = (t * PI * 0.90).sin();
+                    pelvis_y = HIP_Y - 0.04 + follow * 0.03;
+                    body_pitch = 0.12 + follow * 0.22;
+                    body_roll = -0.22 * follow;
+                    spine_roll = -0.16 * follow;
+                    hip_yaw = 0.18 + follow * 0.34;
+                    spine_yaw = -0.06 - follow * 0.54;
+                    head_pitch = -0.10;
+                    hip_l = -0.16 - follow * 0.20;
+                    knee_l = 0.30;
+                    ankle_l = 0.10;
+                    hip_r = 0.24 + follow * 1.12;
+                    knee_r = (0.26 * (1.0 - follow) + 0.08).max(0.08);
+                    hip_r_roll = 0.28 * follow;
+                    hip_r_yaw = -0.24 * follow;
+                    ankle_r = -0.34;
+                    sh_l_pitch = 0.98;
+                    sh_l_roll = 0.94;
+                    elb_l = 0.44;
+                    sh_r_pitch = -0.48 - follow * 0.26;
+                    sh_r_roll = -0.52;
+                    elb_r = 0.68;
+                    if t > 0.62 && run_f > 0.2 {
+                        let blend = ((t - 0.62) / 0.38).clamp(0.0, 1.0) * run_f.min(1.0);
+                        hip_l += (s * 0.72 - hip_l) * blend;
+                        hip_r += (-s * 0.72 - hip_r) * blend;
+                        body_roll *= 1.0 - blend;
+                        spine_roll *= 1.0 - blend;
+                    }
+                }
+                KickStyle::Tackle => {
+                    // 站立抢断：压低重心跨步出脚捅球
+                    let t = (1.0 - (action_timer / 0.20).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let lunge = (t * PI * 0.92).sin();
+                    pelvis_y = HIP_Y - 0.20 * lunge - 0.04;
+                    body_pitch = -0.34 * lunge - 0.08;
+                    hip_yaw = -0.18 * lunge;
+                    spine_yaw = 0.24 * lunge;
+                    head_pitch = 0.24 * lunge;
+                    hip_l = -0.26 * lunge;
+                    knee_l = 0.78 * lunge + 0.24;
+                    hip_l_roll = -0.14 * lunge;
+                    hip_r = 1.05 * lunge + 0.14;
+                    knee_r = 0.22;
+                    hip_r_roll = 0.12 * lunge;
+                    ankle_r = -0.28;
+                    sh_l_pitch = 0.62 * lunge;
+                    sh_r_pitch = -0.38 * lunge;
+                    sh_l_roll = 0.66;
+                    sh_r_roll = -0.60;
+                    elb_l = 0.62;
+                    elb_r = 0.76;
+                }
+                KickStyle::Shot => {
+                    // 爆发射门：高随摆与躯干反向释放
+                    let t = (1.0 - (action_timer / 0.38).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let follow = (t * PI * 0.92).sin();
+                    pelvis_y = HIP_Y - 0.03 + follow * 0.04;
+                    body_pitch = -0.14 + follow * 0.30;
+                    hip_yaw = 0.10 + follow * 0.28;
+                    spine_yaw = 0.05 - follow * 0.48;
+                    hip_l = -0.18 - follow * 0.14;
+                    knee_l = 0.26;
+                    ankle_l = 0.08;
+                    hip_r = 0.22 + follow * 1.18;
+                    knee_r = (0.28 * (1.0 - follow) + 0.06).max(0.06);
+                    ankle_r = -0.32;
+                    sh_l_pitch = 0.92;
+                    sh_l_roll = 0.72;
+                    elb_l = 0.52;
+                    sh_r_pitch = -0.40 - follow * 0.25;
+                    sh_r_roll = -0.36;
+                    elb_r = 0.74;
+                    let rf = run_f.min(1.0);
+                    body_pitch -= 0.10 * rf;
+                    if t > 0.52 && run_f > 0.2 {
+                        let blend = ((t - 0.52) / 0.48).clamp(0.0, 1.0) * rf;
+                        let str_hl = s * 0.72;
+                        let str_hr = -s * 0.72;
+                        let str_kl = ((-s).max(0.0) * 1.15 + 0.16).min(1.45);
+                        let str_kr = (s.max(0.0) * 1.15 + 0.16).min(1.45);
+                        hip_l += (str_hl - hip_l) * blend;
+                        hip_r += (str_hr - hip_r) * blend;
+                        knee_l += (str_kl - knee_l) * blend;
+                        knee_r += (str_kr - knee_r) * blend;
+                    }
+                }
             }
         }
         PlayerAction::Jumping => {
@@ -1266,43 +1444,51 @@ fn append_player_mesh(
         }
         _ => {
             if is_gk && run_f < 0.06 {
-                // 门将警觉半蹲待机姿态：脚尖微弹性起伏，双臂前抬准备扑救
-                pelvis_y = HIP_Y - 0.09 + s.abs() * 0.032;
-                body_pitch = -0.22;
-                head_pitch = 0.16;
-                hip_l = 0.32 + s * 0.05;
-                hip_r = 0.32 - s * 0.05;
-                knee_l = 0.56 + s * 0.06;
-                knee_r = 0.56 - s * 0.06;
-                ankle_l = -0.24;
-                ankle_r = -0.24;
-                sh_l_pitch = 0.62 + s * 0.08;
-                sh_r_pitch = 0.62 - s * 0.08;
-                sh_l_roll = 0.34;
-                sh_r_roll = -0.34;
-                elb_l = 1.05 + c * 0.09;
-                elb_r = 1.05 - c * 0.09;
-            } else if is_gk && lat_ratio.abs() > 0.45 {
-                // 门将侧滑步横移守门：压低重心、敏捷屈膝、双手高抬护角
-                let sf = (anim_speed / 4.2).clamp(0.25, 1.15);
-                pelvis_y = HIP_Y - 0.11 + c.abs() * 0.055 * sf;
-                body_pitch = -0.24;
-                body_roll = -lat_ratio.signum() * 0.12 * sf + lean_roll * 0.55;
-                head_pitch = 0.16;
-                hip_yaw = s * 0.14 * sf;
-                spine_yaw = -s * 0.10 * sf;
-                hip_l = 0.34 + s * 0.42 * sf;
-                hip_r = 0.34 - s * 0.42 * sf;
-                knee_l = 0.54 + (-s).max(0.0) * 0.65 * sf;
-                knee_r = 0.54 + s.max(0.0) * 0.65 * sf;
-                ankle_l = -0.18;
-                ankle_r = -0.18;
-                sh_l_pitch = 0.78 - s * 0.18 * sf;
-                sh_r_pitch = 0.78 + s * 0.18 * sf;
+                // 门将警觉半蹲待机姿态：宽距开站、深屈膝、双掌前迎张开准备扑救
+                pelvis_y = HIP_Y - 0.12 + s.abs() * 0.048;
+                body_pitch = -0.26;
+                head_pitch = 0.20;
+                hip_l = 0.36 + s * 0.06;
+                hip_r = 0.36 - s * 0.06;
+                hip_l_roll = -0.17;
+                hip_r_roll = 0.17;
+                knee_l = 0.60 + s * 0.08;
+                knee_r = 0.60 - s * 0.08;
+                ankle_l = -0.26;
+                ankle_r = -0.26;
+                sh_l_pitch = 0.66 + s * 0.14;
+                sh_r_pitch = 0.66 - s * 0.14;
                 sh_l_roll = 0.38;
                 sh_r_roll = -0.38;
-                elb_l = 1.08;
-                elb_r = 1.08;
+                sh_l_yaw = 0.22;
+                sh_r_yaw = -0.22;
+                elb_l = 1.08 + c * 0.12;
+                elb_r = 1.08 - c * 0.12;
+            } else if is_gk && lat_ratio.abs() > 0.45 {
+                // 门将侧滑步横移守门：压低重心、宽步屈膝、双手高抬护角
+                let sf = (anim_speed / 4.2).clamp(0.25, 1.15);
+                pelvis_y = HIP_Y - 0.13 + c.abs() * 0.055 * sf;
+                body_pitch = -0.26;
+                body_roll = -lat_ratio.signum() * 0.12 * sf + lean_roll * 0.55;
+                head_pitch = 0.18;
+                hip_yaw = s * 0.14 * sf;
+                spine_yaw = -s * 0.10 * sf;
+                hip_l = 0.36 + s * 0.42 * sf;
+                hip_r = 0.36 - s * 0.42 * sf;
+                hip_l_roll = -0.18 - s * 0.08 * sf;
+                hip_r_roll = 0.18 - s * 0.08 * sf;
+                knee_l = 0.60 + (-s).max(0.0) * 0.62 * sf;
+                knee_r = 0.60 + s.max(0.0) * 0.62 * sf;
+                ankle_l = -0.20;
+                ankle_r = -0.20;
+                sh_l_pitch = 0.80 - s * 0.18 * sf;
+                sh_r_pitch = 0.80 + s * 0.18 * sf;
+                sh_l_roll = 0.40;
+                sh_r_roll = -0.40;
+                sh_l_yaw = 0.22;
+                sh_r_yaw = -0.22;
+                elb_l = 1.10;
+                elb_r = 1.10;
             } else if run_f < 0.08 {
                 // 站立待机：微屈膝放松 + 轻微呼吸起伏
                 pelvis_y = HIP_Y - 0.015 + s * 0.012;
@@ -1398,14 +1584,39 @@ fn append_player_mesh(
                     sh_l_roll += 0.18 * brake_f;
                     sh_r_roll -= 0.18 * brake_f;
                 }
+                if !is_gk && has_ball {
+                    // 控球带球：中低速沉重心近控护球，高速带球加大前倾推动爆发力
+                    let fast_drib = sm(5.2, 7.2, anim_speed);
+                    pelvis_y -= 0.045 * (1.0 - fast_drib) + 0.025 * fast_drib;
+                    body_pitch -= 0.06 * (1.0 - fast_drib) + 0.11 * fast_drib;
+                    head_pitch += 0.10 * (1.0 - fast_drib) + 0.05 * fast_drib;
+                    knee_l += 0.14 * (1.0 - fast_drib);
+                    knee_r += 0.14 * (1.0 - fast_drib);
+                    sh_l_roll += 0.16 + 0.06 * fast_drib;
+                    sh_r_roll -= 0.16 + 0.06 * fast_drib;
+                }
                 if !is_gk && dribble_kick_timer > 0.0 {
-                    // 离散带球脚背轻挑/拨球踢击动作
-                    let kt = (1.0 - (dribble_kick_timer / 0.16).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                    let flick = (kt * PI).sin();
-                    hip_r = hip_r * (1.0 - 0.65 * flick) + 0.82 * flick;
-                    knee_r = knee_r * (1.0 - 0.60 * flick) + 0.34 * flick;
-                    ankle_r = ankle_r * (1.0 - 0.50 * flick) - 0.25 * flick;
-                    spine_yaw -= 0.18 * flick;
+                    // 离散带球脚背轻挑/拨球踢击动作：按 dribble_foot 左右交替、按 dribble_intensity 缩放幅度
+                    let inten = dribble_intensity.clamp(0.32, 1.0);
+                    let denom = if inten > 0.8 { 0.20 } else { 0.16 };
+                    let kt = (1.0 - (dribble_kick_timer / denom).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let flick = (kt * PI).sin() * inten;
+                    let push_hip = 0.62 + 0.34 * inten;
+                    if dribble_foot < 0 {
+                        hip_l = hip_l * (1.0 - 0.68 * flick) + push_hip * flick;
+                        knee_l = knee_l * (1.0 - 0.60 * flick) + 0.30 * flick;
+                        ankle_l = ankle_l * (1.0 - 0.52 * flick) - 0.28 * flick;
+                        hip_l_roll -= 0.10 * flick;
+                        hip_l_yaw -= 0.18 * flick * (1.0 - 0.4 * inten);
+                        spine_yaw += 0.20 * flick;
+                    } else {
+                        hip_r = hip_r * (1.0 - 0.68 * flick) + push_hip * flick;
+                        knee_r = knee_r * (1.0 - 0.60 * flick) + 0.30 * flick;
+                        ankle_r = ankle_r * (1.0 - 0.52 * flick) - 0.28 * flick;
+                        hip_r_roll += 0.10 * flick;
+                        hip_r_yaw += 0.18 * flick * (1.0 - 0.4 * inten);
+                        spine_yaw -= 0.20 * flick;
+                    }
                 }
             }
         }
@@ -1434,21 +1645,31 @@ fn append_player_mesh(
     // 1. 骨盆/球裤
     add_oriented_box(out, root_pos, Vec3::new(0.25, 0.22, 0.40), root_rot, shorts);
 
-    // --- 脊柱/胸腔变换 ---
-    let spine_rot = root_rot
-        .mul(Mat3::rot_y(spine_yaw))
-        .mul(Mat3::rot_z(body_pitch + spine_pitch));
-    let torso_center = root_pos.add(spine_rot.mul_vec(Vec3::new(0.0, 0.10 + TORSO_LEN * 0.5, 0.0)));
-    // 2. 躯干球衣
-    add_oriented_box(out, torso_center, Vec3::new(0.26, TORSO_LEN, 0.44), spine_rot, shirt_main);
+    // --- 双段脊柱（腰部 45% + 胸腔 55%）：消除直板躯干，呈现自然弓背/侧弯/扭转 ---
+    let total_spine_pitch = body_pitch + spine_pitch;
+    let waist_rot = root_rot
+        .mul(Mat3::rot_y(spine_yaw * 0.45))
+        .mul(Mat3::rot_x(spine_roll * 0.45))
+        .mul(Mat3::rot_z(total_spine_pitch * 0.45));
+    let waist_center = root_pos.add(waist_rot.mul_vec(Vec3::new(0.0, 0.08 + WAIST_LEN * 0.5, 0.0)));
+    add_oriented_box(out, waist_center, Vec3::new(0.24, WAIST_LEN + 0.03, 0.39), waist_rot, shirt_main);
+
+    let waist_top = root_pos.add(waist_rot.mul_vec(Vec3::new(0.0, 0.08 + WAIST_LEN, 0.0)));
+    let spine_rot = waist_rot
+        .mul(Mat3::rot_y(spine_yaw * 0.55))
+        .mul(Mat3::rot_x(spine_roll * 0.55))
+        .mul(Mat3::rot_z(total_spine_pitch * 0.55));
+    let chest_center = waist_top.add(spine_rot.mul_vec(Vec3::new(0.0, CHEST_LEN * 0.5, 0.0)));
+    // 2. 胸腔球衣
+    add_oriented_box(out, chest_center, Vec3::new(0.27, CHEST_LEN + 0.02, 0.45), spine_rot, shirt_main);
     // 3. 球衣装饰条纹/胸带
     if kit.pattern != KitPattern::Solid || is_ref {
-        let band_c = torso_center.add(spine_rot.mul_vec(Vec3::new(0.0, 0.05, 0.0)));
-        add_oriented_box(out, band_c, Vec3::new(0.275, 0.17, 0.455), spine_rot, shirt_acc);
+        let band_c = chest_center.add(spine_rot.mul_vec(Vec3::new(0.0, 0.03, 0.0)));
+        add_oriented_box(out, band_c, Vec3::new(0.285, 0.14, 0.465), spine_rot, shirt_acc);
     }
 
     // --- 颈部/头部/发型 ---
-    let neck_pos = root_pos.add(spine_rot.mul_vec(Vec3::new(0.0, 0.12 + TORSO_LEN, 0.0)));
+    let neck_pos = waist_top.add(spine_rot.mul_vec(Vec3::new(0.0, CHEST_LEN + 0.02, 0.0)));
     let head_rot = spine_rot.mul(Mat3::rot_z(head_pitch));
     let head_center = neck_pos.add(head_rot.mul_vec(Vec3::new(0.0, 0.15, 0.0)));
     // 4. 头部
@@ -1457,13 +1678,16 @@ fn append_player_mesh(
     let hair_center = head_center.add(head_rot.mul_vec(Vec3::new(-0.015, 0.10, 0.0)));
     add_oriented_box(out, hair_center, Vec3::new(0.245, 0.11, 0.24), head_rot, hair);
 
-    // --- 双臂（肩 -> 上臂袖子 -> 肘 -> 前臂皮肤） ---
-    for &(side, sp, sr, elb) in &[
-        (-1.0f32, sh_l_pitch, sh_l_roll, elb_l),
-        (1.0f32, sh_r_pitch, sh_r_roll, elb_r),
+    // --- 双臂（肩 yaw/roll/pitch -> 上臂袖子 -> 肘 -> 前臂皮肤） ---
+    for &(side, sp, sr, sy, elb) in &[
+        (-1.0f32, sh_l_pitch, sh_l_roll, sh_l_yaw, elb_l),
+        (1.0f32, sh_r_pitch, sh_r_roll, sh_r_yaw, elb_r),
     ] {
-        let sh_pos = root_pos.add(spine_rot.mul_vec(Vec3::new(0.0, 0.04 + TORSO_LEN, side * SHOULDER_HALF_Z)));
-        let uarm_rot = spine_rot.mul(Mat3::rot_x(sr)).mul(Mat3::rot_z(sp));
+        let sh_pos = waist_top.add(spine_rot.mul_vec(Vec3::new(0.0, CHEST_LEN - 0.06, side * SHOULDER_HALF_Z)));
+        let uarm_rot = spine_rot
+            .mul(Mat3::rot_y(sy))
+            .mul(Mat3::rot_x(sr))
+            .mul(Mat3::rot_z(sp));
         let uarm_c = sh_pos.add(uarm_rot.mul_vec(Vec3::new(0.0, -UPPER_ARM_LEN * 0.5, 0.0)));
         // 6/7. 上臂袖子
         add_oriented_box(out, uarm_c, Vec3::new(0.135, UPPER_ARM_LEN, 0.135), uarm_rot, sleeve_col);
@@ -1480,13 +1704,16 @@ fn append_player_mesh(
         }
     }
 
-    // --- 双腿（髋 -> 短裤大腿 -> 大腿皮肤/膝盖 -> 小腿球袜 -> 踝 -> 球鞋） ---
-    for &(side, hip_a, knee_a, ank_a) in &[
-        (-1.0f32, hip_l, knee_l, ankle_l),
-        (1.0f32, hip_r, knee_r, ankle_r),
+    // --- 双腿（髋 yaw/roll/pitch -> 短裤大腿 -> 大腿皮肤/膝盖 -> 小腿球袜 -> 踝 -> 球鞋） ---
+    for &(side, hip_a, h_roll, h_yaw, knee_a, ank_a) in &[
+        (-1.0f32, hip_l, hip_l_roll, hip_l_yaw, knee_l, ankle_l),
+        (1.0f32, hip_r, hip_r_roll, hip_r_yaw, knee_r, ankle_r),
     ] {
         let hip_pos = root_pos.add(root_rot.mul_vec(Vec3::new(0.0, -0.04, side * HIP_HALF_Z)));
-        let thigh_rot = root_rot.mul(Mat3::rot_z(hip_a));
+        let thigh_rot = root_rot
+            .mul(Mat3::rot_y(h_yaw))
+            .mul(Mat3::rot_x(h_roll))
+            .mul(Mat3::rot_z(hip_a));
         // 10/11. 上大腿（短裤裤管）
         let shorts_c = hip_pos.add(thigh_rot.mul_vec(Vec3::new(0.0, -THIGH_LEN * 0.28, 0.0)));
         add_oriented_box(out, shorts_c, Vec3::new(0.19, THIGH_LEN * 0.58, 0.19), thigh_rot, shorts);
@@ -1506,6 +1733,20 @@ fn append_player_mesh(
         // 16/17. 球鞋（鞋尖向前伸出）
         let foot_c = ankle_pos.add(foot_rot.mul_vec(Vec3::new(0.075, -0.045, 0.0)));
         add_oriented_box(out, foot_c, Vec3::new(0.26, 0.105, 0.13), foot_rot, boot);
+    }
+
+    // 精确顶点级地面防穿模解算：确保任何倒地/扑救/滑铲/出脚姿势最低点绝不嵌入草皮 (y >= 0)
+    let mut min_y = f32::MAX;
+    for v in &out.verts[start_vert..] {
+        if v.pos[1] < min_y {
+            min_y = v.pos[1];
+        }
+    }
+    if min_y < 0.0 && min_y.is_finite() {
+        let lift = -min_y;
+        for v in &mut out.verts[start_vert..] {
+            v.pos[1] += lift;
+        }
     }
 }
 
@@ -1826,13 +2067,16 @@ fn pitch_line_sdf(wx: f32, wz: f32, lw: f32) -> f32 {
     d
 }
 
+/// 球场白线半宽（米）：原 0.17m 的 1/4（线宽 8.5cm）。
+const PITCH_LINE_HALF_W: f32 = 0.17 * 0.25;
+
 fn make_pitch_texture(w: usize, h: usize) -> Vec<u8> {
     let mut data = vec![0u8; w * h * 4];
     let ox = PITCH_HALF_X + 6.5;
     let oz = PITCH_HALF_Z + 5.5;
     let mut rng = Rng::new(0x2002_F007);
     // 白线半宽（米）与纹理像素平均世界足迹（用于亚像素解析抗锯齿）
-    let lw = 0.17f32;
+    let lw = PITCH_LINE_HALF_W;
     let px = (2.0 * ox / w as f32 + 2.0 * oz / h as f32) * 0.5;
 
     for y in 0..h {
@@ -2085,12 +2329,12 @@ mod tests {
 
     #[test]
     fn pitch_white_lines_are_analytically_antialiased() {
-        let lw = 0.17;
+        let lw = PITCH_LINE_HALF_W;
         // SDF 几何保持：中线/边线/禁区线/点球点与罚球弧在线内为负、空地远离
-        assert!(pitch_line_sdf(0.0, 12.0, lw) < -0.1, "中线内部应在线内 SDF<0");
-        assert!(pitch_line_sdf(PITCH_HALF_X, 0.0, lw) < -0.1, "边线内部应在线内");
+        assert!(pitch_line_sdf(0.0, 12.0, lw) < -0.03, "中线内部应在线内 SDF<0");
+        assert!(pitch_line_sdf(PITCH_HALF_X, 0.0, lw) < -0.03, "边线内部应在线内");
         assert!(
-            pitch_line_sdf(PITCH_HALF_X - PENALTY_BOX_X, 5.0, lw) < -0.1,
+            pitch_line_sdf(PITCH_HALF_X - PENALTY_BOX_X, 5.0, lw) < -0.03,
             "大禁区前沿应在线内"
         );
         assert!(
@@ -2104,9 +2348,8 @@ mod tests {
         );
         assert!(pitch_line_sdf(10.0, 10.0, lw) > 5.0, "空地应远离所有白线");
 
-        // 1024² 贴图沿中线做横向扫描：线芯为亮白，边缘应出现介于草皮与白线之间的
-        // 抗锯齿过渡像素（旧版逐像素布尔阈值只有纯草皮/纯白二元跳变）
-        let w = 1024usize;
+        // 2048² 贴图（与实际 PITCH_TEX_SIZE 一致）沿中线与边线扫描
+        let w = 2048usize;
         let tex = make_pitch_texture(w, w);
         let ox = PITCH_HALF_X + 6.5;
         let oz = PITCH_HALF_Z + 5.5;
@@ -2121,16 +2364,46 @@ mod tests {
             }
             let idx = (y * w + x) * 4;
             let (r, g, b) = (tex[idx] as i32, tex[idx + 1] as i32, tex[idx + 2] as i32);
-            if r > 225 && g > 225 && b > 220 {
+            if r > 180 && g > 195 && b > 180 {
                 white_px += 1;
-            } else if b > 75 && b < 220 && r > 110 && g > 110 {
+            }
+            if b > 75 && b < 225 && r > 90 && g > 100 {
                 blend_px += 1;
             }
         }
-        assert!(white_px >= 1, "中线线芯应有亮白像素: white={white_px}");
+        assert!(
+            (1..=3).contains(&white_px),
+            "1/4 细中线线芯应为 1..=3 像素: white={white_px}"
+        );
         assert!(
             blend_px >= 1,
             "白线边缘应有抗锯齿过渡像素（非二值硬边）: blend={blend_px} white={white_px}"
+        );
+
+        let wx_side = 10.0f32;
+        let sx = (((wx_side + ox) / (2.0 * ox) * w as f32) as usize).clamp(0, w - 1);
+        let mut side_white_px = 0;
+        let mut side_blend_px = 0;
+        for sy in 0..w {
+            let wz = ((sy as f32 + 0.5) / w as f32 * 2.0 - 1.0) * oz;
+            if (wz - PITCH_HALF_Z).abs() > 0.7 {
+                continue;
+            }
+            let idx = (sy * w + sx) * 4;
+            let (r, g, b) = (tex[idx] as i32, tex[idx + 1] as i32, tex[idx + 2] as i32);
+            if r > 220 && g > 220 && b > 215 {
+                side_white_px += 1;
+            } else if b > 75 && b < 220 && r > 90 && g > 100 {
+                side_blend_px += 1;
+            }
+        }
+        assert!(
+            side_white_px >= 1,
+            "边线线芯应有亮白像素: side_white={side_white_px}"
+        );
+        assert!(
+            side_blend_px >= 1,
+            "边线边缘应有抗锯齿过渡像素: side_blend={side_blend_px} side_white={side_white_px}"
         );
     }
     #[test]
@@ -2160,8 +2433,13 @@ mod tests {
                 lean_pitch,
                 0.0,
                 0.0,
+                KickStyle::Pass,
                 false,
+                0,
+                1,
                 0.0,
+                0.0,
+                false,
                 false,
                 false,
             );
@@ -2206,6 +2484,160 @@ mod tests {
             accel.0 > jog.0 + 0.08,
             "加速跑应比匀速慢跑明显前倾: accel={accel:?} jog={jog:?}"
         );
+    }
+
+    #[test]
+    fn all_player_actions_and_gk_ground_poses_never_clip_below_turf() {
+        let kit = Kit {
+            primary: [0.1, 0.4, 0.9],
+            secondary: [1.0, 1.0, 1.0],
+            shorts: [0.1, 0.1, 0.2],
+            socks: [0.1, 0.4, 0.9],
+            pattern: KitPattern::Solid,
+        };
+        let build = |action: PlayerAction,
+                     timer: f32,
+                     facing: f32,
+                     dive_dir: f32,
+                     kick_style: KickStyle,
+                     trap_zone: u8,
+                     dribble_foot: i8,
+                     dribble_intensity: f32,
+                     dribble_kick_timer: f32,
+                     has_ball: bool,
+                     is_gk: bool|
+         -> MeshBuf<ColVert> {
+            let mut m = MeshBuf::<ColVert>::new();
+            append_player_mesh(
+                &mut m,
+                Vec3::ZERO,
+                facing,
+                &kit,
+                [0.8, 0.6, 0.5],
+                [0.1, 0.08, 0.06],
+                action,
+                timer,
+                0.65,
+                if has_ball { 6.4 } else { 4.2 },
+                dive_dir,
+                0.6,
+                0.0,
+                0.0,
+                0.45,
+                kick_style,
+                trap_zone == 2,
+                trap_zone,
+                dribble_foot,
+                dribble_intensity,
+                dribble_kick_timer,
+                has_ball,
+                false,
+                is_gk,
+            );
+            m
+        };
+        let min_y_of = |m: &MeshBuf<ColVert>| -> f32 {
+            m.verts.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min)
+        };
+        let diff_of = |a: &MeshBuf<ColVert>, b: &MeshBuf<ColVert>| -> f32 {
+            assert_eq!(a.verts.len(), b.verts.len());
+            let mut d = 0.0f32;
+            for (va, vb) in a.verts.iter().zip(b.verts.iter()) {
+                d += (va.pos[0] - vb.pos[0]).abs()
+                    + (va.pos[1] - vb.pos[1]).abs()
+                    + (va.pos[2] - vb.pos[2]).abs();
+            }
+            d / a.verts.len() as f32
+        };
+
+        // 1) 扫描全部门将扑救/起身时间片、双侧朝向与主要动作，最低点不得穿入草皮
+        for &facing in &[0.0f32, PI] {
+            for &dive_dir in &[-1.0f32, 1.0f32] {
+                for step in 0..10 {
+                    let t_dive = 0.68 * (step as f32 / 9.0);
+                    let m_dive = build(
+                        PlayerAction::GkDiving,
+                        t_dive,
+                        facing,
+                        dive_dir,
+                        KickStyle::Pass,
+                        0,
+                        1,
+                        0.0,
+                        0.0,
+                        false,
+                        true,
+                    );
+                    let my = min_y_of(&m_dive);
+                    assert!(
+                        my >= -0.002,
+                        "GkDiving 穿地: facing={facing} dive={dive_dir} t={t_dive} min_y={my}"
+                    );
+
+                    let t_rec = GK_DIVE_RECOVER_DUR * (step as f32 / 9.0);
+                    let m_rec = build(
+                        PlayerAction::GkDiveRecover,
+                        t_rec,
+                        facing,
+                        dive_dir,
+                        KickStyle::Pass,
+                        0,
+                        1,
+                        0.0,
+                        0.0,
+                        true,
+                        true,
+                    );
+                    let ry = min_y_of(&m_rec);
+                    assert!(
+                        ry >= -0.002,
+                        "GkDiveRecover 穿地: facing={facing} dive={dive_dir} t={t_rec} min_y={ry}"
+                    );
+                }
+            }
+            for &act in &[
+                PlayerAction::Normal,
+                PlayerAction::Trapping,
+                PlayerAction::ShotWindup,
+                PlayerAction::Kicking,
+                PlayerAction::Sliding,
+                PlayerAction::Stumbled,
+                PlayerAction::Jumping,
+                PlayerAction::GkPickup,
+                PlayerAction::GkHolding,
+                PlayerAction::GkThrowing,
+                PlayerAction::ThrowInHold,
+                PlayerAction::ThrowInRelease,
+                PlayerAction::Feint,
+            ] {
+                let m = build(act, 0.22, facing, 1.0, KickStyle::Shot, 0, 1, 0.0, 0.0, false, act == PlayerAction::GkPickup || act == PlayerAction::GkHolding || act == PlayerAction::GkThrowing);
+                let my = min_y_of(&m);
+                assert!(my >= -0.002, "{act:?} 穿地: facing={facing} min_y={my}");
+            }
+        }
+
+        // 2) 短传 / 长传 / 射门 / 抢断 具有明显不同的几何姿态
+        let m_pass = build(PlayerAction::Kicking, 0.16, 0.0, 0.0, KickStyle::Pass, 0, 1, 0.0, 0.0, false, false);
+        let m_long = build(PlayerAction::Kicking, 0.21, 0.0, 0.0, KickStyle::LongPass, 0, 1, 0.0, 0.0, false, false);
+        let m_shot = build(PlayerAction::Kicking, 0.19, 0.0, 0.0, KickStyle::Shot, 0, 1, 0.0, 0.0, false, false);
+        let m_tack = build(PlayerAction::Kicking, 0.12, 0.0, 0.0, KickStyle::Tackle, 0, 1, 0.0, 0.0, false, false);
+        assert!(diff_of(&m_pass, &m_long) > 0.05, "短传与长传姿态应明显区分");
+        assert!(diff_of(&m_pass, &m_shot) > 0.05, "短传与射门姿态应明显区分");
+        assert!(diff_of(&m_long, &m_shot) > 0.03, "长传与射门姿态应明显区分");
+        assert!(diff_of(&m_pass, &m_tack) > 0.05, "短传与站立抢断姿态应明显区分");
+
+        // 3) 停球三段部位 (脚内侧 / 大腿 / 胸部) 姿态明显不同
+        let m_t0 = build(PlayerAction::Trapping, 0.10, 0.0, 0.0, KickStyle::Pass, 0, 1, 0.0, 0.0, true, false);
+        let m_t1 = build(PlayerAction::Trapping, 0.10, 0.0, 0.0, KickStyle::Pass, 1, 1, 0.0, 0.0, true, false);
+        let m_t2 = build(PlayerAction::Trapping, 0.10, 0.0, 0.0, KickStyle::Pass, 2, 1, 0.0, 0.0, true, false);
+        assert!(diff_of(&m_t0, &m_t1) > 0.05, "脚内侧与大腿停球姿态应明显区分");
+        assert!(diff_of(&m_t1, &m_t2) > 0.05, "大腿与胸部停球姿态应明显区分");
+        assert!(diff_of(&m_t0, &m_t2) > 0.05, "脚内侧与胸部停球姿态应明显区分");
+
+        // 4) 左右脚交替带球与慢控/高速冲刺幅度可区分
+        let m_dl = build(PlayerAction::Normal, 0.0, 0.0, 0.0, KickStyle::Pass, 0, -1, 0.95, 0.10, true, false);
+        let m_dr = build(PlayerAction::Normal, 0.0, 0.0, 0.0, KickStyle::Pass, 0, 1, 0.95, 0.10, true, false);
+        assert!(diff_of(&m_dl, &m_dr) > 0.04, "左右脚带球触球姿态应明显区分");
     }
 
 }

@@ -4,6 +4,17 @@ use crate::math::{world_to_screen, Mat4, Rng, Vec3};
 use crate::sim::{ChargeKind, MatchPhase, MatchSim, PITCH_HALF_X, PITCH_HALF_Z};
 use crate::teams::TEAMS;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Stroke, StrokeKind};
+use football_core::command::{MicroCommandKind, TacticalSliders};
+
+fn micro_cmd_color(kind: MicroCommandKind) -> Color32 {
+    match kind {
+        MicroCommandKind::RunInBehind => Color32::from_rgb(64, 240, 190),
+        MicroCommandKind::DropSupport => Color32::from_rgb(96, 190, 255),
+        MicroCommandKind::PressTarget => Color32::from_rgb(255, 118, 64),
+        MicroCommandKind::CallForPass => Color32::from_rgb(255, 224, 72),
+        MicroCommandKind::None => Color32::WHITE,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenState {
@@ -13,6 +24,12 @@ pub enum ScreenState {
     CupBracket,
     PenaltySetup,
     ControlsHelp,
+    /// 联赛模式：选择五大联赛。
+    LeagueSelect,
+    /// 联赛模式：选择当前联赛的俱乐部。
+    LeagueClubSelect,
+    /// 联赛模式：积分榜 / 本轮赛程 / 操作菜单。
+    LeagueHub,
     InMatch,
     PauseOverlay,
     MatchStatsOverlay,
@@ -162,7 +179,13 @@ impl CupState {
     }
 }
 
-pub fn draw_title_screen(ui: &mut egui::Ui, full: Rect, cursor: usize, auto_in_secs: f32) {
+pub fn draw_title_screen(
+    ui: &mut egui::Ui,
+    full: Rect,
+    cursor: usize,
+    auto_in_secs: f32,
+    ai_badge: Option<&str>,
+) {
     let p = ui.painter();
     p.rect_filled(full, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 10, 22, 118));
 
@@ -193,6 +216,7 @@ pub fn draw_title_screen(ui: &mut egui::Ui, full: Rect, cursor: usize, auto_in_s
     // 菜单按钮列表
     let items = [
         ("友谊赛", "EXHIBITION MATCH"),
+        ("联赛模式 (五大联赛)", "LEAGUE MODE"),
         ("国际杯 (8强锦标赛)", "INTERNATIONAL CUP"),
         ("点球大战", "PENALTY SHOOTOUT"),
         ("自动比赛", "CPU vs CPU"),
@@ -200,10 +224,10 @@ pub fn draw_title_screen(ui: &mut egui::Ui, full: Rect, cursor: usize, auto_in_s
         ("操作说明", "CONTROLS"),
         ("退出游戏", "EXIT"),
     ];
-    let start_y = full.center().y - 70.0;
+    let start_y = full.center().y - 62.0;
     for (i, (zh, en)) in items.iter().enumerate() {
         let sel = i == cursor;
-        let rect = Rect::from_center_size(pos2(full.center().x, start_y + i as f32 * 48.0), vec2(380.0, 42.0));
+        let rect = Rect::from_center_size(pos2(full.center().x, start_y + i as f32 * 43.0), vec2(430.0, 38.0));
         let bg = if sel {
             Color32::from_rgba_unmultiplied(24, 92, 200, 232)
         } else {
@@ -230,6 +254,15 @@ pub fn draw_title_screen(ui: &mut egui::Ui, full: Rect, cursor: usize, auto_in_s
         FontId::proportional(14.0),
         Color32::from_rgba_unmultiplied(200, 222, 255, 200),
     );
+    if let Some(badge) = ai_badge {
+        p.text(
+            pos2(full.center().x, full.bottom() - 84.0),
+            Align2::CENTER_CENTER,
+            badge,
+            FontId::proportional(14.5),
+            Color32::from_rgb(125, 240, 175),
+        );
+    }
 
     draw_bottom_pill(ui, full, "↑↓ 选择   ·   × / Enter / 空格 确认   ·   Esc / 右键 退出");
 }
@@ -260,8 +293,8 @@ pub fn draw_exhibition_setup(
     let card_h = 156.0;
     let h_rect = Rect::from_center_size(pos2(full.center().x - 240.0, full.top() + 188.0), vec2(card_w, card_h));
     let a_rect = Rect::from_center_size(pos2(full.center().x + 240.0, full.top() + 188.0), vec2(card_w, card_h));
-    draw_team_card(p, h_rect, ht, "主队 HOME", cursor == 0);
-    draw_team_card(p, a_rect, at, "客队 AWAY", cursor == 1);
+    draw_team_card(p, h_rect, ht, home_team, "主队 HOME", cursor == 0);
+    draw_team_card(p, a_rect, at, away_team, "客队 AWAY", cursor == 1);
     p.text(pos2(full.center().x, full.top() + 188.0), Align2::CENTER_CENTER, "VS", FontId::proportional(38.0), Color32::from_rgb(255, 210, 72));
 
     let rows: Vec<(&str, String)> = if penalty_only {
@@ -312,7 +345,7 @@ pub fn draw_exhibition_setup(
     draw_bottom_pill(ui, full, "↑↓ 选择项目   ·   ←→ 切换球队/选项   ·   × / Enter 确认   ·   ○ 返回");
 }
 
-fn draw_team_card(p: &egui::Painter, rect: Rect, team: &crate::teams::TeamDef, role: &str, highlight: bool) {
+fn draw_team_card(p: &egui::Painter, rect: Rect, team: &crate::teams::TeamDef, team_idx: usize, role: &str, highlight: bool) {
     let border = if highlight { Stroke::new(3.0, Color32::from_rgb(255, 220, 74)) } else { Stroke::new(1.5, Color32::from_rgba_unmultiplied(180, 205, 240, 90)) };
     p.rect_filled(rect, CornerRadius::same(14), Color32::from_rgba_unmultiplied(10, 18, 36, 220));
     p.rect_stroke(rect, CornerRadius::same(14), border, StrokeKind::Inside);
@@ -327,7 +360,8 @@ fn draw_team_card(p: &egui::Painter, rect: Rect, team: &crate::teams::TeamDef, r
         let seg = Rect::from_min_size(pos2(fx + s as f32 * (fw / 3.0), fy), vec2(fw / 3.0 + 0.5, fh));
         p.rect_filled(seg, CornerRadius::ZERO, Color32::from_rgb(c[0], c[1], c[2]));
     }
-    p.text(pos2(rect.right() - 18.0, fy + 16.0), Align2::RIGHT_CENTER, role, FontId::proportional(15.0), Color32::from_rgb(165, 195, 235));
+    let style_zh = football_ai_runtime::team_style(team_idx).label_zh();
+    p.text(pos2(rect.right() - 18.0, fy + 16.0), Align2::RIGHT_CENTER, format!("{role} · {style_zh}风"), FontId::proportional(14.5), Color32::from_rgb(165, 210, 255));
     p.text(pos2(rect.left() + 20.0, fy + 62.0), Align2::LEFT_CENTER, format!("{}  {}", team.name_zh, team.code), FontId::proportional(28.0), Color32::WHITE);
     p.text(pos2(rect.right() - 18.0, fy + 62.0), Align2::RIGHT_CENTER, format!("★{}", team.rating), FontId::proportional(22.0), Color32::from_rgb(255, 212, 74));
 
@@ -370,7 +404,8 @@ pub fn draw_cup_select(ui: &mut egui::Ui, full: Rect, cursor: usize) {
             p.rect_filled(Rect::from_min_size(pos2(rect.left() + 14.0 + s as f32 * 13.0, rect.top() + 18.0), vec2(13.5, 24.0)), CornerRadius::ZERO, Color32::from_rgb(fc[0], fc[1], fc[2]));
         }
         p.text(pos2(rect.left() + 64.0, rect.top() + 30.0), Align2::LEFT_CENTER, team.name_zh, FontId::proportional(22.0), Color32::WHITE);
-        p.text(pos2(rect.right() - 14.0, rect.top() + 30.0), Align2::RIGHT_CENTER, team.code, FontId::proportional(15.0), Color32::from_rgb(175, 205, 245));
+        let style_zh = football_ai_runtime::team_style(i).label_zh();
+        p.text(pos2(rect.right() - 14.0, rect.top() + 30.0), Align2::RIGHT_CENTER, format!("{} · {style_zh}", team.code), FontId::proportional(13.5), Color32::from_rgb(175, 215, 255));
         p.text(pos2(rect.left() + 14.0, rect.bottom() - 26.0), Align2::LEFT_CENTER, format!("综合 {}  攻 {}  中 {}  防 {}", team.rating, team.attack, team.midfield, team.defense), FontId::proportional(14.5), Color32::from_rgb(255, 230, 140));
     }
     draw_bottom_pill(ui, full, "方向键 选择球队   ·   × / Enter 进入 8 强淘汰赛   ·   ○ 返回主菜单");
@@ -431,35 +466,47 @@ pub fn draw_controls_help(ui: &mut egui::Ui, full: Rect) {
     p.rect_filled(full, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 10, 22, 222));
     p.text(pos2(full.center().x, full.top() + 64.0), Align2::CENTER_CENTER, "实况足球 WE2002 操作说明", FontId::proportional(34.0), Color32::from_rgb(255, 220, 74));
 
-    let card = Rect::from_center_size(full.center() + vec2(0.0, 12.0), vec2(920.0, 480.0));
+    let card = Rect::from_center_size(full.center() + vec2(0.0, 14.0), vec2(960.0, 544.0));
     p.rect_filled(card, CornerRadius::same(16), Color32::from_rgba_unmultiplied(12, 22, 42, 228));
     p.rect_stroke(card, CornerRadius::same(16), Stroke::new(2.0, Color32::from_rgba_unmultiplied(140, 190, 255, 110)), StrokeKind::Inside);
 
     let rows = [
         ("方向键 / 左摇杆", "移动 / 射门瞄准 / 菜单选择"),
-        ("×（Z / 空格）", "进攻：短传（蓄力）/ 防守：按住自动逼抢，靠近按防守水平自动伸脚抢断"),
+        ("×（Z / 空格）", "进攻：短传（蓄力）/ 防守：按住自动逼抢，靠近自动伸脚抢断"),
         ("○（X）", "进攻：长传 / 边路传中（双击低平传中）/ 防守：铲球"),
         ("□（A）", "进攻：射门 / 头球 / 凌空 / 防守：按住第二协防球员"),
         ("△（S）", "进攻：直塞身后球（L1+△ 挑传）· 守门员全自动防守出击"),
         ("传球模式", "半自动（默认：方向锥锁队友+摇杆微调）/ 自动 / 手动"),
         ("L1（Q）", "防守：手动切换操控球员 / L1+× 二过一 / L1+□ 吊射"),
         ("R1（E / Shift）", "冲刺加速（双击 R1 趟球加速突破）"),
-        ("L2（W）", "循环切换攻守战术心态（防守 / 均衡 / 进攻）"),
+        ("L1 / R1（自动比赛）", "降低 / 提高自动比赛倍速（1×–32×，加速 AI 进化）"),
+        ("L2（W）", "短按：循环攻守心态（防守/均衡/进攻）"),
+        ("1/2/3/4 · L2+△×□○", "AI微操指令：前插空当 / 回撤接应 / 紧逼盯人 / 要球传球（亦可用右摇杆轻拨）"),
+        ("5/6/7/8 · 暂停菜单", "全局战术滑块：防线高度 / 压迫强度 / 进攻宽度 / 传球冒险"),
         ("R2（R）", "精密盘带 / 点按踩单车 / R2+□ 弧线搓射"),
         ("Select（Backspace/V）", "切换 4 种 3D 视角（实况广角 / 标准 / 转播 / 纵向）"),
         ("Start（Enter） / Esc", "暂停比赛 · 跳过回放 · Esc/右键退出 · F3 帧率"),
     ];
 
     for (i, (k, v)) in rows.iter().enumerate() {
-        let y = card.top() + 36.0 + i as f32 * 36.0;
-        p.text(pos2(card.left() + 36.0, y), Align2::LEFT_CENTER, *k, FontId::proportional(19.0), Color32::from_rgb(255, 224, 96));
-        p.text(pos2(card.left() + 310.0, y), Align2::LEFT_CENTER, *v, FontId::proportional(18.5), Color32::from_rgb(225, 236, 250));
+        let y = card.top() + 26.0 + i as f32 * 33.0;
+        p.text(pos2(card.left() + 32.0, y), Align2::LEFT_CENTER, *k, FontId::proportional(17.5), Color32::from_rgb(255, 224, 96));
+        p.text(pos2(card.left() + 318.0, y), Align2::LEFT_CENTER, *v, FontId::proportional(17.0), Color32::from_rgb(225, 236, 250));
     }
 
     draw_bottom_pill(ui, full, "按 × / ○ / Enter / Esc 返回");
 }
 
-pub fn draw_match_hud(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, vp: Mat4, show_stats: bool, fps: f32) {
+pub fn draw_match_hud(
+    ui: &mut egui::Ui,
+    full: Rect,
+    sim: &MatchSim,
+    vp: Mat4,
+    show_stats: bool,
+    fps: f32,
+    ai_badge: Option<&str>,
+    auto_speed: u32,
+) {
     let p = ui.painter();
     let ht = sim.home_def();
     let at = sim.away_def();
@@ -517,6 +564,79 @@ pub fn draw_match_hud(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, vp: Mat4, s
                 let cy = full.top() + sy;
                 let tri = vec![pos2(cx - 6.0, cy - 10.0), pos2(cx + 6.0, cy - 10.0), pos2(cx, cy - 2.0)];
                 p.add(egui::Shape::convex_polygon(tri, Color32::from_rgb(76, 224, 112), Stroke::new(1.0, Color32::BLACK)));
+            }
+        }
+    }
+
+    // 1.5) M4.2: 3D 世界投影 AI 指令反馈环（脚下倒计时弧环 + 目标连线 + 头顶短标签）
+    if !sim.title_demo && matches!(sim.phase, MatchPhase::Playing) {
+        for s in 1..11 {
+            let cmd = sim.cmd_state.micro[s];
+            if cmd.kind == MicroCommandKind::None {
+                continue;
+            }
+            let pl = &sim.players[s];
+            if !pl.is_available() {
+                continue;
+            }
+            let col = micro_cmd_color(cmd.kind);
+            let decay = cmd.decay();
+            if let Some((fx, fy, _)) =
+                world_to_screen(vp, pl.pos.add(Vec3::new(0.0, 0.12, 0.0)), full.width(), full.height())
+            {
+                let fpt = pos2(full.left() + fx, full.top() + fy);
+                // 目标连线与目标圆环（距离 > 2.5m 时显示）
+                if pl.pos.dist_xz(cmd.target_world) > 2.5 {
+                    if let Some((tx, ty, _)) = world_to_screen(
+                        vp,
+                        cmd.target_world.add(Vec3::new(0.0, 0.12, 0.0)),
+                        full.width(),
+                        full.height(),
+                    ) {
+                        let tpt = pos2(full.left() + tx, full.top() + ty);
+                        p.line_segment(
+                            [fpt, tpt],
+                            Stroke::new(
+                                1.6,
+                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), (135.0 * decay + 35.0) as u8),
+                            ),
+                        );
+                        p.circle_stroke(
+                            tpt,
+                            8.0,
+                            Stroke::new(
+                                1.8,
+                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), (180.0 * decay + 40.0) as u8),
+                            ),
+                        );
+                    }
+                }
+                // 脚下分段椭圆倒计时环
+                let segs = 20usize;
+                let lit = ((segs as f32 * decay).ceil() as usize).clamp(1, segs);
+                let rx = 20.0;
+                let ry = 9.0;
+                for k in 0..segs {
+                    let a0 = (k as f32 / segs as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                    let a1 = ((k + 1) as f32 / segs as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                    let p0 = pos2(fpt.x + a0.cos() * rx, fpt.y + a0.sin() * ry);
+                    let p1 = pos2(fpt.x + a1.cos() * rx, fpt.y + a1.sin() * ry);
+                    let sc = if k < lit {
+                        Stroke::new(2.8, col)
+                    } else {
+                        Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 255, 255, 48))
+                    };
+                    p.line_segment([p0, p1], sc);
+                }
+            }
+            if let Some((hx, hy, _)) =
+                world_to_screen(vp, pl.pos.add(Vec3::new(0.0, 2.38, 0.0)), full.width(), full.height())
+            {
+                let hpt = pos2(full.left() + hx, full.top() + hy - 14.0);
+                let pill = Rect::from_center_size(hpt, vec2(40.0, 17.0));
+                p.rect_filled(pill, CornerRadius::same(5), Color32::from_rgba_unmultiplied(10, 16, 28, 212));
+                p.rect_stroke(pill, CornerRadius::same(5), Stroke::new(1.1, col), StrokeKind::Inside);
+                p.text(pill.center(), Align2::CENTER_CENTER, cmd.kind.short_label_zh(), FontId::proportional(11.5), col);
             }
         }
     }
@@ -597,6 +717,47 @@ pub fn draw_match_hud(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, vp: Mat4, s
         let pm_rect = Rect::from_min_size(pos2(ment_rect.right() + 8.0, sb.bottom() + 6.0), vec2(114.0, 24.0));
         p.rect_filled(pm_rect, CornerRadius::same(5), Color32::from_rgba_unmultiplied(12, 18, 34, 190));
         p.text(pm_rect.center(), Align2::CENTER_CENTER, format!("传球: {}", sim.cfg.pass_mode.label_zh()), FontId::proportional(13.0), Color32::from_rgb(130, 220, 255));
+
+        // M4.2: 左上角紧凑四维战术滑块状态条（线/压/宽/险）
+        let sl_rect = Rect::from_min_size(pos2(sb.left(), ment_rect.bottom() + 5.0), vec2(228.0, 22.0));
+        p.rect_filled(sl_rect, CornerRadius::same(5), Color32::from_rgba_unmultiplied(10, 18, 32, 188));
+        let sl = sim.cmd_state.sliders[0].clamped();
+        for k in 0..4 {
+            let x0 = sl_rect.left() + 8.0 + k as f32 * 54.0;
+            let lbl = TacticalSliders::SHORT_LABELS_ZH[k];
+            let v = sl.get(k);
+            p.text(
+                pos2(x0, sl_rect.center().y),
+                Align2::LEFT_CENTER,
+                lbl,
+                FontId::proportional(11.5),
+                Color32::from_rgb(200, 224, 245),
+            );
+            let bar_bg = Rect::from_min_size(pos2(x0 + 15.0, sl_rect.center().y - 3.5), vec2(32.0, 7.0));
+            p.rect_filled(bar_bg, CornerRadius::same(2), Color32::from_rgba_unmultiplied(255, 255, 255, 34));
+            let bar_col = if (v - 0.5).abs() < 0.05 {
+                Color32::from_rgb(140, 200, 240)
+            } else if v > 0.5 {
+                Color32::from_rgb(255, 198, 72)
+            } else {
+                Color32::from_rgb(96, 224, 170)
+            };
+            p.rect_filled(
+                Rect::from_min_size(bar_bg.min, vec2((bar_bg.width() * v).max(2.0), bar_bg.height())),
+                CornerRadius::same(2),
+                bar_col,
+            );
+        }
+
+        if let Some(badge) = ai_badge {
+            let fg = Color32::from_rgb(125, 240, 175);
+            let font = FontId::proportional(12.5);
+            let g = p.layout_no_wrap(badge.to_string(), font.clone(), fg);
+            let bw = (g.size().x + 22.0).clamp(150.0, 560.0);
+            let ai_rect = Rect::from_min_size(pos2(sb.left(), sl_rect.bottom() + 5.0), vec2(bw, 22.0));
+            p.rect_filled(ai_rect, CornerRadius::same(5), Color32::from_rgba_unmultiplied(10, 28, 22, 185));
+            p.text(ai_rect.center(), Align2::CENTER_CENTER, badge, font, fg);
+        }
     }
 
     // 点球大战圆点计分板
@@ -647,8 +808,48 @@ pub fn draw_match_hud(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, vp: Mat4, s
         if pl.id == sim.active_home {
             p.circle_stroke(pt, 5.5, Stroke::new(1.5, Color32::from_rgb(255, 224, 64)));
         }
+        if pl.team == 0 && sim.cmd_state.micro[pl.id].kind != MicroCommandKind::None {
+            let cmd = sim.cmd_state.micro[pl.id];
+            let ccol = micro_cmd_color(cmd.kind);
+            let tpt = map_pt(cmd.target_world.x, cmd.target_world.z);
+            p.line_segment([pt, tpt], Stroke::new(1.0, Color32::from_rgba_unmultiplied(ccol.r(), ccol.g(), ccol.b(), 150)));
+            p.circle_stroke(pt, 5.2, Stroke::new(1.5, ccol));
+            p.circle_stroke(tpt, 2.8, Stroke::new(1.1, ccol));
+        }
     }
     p.circle_filled(map_pt(sim.ball.pos.x, sim.ball.pos.z), 3.4, Color32::WHITE);
+
+    // 3.5) M4.2: 右下角当前激活指令倒计时胶囊（丢球自动清零时立即消失）
+    if !sim.title_demo && !sim.cfg.practice_mode {
+        let mut active_cmds = Vec::new();
+        for s in 1..11 {
+            let c = sim.cmd_state.micro[s];
+            if c.kind != MicroCommandKind::None && sim.players[s].is_available() {
+                active_cmds.push((s, c));
+            }
+        }
+        for (row, (s, c)) in active_cmds.iter().take(3).enumerate() {
+            let col = micro_cmd_color(c.kind);
+            let y = full.bottom() - 48.0 - row as f32 * 30.0;
+            let toast = Rect::from_min_size(pos2(full.right() - 234.0, y), vec2(212.0, 24.0));
+            p.rect_filled(toast, CornerRadius::same(6), Color32::from_rgba_unmultiplied(10, 18, 34, 212));
+            p.rect_stroke(toast, CornerRadius::same(6), Stroke::new(1.1, col), StrokeKind::Inside);
+            p.text(
+                pos2(toast.left() + 10.0, toast.center().y),
+                Align2::LEFT_CENTER,
+                format!("#{} {} · {:.1}s", sim.players[*s].number, c.kind.label_zh(), c.remaining_secs.max(0.0)),
+                FontId::proportional(12.5),
+                col,
+            );
+            let dec_bg = Rect::from_min_size(pos2(toast.right() - 52.0, toast.center().y - 3.0), vec2(44.0, 6.0));
+            p.rect_filled(dec_bg, CornerRadius::same(2), Color32::from_rgba_unmultiplied(255, 255, 255, 36));
+            p.rect_filled(
+                Rect::from_min_size(dec_bg.min, vec2((dec_bg.width() * c.decay()).max(1.0), dec_bg.height())),
+                CornerRadius::same(2),
+                col,
+            );
+        }
+    }
 
     // 4) 左下角当前球员信息卡（号/名/状态箭头/体力条/蓄力槽）
     if !sim.cfg.ai_home {
@@ -723,12 +924,28 @@ pub fn draw_match_hud(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, vp: Mat4, s
         }
     }
 
-    // 4.5) 自动比赛徽标（CPU vs CPU）
+    // 4.5) 自动比赛徽标（CPU vs CPU + 倍速 + 手柄按键提示）
     if sim.cfg.auto_play {
+        let (fg, stroke_col) = if auto_speed >= 16 {
+            (
+                Color32::from_rgb(255, 184, 76),
+                Color32::from_rgba_unmultiplied(255, 166, 56, 210),
+            )
+        } else if auto_speed >= 4 {
+            (
+                Color32::from_rgb(255, 224, 108),
+                Color32::from_rgba_unmultiplied(255, 212, 84, 190),
+            )
+        } else {
+            (
+                Color32::from_rgb(190, 240, 255),
+                Color32::from_rgba_unmultiplied(120, 220, 255, 160),
+            )
+        };
         let g = p.layout_no_wrap(
-            "CPU vs CPU · 自动比赛".to_string(),
+            format!("CPU vs CPU · 自动比赛 · {auto_speed}×  [L1/R1 调速]"),
             FontId::proportional(14.0),
-            Color32::from_rgb(190, 240, 255),
+            fg,
         );
         let gs = g.size();
         let badge = Rect::from_center_size(pos2(full.center().x, full.top() + 30.0), vec2(gs.x + 28.0, 28.0));
@@ -736,7 +953,7 @@ pub fn draw_match_hud(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, vp: Mat4, s
         p.rect_stroke(
             badge,
             CornerRadius::same(8),
-            Stroke::new(1.2, Color32::from_rgba_unmultiplied(120, 220, 255, 160)),
+            Stroke::new(1.2, stroke_col),
             StrokeKind::Inside,
         );
         p.galley(pos2(badge.center().x - gs.x * 0.5, badge.center().y - gs.y * 0.5), g, Color32::WHITE);
@@ -764,12 +981,13 @@ pub fn draw_pause_overlay(ui: &mut egui::Ui, full: Rect, cursor: usize, sim: &Ma
     let p = ui.painter();
     p.rect_filled(full, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 8, 18, 195));
     let is_practice = sim.cfg.practice_mode;
-    let card_h = if is_practice { 370.0 } else { 444.0 };
-    let card = Rect::from_center_size(full.center(), vec2(460.0, card_h));
+    let card_h = if is_practice { 370.0 } else { 604.0 };
+    let card = Rect::from_center_size(full.center(), vec2(476.0, card_h));
     p.rect_filled(card, CornerRadius::same(16), Color32::from_rgba_unmultiplied(12, 20, 40, 238));
     p.rect_stroke(card, CornerRadius::same(16), Stroke::new(2.0, Color32::from_rgb(255, 220, 74)), StrokeKind::Inside);
-    p.text(pos2(card.center().x, card.top() + 42.0), Align2::CENTER_CENTER, if is_practice { "训练菜单 TRAINING" } else { "暂停 PAUSE" }, FontId::proportional(30.0), Color32::from_rgb(255, 220, 74));
+    p.text(pos2(card.center().x, card.top() + 38.0), Align2::CENTER_CENTER, if is_practice { "训练菜单 TRAINING" } else { "暂停 PAUSE" }, FontId::proportional(30.0), Color32::from_rgb(255, 220, 74));
 
+    let sl = sim.cmd_state.sliders[0].clamped();
     let items: Vec<String> = if is_practice {
         vec![
             "继续练习  RESUME".to_string(),
@@ -785,17 +1003,22 @@ pub fn draw_pause_overlay(ui: &mut egui::Ui, full: Rect, cursor: usize, sim: &Ma
             format!("传球模式: {}", sim.cfg.pass_mode.label_zh()),
             format!("切换阵型: {}", sim.cfg.home_formation.label()),
             format!("战术心态: {}", sim.home_mentality.label_zh()),
+            format!("防线高度: ◀ {}% ▶", (sl.def_line * 100.0).round() as i32),
+            format!("压迫强度: ◀ {}% ▶", (sl.press_intensity * 100.0).round() as i32),
+            format!("进攻宽度: ◀ {}% ▶", (sl.attack_width * 100.0).round() as i32),
+            format!("传球冒险: ◀ {}% ▶", (sl.pass_risk * 100.0).round() as i32),
             format!("视角模式: {}", sim.camera.mode.label_zh()),
             "技术统计  STATS".to_string(),
             "重新开始  RESTART".to_string(),
             "返回主菜单  QUIT".to_string(),
         ]
     };
+    let row_step = if is_practice { 44.0 } else { 42.0 };
     for (i, label) in items.iter().enumerate() {
-        let r = Rect::from_center_size(pos2(card.center().x, card.top() + 98.0 + i as f32 * 44.0), vec2(360.0, 36.0));
+        let r = Rect::from_center_size(pos2(card.center().x, card.top() + 86.0 + i as f32 * row_step), vec2(376.0, 35.0));
         let sel = i == cursor;
         p.rect_filled(r, CornerRadius::same(8), if sel { Color32::from_rgba_unmultiplied(28, 96, 205, 238) } else { Color32::from_rgba_unmultiplied(20, 30, 54, 175) });
-        p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(19.0), if sel { Color32::from_rgb(255, 240, 140) } else { Color32::WHITE });
+        p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(18.0), if sel { Color32::from_rgb(255, 240, 140) } else { Color32::WHITE });
     }
 }
 
@@ -836,7 +1059,7 @@ pub fn draw_match_stats(ui: &mut egui::Ui, full: Rect, sim: &MatchSim, title: &s
     draw_bottom_pill(ui, full, hint);
 }
 
-fn draw_bottom_pill(ui: &mut egui::Ui, full: Rect, text: &str) {
+pub(crate) fn draw_bottom_pill(ui: &mut egui::Ui, full: Rect, text: &str) {
     let p = ui.painter();
     let galley = p.layout_no_wrap(text.to_string(), FontId::proportional(17.0), Color32::from_rgb(235, 244, 255));
     let sz = galley.size();

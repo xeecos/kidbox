@@ -32,7 +32,7 @@ if str(TRAINING_ROOT) not in sys.path:
     sys.path.insert(0, str(TRAINING_ROOT))
 
 from algo.mappo import _idle_actions
-from models.baseline_actor_critic import SharedActorCritic
+from models import load_actor_critic_checkpoint
 
 ACTION_NAMES = [
     "Move/Dribble",
@@ -56,6 +56,7 @@ STAT_IDX = {name: i for i, name in enumerate(STAT_NAMES)}
 def run_eval(args: argparse.Namespace) -> dict[str, object]:
     if args.scripted:
         model = None
+        is_recurrent = False
         meta = {"update": 0}
         ext_home = False
         ext_away = False
@@ -63,11 +64,17 @@ def run_eval(args: argparse.Namespace) -> dict[str, object]:
         device = torch.device(
             args.device if (args.device == "cpu" or torch.cuda.is_available()) else "cpu"
         )
-        model, meta = SharedActorCritic.load_checkpoint(args.ckpt, device)
+        model, meta = load_actor_critic_checkpoint(args.ckpt, device)
+        is_recurrent = bool(getattr(model, "is_recurrent", False))
         model.eval()
         ext_home = True
         ext_away = not args.vs_scripted
     n = args.episodes
+    actor_h = (
+        np.zeros((n, 22, int(model.actor_hidden_dim)), dtype=np.float32)
+        if (model is not None and is_recurrent)
+        else None
+    )
     env = fg.VecMatchEnv(
         num_envs=n,
         seed=args.seed,
@@ -255,9 +262,16 @@ def run_eval(args: argparse.Namespace) -> dict[str, object]:
                 ent_t = torch.from_numpy(obs["entities"][ns, ps]).to(device)
                 em_t = torch.from_numpy(obs["entity_mask"][ns, ps]).to(device)
                 am_t = torch.from_numpy(obs["action_mask"][ns, ps]).to(device)
-                act_t, _ = model.actor.sample_and_logprob(
-                    ego_t, ent_t, em_t, am_t, deterministic=True
-                )
+                if is_recurrent and actor_h is not None:
+                    h_in = torch.from_numpy(actor_h[ns, ps]).to(device)
+                    act_t, _, h_out = model.actor.sample_and_logprob(
+                        ego_t, ent_t, em_t, am_t, h=h_in, deterministic=True
+                    )
+                    actor_h[ns, ps] = h_out.cpu().numpy()
+                else:
+                    act_t, _ = model.actor.sample_and_logprob(
+                        ego_t, ent_t, em_t, am_t, deterministic=True
+                    )
                 act_np = act_t.cpu().numpy()
                 acts[ns, ps] = act_np
                 home_mask = (ps < 11) & (~finished[ns])
@@ -295,6 +309,10 @@ def run_eval(args: argparse.Namespace) -> dict[str, object]:
                         ep_passes_forward[e] += 1
 
             newly_done = (out["dones"] == 1) & (~finished)
+            if actor_h is not None:
+                d_all = out["dones"] == 1
+                if d_all.any():
+                    actor_h[d_all] = 0.0
             if rec_path is not None and newly_done[0] and not saved_rec:
                 rec_score = (int(out["scores"][0][0]), int(out["scores"][0][1]))
                 env.save_recording(0, str(rec_path))

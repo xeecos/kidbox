@@ -1,4 +1,4 @@
-//! WE2002 经典 16 支国家队/明星队数据库、球衣配色防撞色逻辑、状态箭头与 6 大阵型定义。
+//! WE2002 经典 16 支国家队/明星队数据库、五大联赛 96 家俱乐部扩展、球衣配色防撞色逻辑、状态箭头与 6 大阵型定义。
 
 use crate::math::Rng;
 
@@ -314,6 +314,18 @@ const fn p(
         stamina,
         skin,
         hair,
+    }
+}
+
+/// 解析全局球队编号：`0..CLUB_TEAM_BASE` 为 `TEAMS` 中的国家队/明星队，
+/// `CLUB_TEAM_BASE..` 为 `league_data::CLUB_TEAMS` 中的五大联赛俱乐部（越界按俱乐部数回绕）。
+#[inline]
+pub fn team_def(idx: usize) -> &'static TeamDef {
+    let base = crate::league_data::CLUB_TEAM_BASE;
+    if idx < base {
+        &TEAMS[idx.min(TEAMS.len() - 1)]
+    } else {
+        &crate::league_data::CLUB_TEAMS[(idx - base) % crate::league_data::CLUB_TEAMS.len()]
     }
 }
 

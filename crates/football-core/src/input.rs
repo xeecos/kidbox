@@ -1,5 +1,6 @@
 //! 纯逻辑帧输入契约（按键状态与动作结构，无 GUI/手柄驱动依赖）。
 
+use crate::command::MicroCommandKind;
 use crate::math::Vec2;
 
 #[allow(dead_code)]
@@ -36,6 +37,10 @@ pub struct FrameInput {
     /// 菜单防抖方向 (-1/0/+1, -1/0/+1)
     pub menu_dir: (i8, i8),
     pub gamepads: usize,
+    /// M4.2: 玩家本帧触发的局部微操指令（上升沿单次触发）
+    pub micro_cmd: Option<MicroCommandKind>,
+    /// M4.2: 玩家本帧调整全局战术滑块的增量（`[def_line, press_intensity, attack_width, pass_risk]`）
+    pub slider_delta: [i8; 4],
 }
 
 impl FrameInput {
@@ -58,5 +63,7 @@ impl FrameInput {
             || self.exit
             || self.toggle_stats
             || self.toggle_record
+            || self.micro_cmd.is_some()
+            || self.slider_delta != [0; 4]
     }
 }

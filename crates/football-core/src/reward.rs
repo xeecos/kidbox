@@ -12,7 +12,7 @@
 //! - 进球/失球终局项永不衰减；`shaping_scale` 随训练步数退火至 0。
 
 use crate::math::Vec3;
-use crate::sim::{MatchSim, PITCH_HALF_X, PITCH_HALF_Z};
+use crate::sim::{MatchSim, PlayerAction, PITCH_HALF_X, PITCH_HALF_Z};
 use crate::teams::PlayerRole;
 
 /// 持球溢价：同一位置持球的价值高于松球/对方持球，防止「把球踢远丢权」刷推进分。
@@ -62,7 +62,7 @@ pub fn xt_at(u: f32, v: f32) -> f32 {
 pub struct RewardConfig {
     pub gamma: f32,
     pub shaping_scale: f32,
-    /// 兼容字段（M2.x 配置/接口保留；个体无球塑形已改为按位置势能逐人结算）。
+    /// 团队精神系数 `τ ∈ [0, 1]`（M3.4 退火）：0=纯个体信用分配，1=完全团队平均共享（进球与球权 xT 始终全队共享）。
     pub team_spirit: f32,
     pub goal_reward: f32,
     pub pbrs_xt_weight: f32,
@@ -74,6 +74,10 @@ pub struct RewardConfig {
     pub pass_complete_weight: f32,
     /// 无球支援/防守位置势能权重（逐球员 PBRS）。
     pub support_potential_weight: f32,
+    /// M3.4: 48 格 xT 加权 Voronoi 空间控制势能权重（严格 PBRS，非负 `[0, 1]`）。
+    pub voronoi_weight: f32,
+    /// M3.4: 远离球（`> 3.2m` 且本队未控球）起铲的纯个体惩罚（绝不均摊给队友）。
+    pub reckless_slide_penalty: f32,
 }
 
 impl Default for RewardConfig {
@@ -89,8 +93,95 @@ impl Default for RewardConfig {
             // 仅象征性非负；推进价值全部由 xT 势能差结算，保证来回倒脚循环净收益 ≤ 0。
             pass_complete_weight: 0.02,
             support_potential_weight: 2.0,
+            voronoi_weight: 1.2,
+            reckless_slide_penalty: 0.04,
         }
     }
+}
+
+/// 零堆分配 48 格（8×6）速度前瞻 xT 加权 Voronoi 空间控制度。
+///
+/// 返回 `(team_control[2], player_control[22])`，全部归一化到 `[0, 1]`（严格非负、进攻方向翻折对称）。
+/// 仅统计可用外场球员（排除门将）。
+pub fn voronoi_pitch_control(sim: &MatchSim) -> ([f32; 2], [f32; 22]) {
+    const NX: usize = 8;
+    const NZ: usize = 6;
+    const X_MIN: f32 = -46.0;
+    const X_MAX: f32 = 46.0;
+    const Z_MIN: f32 = -29.0;
+    const Z_MAX: f32 = 29.0;
+    const LEAD_SECS: f32 = 0.35;
+
+    let mut eff_x = [0.0f32; 22];
+    let mut eff_z = [0.0f32; 22];
+    let mut avail = [false; 22];
+    let mut any_avail = false;
+    for t in 0..2 {
+        for s in 1..11 {
+            let i = t * 11 + s;
+            let p = &sim.players[i];
+            if p.is_available() {
+                avail[i] = true;
+                eff_x[i] = (p.pos.x + p.vel.x * LEAD_SECS).clamp(-PITCH_HALF_X, PITCH_HALF_X);
+                eff_z[i] = (p.pos.z + p.vel.z * LEAD_SECS).clamp(-PITCH_HALF_Z, PITCH_HALF_Z);
+                any_avail = true;
+            }
+        }
+    }
+    if !any_avail {
+        return ([0.0; 2], [0.0; 22]);
+    }
+
+    let atk0 = sim.attack_dir(0);
+    let atk1 = sim.attack_dir(1);
+    let mut team_owned = [0.0f32; 2];
+    let mut team_total = [0.0f32; 2];
+    let mut player_owned = [0.0f32; 22];
+
+    for ix in 0..NX {
+        let gx = X_MIN + (X_MAX - X_MIN) * (ix as f32 / (NX - 1) as f32);
+        for iz in 0..NZ {
+            let gz = Z_MIN + (Z_MAX - Z_MIN) * (iz as f32 / (NZ - 1) as f32);
+            let mut best_i = 22usize;
+            let mut best_d2 = f32::MAX;
+            for i in 0..22 {
+                if !avail[i] {
+                    continue;
+                }
+                let dx = eff_x[i] - gx;
+                let dz = eff_z[i] - gz;
+                let d2 = dx * dx + dz * dz;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_i = i;
+                }
+            }
+            let w0 = xt_at(gx * atk0, gz * atk0);
+            let w1 = xt_at(gx * atk1, gz * atk1);
+            team_total[0] += w0;
+            team_total[1] += w1;
+            if best_i < 22 {
+                let bt = best_i / 11;
+                let w_bt = if bt == 0 { w0 } else { w1 };
+                team_owned[bt] += w_bt;
+                player_owned[best_i] += w_bt;
+            }
+        }
+    }
+
+    let team_ctrl = [
+        team_owned[0] / team_total[0].max(1e-6),
+        team_owned[1] / team_total[1].max(1e-6),
+    ];
+    let mut player_ctrl = [0.0f32; 22];
+    for t in 0..2 {
+        let denom = team_total[t].max(1e-6);
+        for s in 1..11 {
+            let i = t * 11 + s;
+            player_ctrl[i] = player_owned[i] / denom;
+        }
+    }
+    (team_ctrl, player_ctrl)
 }
 
 /// 球队级「球权 + 推进」势能 `Φ_team(s)`。
@@ -125,16 +216,23 @@ fn point_to_segment_dist_xz(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     Vec3::new(p.x - proj.x, 0.0, p.z - proj.z).xz_len()
 }
 
-/// 无球球员位置势能 `Φ_support[i]`（门将/未激活为 0，范围约 `[-0.2, 0.16]`）：
+/// 无球球员位置势能 `Φ_support[i]`（门将/未激活为 0，融合动态 `TeamBlock` 角色锚点）：
 ///
-/// - 本方控球（非持球人）：前插（领先球位的归一化纵深） + 空当（离最近对手的距离） − 扎堆（贴近持球人）。
-/// - 对方控球：离球最近的一人获得「上抢」势能，其余人获得「球门侧保护」（离 ball→己方球门连线距离）。
-/// - 松球：离球最近的一人去争抢，其余保持原位（0）。
+/// - 本方控球（非持球人）：按角色动态平衡 `TeamBlock` 锚点贴合度（`a_pot`）、前插（`ahead`）、空当（`open`）与防扎堆（`crowd`）；
+///   - `Def` 偏重保持防线锚点与宽度；
+///   - `Mid` / `Wing` 兼顾阵型锚点与接应前插；
+///   - `Fwd` 偏重前插拉开空当并适度受限于锋线锚点。
+/// - 对方控球：离球最近的一人获得「上抢」势能，其余人按角色回归各自 `TeamBlock` 锚点并兼顾 ball→己方球门 保护。
+/// - 松球：离球最近的一人去争抢，其余人保持温和 `TeamBlock` 锚点贴合。
 pub fn player_support_potentials(sim: &MatchSim) -> [f32; 22] {
     let mut out = [0.0f32; 22];
     let owner = sim.ball.owner;
     let owner_team = owner.map(|o| o / 11);
     let ball = sim.ball.pos;
+    let anchors = [
+        crate::ai::compute_team_anchors(sim, 0),
+        crate::ai::compute_team_anchors(sim, 1),
+    ];
 
     for t in 0..2 {
         let opp = 1 - t;
@@ -148,6 +246,8 @@ pub fn player_support_potentials(sim: &MatchSim) -> [f32; 22] {
                         continue;
                     }
                     let p = &sim.players[i];
+                    let d_anchor = p.pos.dist_xz(anchors[t][s]);
+                    let a_pot = -(d_anchor.min(24.0) / 24.0);
                     let ahead = (((p.pos.x - ball.x) * atk) / 15.0).clamp(-0.5, 1.0);
                     let mut d_opp = 12.0f32;
                     for os in 1..11 {
@@ -162,11 +262,18 @@ pub fn player_support_potentials(sim: &MatchSim) -> [f32; 22] {
                     let open = d_opp.min(6.0) / 6.0;
                     let d_ball = p.pos.dist_xz(ball);
                     let crowd = (1.0 - d_ball / 6.0).max(0.0);
-                    out[i] = 0.10 * ahead + 0.05 * open - 0.12 * crowd;
+                    out[i] = match p.role {
+                        PlayerRole::Def => 0.14 * a_pot + 0.04 * open - 0.10 * crowd,
+                        PlayerRole::Mid | PlayerRole::Wing => {
+                            0.04 * a_pot + 0.03 * ahead + 0.05 * open - 0.12 * crowd
+                        }
+                        PlayerRole::Fwd => 0.02 * a_pot + 0.06 * ahead + 0.05 * open - 0.12 * crowd,
+                        PlayerRole::Gk => 0.0,
+                    };
                 }
             }
             Some(_) => {
-                // 对方控球：最近者上抢，其余站 ball→己方球门 连线一侧保护
+                // 对方控球：最近者上抢，其余按角色回归 TeamBlock 锚点并保持球门侧保护
                 let mut nearest: Option<usize> = None;
                 let mut nd = f32::MAX;
                 for s in 1..11 {
@@ -189,13 +296,21 @@ pub fn player_support_potentials(sim: &MatchSim) -> [f32; 22] {
                     if Some(i) == nearest {
                         out[i] = -0.12 * (nd.min(20.0) / 20.0);
                     } else {
-                        let d_line = point_to_segment_dist_xz(sim.players[i].pos, ball, own_goal);
-                        out[i] = -0.10 * (d_line.min(15.0) / 15.0);
+                        let p = &sim.players[i];
+                        let d_anchor = p.pos.dist_xz(anchors[t][s]);
+                        let a_pot = -(d_anchor.min(24.0) / 24.0);
+                        let d_line_norm = point_to_segment_dist_xz(p.pos, ball, own_goal).min(15.0) / 15.0;
+                        out[i] = match p.role {
+                            PlayerRole::Def => 0.13 * a_pot - 0.04 * d_line_norm,
+                            PlayerRole::Mid | PlayerRole::Wing => 0.09 * a_pot - 0.05 * d_line_norm,
+                            PlayerRole::Fwd => 0.06 * a_pot - 0.05 * d_line_norm,
+                            PlayerRole::Gk => 0.0,
+                        };
                     }
                 }
             }
             None => {
-                // 松球：只有离球最近的本方外场球员去争抢
+                // 松球：只有离球最近的本方外场球员去争抢，其余温和保持阵型锚点
                 let mut nearest: Option<usize> = None;
                 let mut nd = f32::MAX;
                 for s in 1..11 {
@@ -209,8 +324,17 @@ pub fn player_support_potentials(sim: &MatchSim) -> [f32; 22] {
                         nearest = Some(i);
                     }
                 }
-                if let Some(ni) = nearest {
-                    out[ni] = -0.10 * (nd.min(20.0) / 20.0);
+                for s in 1..11 {
+                    let i = t * 11 + s;
+                    if !sim.players[i].is_available() {
+                        continue;
+                    }
+                    if Some(i) == nearest {
+                        out[i] = -0.10 * (nd.min(20.0) / 20.0);
+                    } else {
+                        let d_anchor = sim.players[i].pos.dist_xz(anchors[t][s]);
+                        out[i] = -0.04 * (d_anchor.min(24.0) / 24.0);
+                    }
                 }
             }
         }
@@ -221,6 +345,7 @@ pub fn player_support_potentials(sim: &MatchSim) -> [f32; 22] {
 #[derive(Clone, Debug)]
 pub struct RewardSnapshot {
     pub score: [u32; 2],
+    pub owner_idx: Option<usize>,
     pub owner_team: Option<usize>,
     pub ball_pos: Vec3,
     pub attack_dir: [f32; 2],
@@ -230,12 +355,21 @@ pub struct RewardSnapshot {
     pub shots_on_target: [u32; 2],
     pub team_pot: [f32; 2],
     pub support_pot: [f32; 22],
+    pub voronoi_team: [f32; 2],
+    pub voronoi_player: [f32; 22],
+    pub was_sliding: [bool; 22],
 }
 
 impl RewardSnapshot {
     pub fn capture(sim: &MatchSim) -> Self {
+        let (voronoi_team, voronoi_player) = voronoi_pitch_control(sim);
+        let mut was_sliding = [false; 22];
+        for (i, slot) in was_sliding.iter_mut().enumerate() {
+            *slot = sim.players[i].action == PlayerAction::Sliding;
+        }
         Self {
             score: sim.score,
+            owner_idx: sim.ball.owner,
             owner_team: sim.ball.owner.map(|o| o / 11),
             ball_pos: sim.ball.pos,
             attack_dir: [sim.attack_dir(0), sim.attack_dir(1)],
@@ -251,11 +385,20 @@ impl RewardSnapshot {
             ],
             team_pot: [team_xt_potential(sim, 0), team_xt_potential(sim, 1)],
             support_pot: player_support_potentials(sim),
+            voronoi_team,
+            voronoi_player,
+            was_sliding,
         }
     }
 }
 
 /// 根据决策步前后快照计算 22 名球员的步奖励（在自动重置前调用）。
+///
+/// M3.4 信用分配：
+/// - 进球/失球与球队球权 `xT` PBRS 始终 100% 团队共享；
+/// - 事件（真实抢断/传成/高质量射门）、`TeamBlock` 支援 PBRS 与 Voronoi 空间控制 PBRS
+///   按 `tau = cfg.team_spirit` 在「个体归因」与「团队共享」间平滑退火；
+/// - 远离球的盲目滑铲（上升沿触发）仅惩罚当事球员，绝不均摊。
 pub fn compute_step_rewards(
     prev: &RewardSnapshot,
     sim: &MatchSim,
@@ -267,35 +410,89 @@ pub fn compute_step_rewards(
     ];
     let any_goal = goal_delta[0] > 0 || goal_delta[1] > 0;
     let scale = cfg.shaping_scale.clamp(0.0, 1.0);
-    let cur_owner_team = sim.ball.owner.map(|o| o / 11);
+    let tau = cfg.team_spirit.clamp(0.0, 1.0);
+    let cur_owner = sim.ball.owner;
+    let cur_owner_team = cur_owner.map(|o| o / 11);
     let shot_d = [
         sim.stats[0].shots.saturating_sub(prev.shots[0]),
         sim.stats[1].shots.saturating_sub(prev.shots[1]),
     ];
     let any_shot = shot_d[0] > 0 || shot_d[1] > 0;
 
-    let mut team_reward = [0.0f32; 2];
+    let mut is_outfield_avail = [false; 22];
+    let mut n_act = [0usize; 2];
+    for i in 0..22 {
+        let p = &sim.players[i];
+        if p.is_available() && p.role != PlayerRole::Gk {
+            is_outfield_avail[i] = true;
+            n_act[i / 11] += 1;
+        }
+    }
+
+    let mut shared_base = [0.0f32; 2];
+    let mut ind_event = [0.0f32; 22];
+    let credit_event = |team: usize,
+                        val: f32,
+                        actors: &[Option<usize>],
+                        shared: &mut [f32; 2],
+                        ind: &mut [f32; 22]| {
+        let mut valid_cnt = 0usize;
+        for &a in actors {
+            if let Some(idx) = a {
+                if idx < 22 && idx / 11 == team && is_outfield_avail[idx] {
+                    valid_cnt += 1;
+                }
+            }
+        }
+        if valid_cnt == 0 {
+            shared[team] += val;
+            return;
+        }
+        shared[team] += tau * val;
+        let share = (1.0 - tau) * val / valid_cnt as f32;
+        for &a in actors {
+            if let Some(idx) = a {
+                if idx < 22 && idx / 11 == team && is_outfield_avail[idx] {
+                    ind[idx] += share;
+                }
+            }
+        }
+    };
+
     for t in 0..2 {
         let opp = 1 - t;
         let goal_term = (goal_delta[t] as f32 - goal_delta[opp] as f32) * cfg.goal_reward;
-        let mut sh = 0.0f32;
+        shared_base[t] += goal_term;
 
         if scale > 0.0 && !any_goal {
-            // 1) 球权 + 推进势能差（射门步照常结算：远射放弃球权会被扣分，近距离射门由 xG 抵消后仍为正）
+            // 1) 球权 + 推进势能差（始终全队共享；射门步照常结算）
             let cur_pot = team_xt_potential(sim, t);
-            sh += cfg.pbrs_xt_weight * (cfg.gamma * cur_pot - prev.team_pot[t]);
+            shared_base[t] += scale * cfg.pbrs_xt_weight * (cfg.gamma * cur_pot - prev.team_pot[t]);
 
-            // 2) 事件奖励。注意：不再直接使用 `stats.tackles`（滑铲起脚即 +1，
-            //    与真实抢断无关，会被原地滑铲刷分）；真实抢断只通过下面的球权转换结算。
+            // 2) 真实抢断（不读 stats.tackles）
             if cur_owner_team == Some(t) && prev.owner_team == Some(opp) {
-                sh += cfg.possession_gain_weight;
+                credit_event(
+                    t,
+                    scale * cfg.possession_gain_weight,
+                    &[cur_owner],
+                    &mut shared_base,
+                    &mut ind_event,
+                );
             }
+            // 3) 传球完成
             let comp_d = sim.stats[t]
                 .passes_completed
                 .saturating_sub(prev.passes_completed[t]);
             if comp_d > 0 {
-                sh += comp_d as f32 * cfg.pass_complete_weight;
+                credit_event(
+                    t,
+                    scale * comp_d as f32 * cfg.pass_complete_weight,
+                    &[prev.owner_idx, cur_owner],
+                    &mut shared_base,
+                    &mut ind_event,
+                );
             }
+            // 4) xG 质量加权射门
             if shot_d[t] > 0 {
                 let goal_x = if sim.attack_dir(t) > 0.0 {
                     PITCH_HALF_X
@@ -306,31 +503,76 @@ pub fn compute_step_rewards(
                 let dz = prev.ball_pos.z;
                 let dist = (dx * dx + dz * dz).sqrt();
                 let xg = (-(dist - 8.0) / 7.0).exp().clamp(0.0, 1.0);
-                sh += shot_d[t] as f32 * cfg.shot_xg_weight * xg;
+                let shooter = prev.owner_idx.or(sim.ball.last_touch_player);
+                credit_event(
+                    t,
+                    scale * shot_d[t] as f32 * cfg.shot_xg_weight * xg,
+                    &[shooter],
+                    &mut shared_base,
+                    &mut ind_event,
+                );
             }
         }
-        team_reward[t] = goal_term + scale * sh;
     }
 
-    let skip_support = any_goal || any_shot;
-    let cur_support = if scale > 0.0 && !skip_support {
+    let skip_spatial = any_goal || any_shot;
+    let cur_support = if scale > 0.0 && !skip_spatial {
         player_support_potentials(sim)
     } else {
         [0.0f32; 22]
     };
+    let (cur_vor_t, cur_vor_p) = if scale > 0.0 && !skip_spatial && cfg.voronoi_weight > 0.0 {
+        voronoi_pitch_control(sim)
+    } else {
+        ([0.0; 2], [0.0; 22])
+    };
+
+    let mut sup_ind = [0.0f32; 22];
+    let mut sup_team_mean = [0.0f32; 2];
+    if scale > 0.0 && !skip_spatial {
+        for t in 0..2 {
+            let mut sum = 0.0f32;
+            for s in 1..11 {
+                let i = t * 11 + s;
+                if is_outfield_avail[i] {
+                    let d = cfg.support_potential_weight * (cfg.gamma * cur_support[i] - prev.support_pot[i]);
+                    sup_ind[i] = d;
+                    sum += d;
+                }
+            }
+            if n_act[t] > 0 {
+                sup_team_mean[t] = sum / n_act[t] as f32;
+            }
+        }
+    }
 
     let mut rewards = [0.0f32; 22];
     for i in 0..22 {
-        let p = &sim.players[i];
-        if !p.is_available() || p.role == PlayerRole::Gk {
+        if !is_outfield_avail[i] {
             continue;
         }
         let t = i / 11;
-        let mut r = team_reward[t];
-        if scale > 0.0 && !skip_support {
-            r += scale
-                * cfg.support_potential_weight
-                * (cfg.gamma * cur_support[i] - prev.support_pot[i]);
+        let mut r = shared_base[t] + ind_event[i];
+        if scale > 0.0 && !skip_spatial {
+            r += scale * ((1.0 - tau) * sup_ind[i] + tau * sup_team_mean[t]);
+            if cfg.voronoi_weight > 0.0 {
+                let v_ind = cfg.voronoi_weight
+                    * (cfg.gamma * cur_vor_p[i] - prev.voronoi_player[i])
+                    * (n_act[t].max(1) as f32);
+                let v_team = cfg.voronoi_weight * (cfg.gamma * cur_vor_t[t] - prev.voronoi_team[t]);
+                r += scale * ((1.0 - tau) * v_ind + tau * v_team);
+            }
+        }
+        // 纯个体反盲铲惩罚（上升沿触发、远离球、且本队未控球时才罚）
+        if scale > 0.0
+            && !any_goal
+            && cfg.reckless_slide_penalty > 0.0
+            && sim.players[i].action == PlayerAction::Sliding
+            && !prev.was_sliding[i]
+            && cur_owner_team != Some(t)
+            && sim.players[i].pos.dist_xz(sim.ball.pos) > 3.2
+        {
+            r -= scale * cfg.reckless_slide_penalty;
         }
         rewards[i] = r;
     }
@@ -554,5 +796,195 @@ mod tests {
         sim.players[10].pos = Vec3::new(12.0, 0.0, 0.0);
         let pot_far = player_support_potentials(&sim)[10];
         assert!(pot[10] > pot_far, "closer presser potential should be higher");
+    }
+
+    #[test]
+    fn defender_support_potential_prefers_teamblock_anchor_over_blind_forward_sprint() {
+        let mut cfg = MatchConfig::default();
+        cfg.fast_headless = true;
+        let mut sim = MatchSim::new_chacha(cfg, 11, 0);
+        sim.home_attack_dir = 1.0;
+        sim.ball.owner = Some(10);
+        sim.players[10].pos = Vec3::new(10.0, 0.0, 0.0);
+        sim.ball.pos = Vec3::new(10.5, 0.22, 0.0);
+        // 客队远离避免干扰 open 项
+        for s in 0..11 {
+            sim.players[11 + s].pos = Vec3::new(-40.0, 0.0, 28.0);
+        }
+        // 中卫（slot 2）保持在 TeamBlock 防线锚点 vs 盲目冲到前场
+        sim.players[2].role = PlayerRole::Def;
+        let anch = crate::ai::compute_team_anchors(&sim, 0)[2];
+        sim.players[2].pos = anch;
+        let at_anchor = player_support_potentials(&sim)[2];
+
+        sim.players[2].pos = Vec3::new(32.0, 0.0, anch.z);
+        let blind_sprint = player_support_potentials(&sim)[2];
+        assert!(
+            at_anchor > blind_sprint + 0.08,
+            "defender should prefer TeamBlock anchor ({at_anchor}) over blind forward sprint ({blind_sprint})"
+        );
+
+        // 对照：前锋（slot 9）在本方持球时仍偏爱前插空当
+        sim.players[9].role = PlayerRole::Fwd;
+        sim.players[9].pos = Vec3::new(28.0, 0.0, 10.0);
+        let fwd_ahead = player_support_potentials(&sim)[9];
+        sim.players[9].pos = Vec3::new(5.0, 0.0, 10.0);
+        let fwd_back = player_support_potentials(&sim)[9];
+        assert!(
+            fwd_ahead > fwd_back + 0.04,
+            "forward should still prefer ahead run ({fwd_ahead}) over sitting back ({fwd_back})"
+        );
+    }
+
+    #[test]
+    fn swapping_fwd_to_def_shifts_potential_toward_backline_anchor() {
+        let mut cfg = MatchConfig::default();
+        cfg.fast_headless = true;
+        let mut sim = MatchSim::new_chacha(cfg, 12, 0);
+        sim.home_attack_dir = 1.0;
+        sim.ball.owner = Some(15);
+        sim.players[15].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.ball.pos = Vec3::new(0.5, 0.22, 0.0);
+        // 保证 slot 10 不是最近逼抢者
+        sim.players[6].pos = Vec3::new(1.5, 0.0, 0.0);
+        // 切换 slot 10 为中卫并赋予后防线锚点
+        sim.players[10].role = PlayerRole::Def;
+        sim.players[10].home_anchor = (-0.66, -0.22);
+        let back_anch = crate::ai::compute_team_anchors(&sim, 0)[10];
+
+        // 仍停留在前锋高位 vs 回撤到新后防锚点
+        sim.players[10].pos = Vec3::new(30.0, 0.0, 5.0);
+        let staying_high = player_support_potentials(&sim)[10];
+        sim.players[10].pos = back_anch;
+        let dropped_back = player_support_potentials(&sim)[10];
+        assert!(
+            dropped_back > staying_high + 0.08,
+            "swapped Fwd->Def must gain potential by dropping back ({dropped_back}) vs staying high ({staying_high})"
+        );
+    }
+
+    #[test]
+    fn voronoi_pitch_control_rewards_spreading_into_dangerous_space_and_is_symmetric() {
+        let mut cfg = MatchConfig::default();
+        cfg.fast_headless = true;
+        let mut sim = MatchSim::new_chacha(cfg, 21, 0);
+        sim.home_attack_dir = 1.0;
+        for s in 1..11 {
+            sim.players[s].pos = Vec3::new(-20.0, 0.0, -25.0 + s as f32 * 5.0);
+            sim.players[s].vel = Vec3::ZERO;
+            sim.players[11 + s].pos = Vec3::new(20.0, 0.0, -25.0 + s as f32 * 5.0);
+            sim.players[11 + s].vel = Vec3::ZERO;
+        }
+        // 对照：全部挤在一起 vs 拉开进入危险前场空当
+        sim.players[9].pos = Vec3::new(-20.0, 0.0, 15.0);
+        let (vt_clumped, vp_clumped) = voronoi_pitch_control(&sim);
+        assert!(vt_clumped[0] >= 0.0 && vt_clumped[0] <= 1.0);
+
+        sim.players[9].pos = Vec3::new(36.0, 0.0, 0.0);
+        let (vt_spread, vp_spread) = voronoi_pitch_control(&sim);
+        assert!(
+            vt_spread[0] > vt_clumped[0] + 0.05,
+            "spreading into attacking channel should boost Voronoi xT control: spread={} clumped={}",
+            vt_spread[0],
+            vt_clumped[0]
+        );
+        assert!(vp_spread[9] > vp_clumped[9] + 0.05);
+
+        // 进攻方向翻折对称性：镜像全部球员与 attack_dir 后控制率一致
+        sim.home_attack_dir = -1.0;
+        for i in 0..22 {
+            sim.players[i].pos.x = -sim.players[i].pos.x;
+            sim.players[i].pos.z = -sim.players[i].pos.z;
+        }
+        let (vt_flip, _) = voronoi_pitch_control(&sim);
+        assert!(
+            (vt_flip[0] - vt_spread[0]).abs() < 1e-5 && (vt_flip[1] - vt_spread[1]).abs() < 1e-5,
+            "Voronoi pitch control must be symmetric under attack_dir flip: {vt_flip:?} vs {vt_spread:?}"
+        );
+    }
+
+    #[test]
+    fn team_spirit_blends_individual_and_team_shaping_smoothly() {
+        let mut cfg = MatchConfig::default();
+        cfg.fast_headless = true;
+        let mut sim = MatchSim::new_chacha(cfg, 22, 0);
+        sim.home_attack_dir = 1.0;
+        sim.ball.owner = Some(15);
+        sim.players[15].pos = Vec3::new(10.0, 0.0, 0.0);
+        sim.ball.pos = Vec3::new(10.0, 0.22, 0.0);
+        let prev = RewardSnapshot::capture(&sim);
+
+        // 主队 10 号完成真实抢断
+        sim.ball.owner = Some(10);
+        sim.players[10].pos = Vec3::new(10.0, 0.0, 0.0);
+        let r_ind = compute_step_rewards(
+            &prev,
+            &sim,
+            &RewardConfig {
+                team_spirit: 0.0,
+                ..RewardConfig::default()
+            },
+        );
+        let r_team = compute_step_rewards(
+            &prev,
+            &sim,
+            &RewardConfig {
+                team_spirit: 1.0,
+                ..RewardConfig::default()
+            },
+        );
+        assert!(
+            r_ind[10] > r_ind[1] + 0.08,
+            "at tau=0.0 tackler ({}) must earn more than idle teammate ({})",
+            r_ind[10],
+            r_ind[1]
+        );
+        assert!(
+            (r_team[10] - r_team[1]).abs() < 1e-5,
+            "at tau=1.0 all home outfielders must share identical team reward: {} vs {}",
+            r_team[10],
+            r_team[1]
+        );
+    }
+
+    #[test]
+    fn reckless_far_slide_incurs_individual_penalty_while_close_tackle_does_not() {
+        let mut cfg = MatchConfig::default();
+        cfg.fast_headless = true;
+        let mut sim = MatchSim::new_chacha(cfg, 23, 0);
+        sim.home_attack_dir = 1.0;
+        sim.ball.owner = Some(15);
+        sim.ball.pos = Vec3::new(0.0, 0.22, 0.0);
+        sim.players[15].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[5].pos = Vec3::new(-12.0, 0.0, 0.0); // 距球 12m
+        sim.players[6].pos = Vec3::new(1.5, 0.0, 0.0); // 距球 1.5m
+        sim.players[5].action = PlayerAction::Normal;
+        sim.players[6].action = PlayerAction::Normal;
+        let prev = RewardSnapshot::capture(&sim);
+
+        let rcfg = RewardConfig {
+            team_spirit: 1.0,
+            reckless_slide_penalty: 0.04,
+            ..RewardConfig::default()
+        };
+        let r_base = compute_step_rewards(&prev, &sim, &rcfg);
+
+        sim.players[5].action = PlayerAction::Sliding;
+        sim.players[6].action = PlayerAction::Sliding;
+        let r_slide = compute_step_rewards(&prev, &sim, &rcfg);
+        // 远离球起铲仅罚本人（-0.04），不影响队友
+        assert!(
+            ((r_slide[5] - r_base[5]) - (-0.04)).abs() < 1e-5,
+            "far slide should penalize player 5 by -0.04: delta={}",
+            r_slide[5] - r_base[5]
+        );
+        // 近球合理滑铲零惩罚
+        assert!(
+            (r_slide[6] - r_base[6]).abs() < 1e-5,
+            "close tackle should incur no reckless penalty: delta={}",
+            r_slide[6] - r_base[6]
+        );
+        // 其他队友完全不受影响
+        assert!((r_slide[1] - r_base[1]).abs() < 1e-5);
     }
 }

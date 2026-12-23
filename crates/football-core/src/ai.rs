@@ -2,6 +2,7 @@
 //! 无球进攻跑位（接应三角/反越位斜插/禁区包抄）、效用函数持球决策与多方向避障盘带，
 //! 同时保留守门员 100% 自主扑救/抱球/出击逻辑。
 
+use crate::command::{MicroCommandKind, PlayerCommand};
 use crate::math::{lerp, Vec2, Vec3};
 use crate::physics::{self, BallTuning};
 use crate::sim::{
@@ -37,6 +38,8 @@ struct TeamBlock {
     max_ax: f32,
     has_team_ball: bool,
     opp_offside_u: f32,
+    width_mult: f32,
+    flank_shift_z: f32,
 }
 
 impl TeamBlock {
@@ -45,7 +48,7 @@ impl TeamBlock {
             .clamp(0.0, 1.0);
         let mut u = self.def_line_u + depth_t * self.block_len;
         // 防守阵型稍宽、向球侧横移收敛更克制，避免中场无球时全队被吸成一团
-        let mut width_scale = if self.has_team_ball { 0.96 } else { 0.90 };
+        let mut width_scale = (if self.has_team_ball { 0.96 } else { 0.90 }) * self.width_mult;
 
         // 边后卫攻守切换：进攻同侧套上助攻，防守弱侧内收保护后点
         if role == PlayerRole::Def && home_anchor.1.abs() > 0.45 {
@@ -62,7 +65,9 @@ impl TeamBlock {
         }
         let tx = (u * self.atk).clamp(-PITCH_HALF_X + 4.5, PITCH_HALF_X - 4.5);
         let ball_follow = if self.has_team_ball { 0.22 } else { 0.18 };
-        let tz = (home_anchor.1 * self.atk * PITCH_HALF_Z * width_scale + bp.z * ball_follow)
+        let tz = (home_anchor.1 * self.atk * PITCH_HALF_Z * width_scale
+            + bp.z * ball_follow
+            + self.flank_shift_z)
             .clamp(-PITCH_HALF_Z + 2.5, PITCH_HALF_Z - 2.5);
         Vec3::new(tx, 0.0, tz)
     }
@@ -169,8 +174,30 @@ fn build_team_block(sim: &MatchSim, team: usize, has_team_ball: bool) -> TeamBlo
         }
     }
 
-    let def_line_u = compute_defensive_line_u(ball_u, has_team_ball, ment, deepest_opp_u);
-    let block_len = if has_team_ball { 44.0 } else { 31.0 };
+    let sl = sim.cmd_state.sliders[team].clamped();
+    let ment_eff = if sl.is_neutral() {
+        ment
+    } else {
+        ment + (sl.def_line - 0.5) * 0.28
+    };
+    let width_mult = if sl.is_neutral() {
+        1.0
+    } else {
+        (1.0 + (sl.attack_width - 0.5) * 0.55).clamp(0.70, 1.30)
+    };
+    let ap = sim.adapt_params[team].clamped();
+    let mut def_line_u = compute_defensive_line_u(ball_u, has_team_ball, ment_eff, deepest_opp_u);
+    let mut block_len = if has_team_ball { 44.0 } else { 31.0 };
+    let mut width_mult_eff = width_mult;
+    let mut flank_shift_z = 0.0f32;
+    if !ap.is_neutral() {
+        def_line_u = (def_line_u + ap.def_line_offset_m).clamp(-44.0, 12.0);
+        if !has_team_ball {
+            block_len = (block_len + ap.compactness_offset_m).clamp(20.0, 42.0);
+            flank_shift_z = ap.flank_shift_z;
+        }
+        width_mult_eff = (width_mult_eff + ap.width_bias).clamp(0.65, 1.35);
+    }
     let opp_offside_u = compute_offside_line_u(sim, team);
 
     TeamBlock {
@@ -181,6 +208,8 @@ fn build_team_block(sim: &MatchSim, team: usize, has_team_ball: bool) -> TeamBlo
         max_ax,
         has_team_ball,
         opp_offside_u,
+        width_mult: width_mult_eff,
+        flank_shift_z,
     }
 }
 
@@ -325,6 +354,8 @@ fn assign_def_roles(
         roles[s] = DefRole::Cover;
     }
 
+    let press_adj = sim.adapt_params[team].clamped().press_radius_offset_m;
+    let search_radius = (16.0 + press_adj).clamp(10.0, 22.0);
     // 4) 封堵传球线（Screen）：对方持球时切入持球人与最危险接球点之间
     let mut screened_opp = None;
     if let Some(oi) = owner {
@@ -353,7 +384,7 @@ fn assign_def_roles(
         if let Some(target_opp) = best_opp {
             let mid = bp.lerp(sim.players[target_opp].pos, 0.42);
             let mut best_s = None;
-            let mut best_sd = 16.0f32;
+            let mut best_sd = search_radius;
             for slot in 1..11 {
                 if !is_eligible(slot) || roles[slot] != DefRole::Zone {
                     continue;
@@ -413,7 +444,7 @@ fn assign_def_roles(
 
         let opp_pos = sim.players[target_opp].pos;
         let mut best_marker = None;
-        let mut best_md = 16.0f32;
+        let mut best_md = search_radius;
         for prefer_def in [true, false] {
             if best_marker.is_some() {
                 break;
@@ -719,6 +750,8 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
         max_ax: 0.3,
         has_team_ball: false,
         opp_offside_u: 0.0,
+        width_mult: 1.0,
+        flank_shift_z: 0.0,
     }; 2];
     let mut anchors = [[Vec3::ZERO; 11]; 2];
     let mut def_roles = [[DefRole::Zone; 11]; 2];
@@ -755,7 +788,7 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
     if let Some(oi) = owner {
         let team = oi / 11;
         let is_ai = team == 1 || sim.cfg.ai_home;
-        if is_ai && !sim.cfg.external_outfield_ai[team] && sim.players[oi].role != PlayerRole::Gk {
+        if is_ai && !sim.is_external_outfield(oi) && sim.players[oi].role != PlayerRole::Gk {
             ai_ball_carrier(sim, oi, dt, diff, can_decide);
         }
     }
@@ -842,7 +875,7 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
         }
 
         // 外场由外部控制器接管时，仍保留上方门将逻辑与门将抱球强制退区规则
-        if sim.cfg.external_outfield_ai[team] {
+        if sim.is_external_outfield(i) {
             continue;
         }
 
@@ -872,6 +905,13 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
         let def_role = def_roles[team][slot];
         let atk_role = atk_roles[team][slot];
 
+        let active_cmd = sim.cmd_state.micro[i];
+        let has_move_cmd = matches!(
+            active_cmd.kind,
+            MicroCommandKind::RunInBehind
+                | MicroCommandKind::DropSupport
+                | MicroCommandKind::PressTarget
+        );
         let target = if is_receiver {
             let spr_spd = sim.players[i].move_speed_cap(true, false);
             // 直塞/提前量传球：优先向预期落点前插迎球（跑到空当接球），
@@ -887,6 +927,8 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
             let spr_spd = sim.players[i].move_speed_cap(true, false);
             let (intercept, _t) = sim.predict_ball_intercept(p_pos, spr_spd);
             intercept
+        } else if has_move_cmd {
+            active_cmd.target_world
         } else if sim.players[i].one_two_sprint > 0.0 {
             Vec3::new(
                 (p_pos.x + atk * 14.0).clamp(-PITCH_HALF_X + 6.0, PITCH_HALF_X - 6.0),
@@ -1023,16 +1065,18 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
         };
         if sim.players[i].ai_react_timer <= 0.0
             || sim.players[i].ai_cached_target.xz_len() < 0.001
+            || has_move_cmd
             || (is_receiver && sim.players[i].ai_cached_target.dist_xz(target) > 6.0)
         {
             sim.players[i].ai_cached_target = target;
             sim.players[i].ai_react_timer = react_int;
         }
         let mut eff_target = sim.players[i].ai_cached_target;
-        // 队友间距修正（接球/追松球/逼抢/拦截/一脚出球跑位保持原目标）
+        // 队友间距修正（接球/追松球/逼抢/拦截/一脚出球跑位/玩家微操指令保持原目标）
         let is_primary_ball_role = matches!(def_role, DefRole::Press | DefRole::Intercept);
         if !is_receiver
             && !is_loose_chaser
+            && !has_move_cmd
             && sim.players[i].one_two_sprint <= 0.0
             && !is_primary_ball_role
         {
@@ -1043,10 +1087,14 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
         let dist = delta.xz_len();
         let aggressive = is_receiver
             || is_loose_chaser
+            || has_move_cmd
             || matches!(def_role, DefRole::Press | DefRole::Intercept)
             || sim.players[i].one_two_sprint > 0.0
             || matches!(atk_role, AtkRole::ChannelRun(_) | AtkRole::BoxCrash(_));
         let sprint = (is_receiver && dist > 1.8)
+            || (active_cmd.kind == MicroCommandKind::RunInBehind && dist > 1.5)
+            || (active_cmd.kind == MicroCommandKind::PressTarget && dist > 1.5)
+            || (active_cmd.kind == MicroCommandKind::DropSupport && dist > 6.5)
             || (aggressive && dist > 3.6)
             || (matches!(def_role, DefRole::Mark(_) | DefRole::Cover) && dist > 5.5);
         let speed_cap = if is_receiver {
@@ -1076,7 +1124,16 @@ pub fn update_team_ai(sim: &mut MatchSim, dt: f32) {
         }
 
         // 防守主动抢断与战术铲球（禁区内严禁 AI 盲目铲球送点）
-        if def_role == DefRole::Press && !has_team_ball && sim.players[i].kick_cd <= 0.0 {
+        if active_cmd.kind == MicroCommandKind::PressTarget
+            && !has_team_ball
+            && sim.players[i].kick_cd <= 0.0
+        {
+            if let Some(oi) = owner {
+                if oi / 11 != team && p_pos.dist_xz(sim.players[oi].pos) < 1.65 {
+                    sim.attempt_standing_tackle(i);
+                }
+            }
+        } else if def_role == DefRole::Press && !has_team_ball && sim.players[i].kick_cd <= 0.0 {
             if let Some(oi) = owner {
                 let carrier_pos = sim.players[oi].pos;
                 let d_carrier = p_pos.dist_xz(carrier_pos);
@@ -1279,6 +1336,31 @@ fn ai_ball_carrier(sim: &mut MatchSim, oi: usize, dt: f32, diff: f32, can_decide
     let hold_t = sim.players[oi].possession_time;
     let carrier_u = pos.x * atk;
     let dist_to_goal = ((gx - pos.x).powi(2) + pos.z.powi(2)).sqrt();
+
+    // 0) M4.2: 玩家 CallForPass 指令（防盲从：距球门 ≤ 14 m 时仍保留直接射门权）
+    if sim.cmd_state.micro[oi].kind == MicroCommandKind::CallForPass
+        && sim.players[oi].kick_cd <= 0.0
+        && dist_to_goal > 14.0
+    {
+        let tgt_pos = sim.cmd_state.micro[oi]
+            .target_player
+            .filter(|&tp| tp < 22 && sim.players[tp].is_available())
+            .map(|tp| sim.players[tp].pos)
+            .unwrap_or(sim.cmd_state.micro[oi].target_world);
+        let delta = tgt_pos.sub(pos);
+        let dist = delta.xz_len();
+        if dist > 1.5 {
+            let aim = Vec2::new(delta.x / dist, delta.z / dist);
+            let pwr = (dist / 30.0).clamp(0.32, 0.85);
+            if dist > 22.0 {
+                sim.perform_long_pass(oi, aim, pwr, true);
+            } else {
+                sim.perform_pass(oi, aim, pwr, false, false);
+            }
+            sim.cmd_state.micro[oi] = PlayerCommand::none();
+            return;
+        }
+    }
 
     let mut nearest_opp = f32::MAX;
     for s in 0..11 {
@@ -2191,5 +2273,33 @@ mod tests {
         assert!((hit.y - y).abs() < 1e-3, "预测高度应与真实飞行一致: pred={} actual={y}", hit.y);
         assert!((hit.z - z).abs() < 1e-3, "预测横向应与真实飞行一致: pred={} actual={z}", hit.z);
         assert!(hit.y.is_finite() && hit.z.is_finite());
+    }
+
+    #[test]
+    fn adapt_params_shift_team_block_anchors() {
+        let mut cfg = crate::sim::MatchConfig::default();
+        cfg.fast_headless = true;
+        cfg.use_chacha_rng = true;
+        let mut sim = MatchSim::new_chacha(cfg, 55, 0);
+        sim.phase = crate::sim::MatchPhase::Playing;
+        sim.ball.owner = Some(5); // 主队持球 -> 客队处于防守态
+        sim.ball.pos = Vec3::new(10.0, 0.22, 0.0);
+
+        let base_anchors = compute_team_anchors(&sim, 1);
+        let atk1 = sim.attack_dir(1);
+
+        sim.adapt_params[1] = crate::command::TacticalAdaptParams {
+            def_line_offset_m: -5.0,
+            compactness_offset_m: -4.0,
+            width_bias: 0.0,
+            flank_shift_z: 4.0,
+            press_radius_offset_m: 0.0,
+            slider_press_bias: 0.0,
+        };
+        let adj_anchors = compute_team_anchors(&sim, 1);
+        let du = (adj_anchors[2].x - base_anchors[2].x) * atk1;
+        let dz = adj_anchors[2].z - base_anchors[2].z;
+        assert!(du < -3.0, "def_line_offset=-5 should drop backline: du={du:.2}");
+        assert!((dz - 4.0).abs() < 0.5, "flank_shift_z=+4 should shift anchor z: dz={dz:.2}");
     }
 }

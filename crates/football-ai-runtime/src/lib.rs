@@ -11,12 +11,27 @@
 //! 设计约束：仅依赖纯 Rust 的 `football-core`，可直接 `cargo check --target
 //! aarch64-unknown-linux-gnu -p football-ai-runtime` 面向 RK3528 交叉编译。
 
+pub mod cmaes;
 pub mod controller;
+pub mod learner;
 pub mod nn;
 pub mod roster;
 pub mod weights;
 
-pub use controller::NeuralController;
+pub use cmaes::{
+    evaluate_candidate, AdaptReport, AdaptiveTacticsEngine, AtomicAdaptBuffer, AttackHeatmap,
+    CmaEsConfig, SepCmaEs, CMA_MU, CMA_POP_SIZE,
+};
+pub use controller::{AgentTrace, NeuralController};
+pub use learner::{
+    default_evolved_model_path, evolve_from_match, evolve_from_match_opts, format_evolution_meta,
+    parse_evolution_meta, profile_evolved_model_path, save_evolved_atomic, ExperienceCollector,
+    LearnOutcome, OnlineLearnConfig, Transition,
+};
 pub use nn::{ActorNet, ActorScratch, HeadOffsets, PolicyAction};
-pub use roster::{inspect_kbm, list_models, load_model, resolve_model, ModelInfo};
+pub use roster::{
+    find_profile, inspect_kbm, list_models, load_model, resolve_model, select_profile,
+    select_profile_id, team_style, AiStyle, ModelInfo, RosterProfileSpec,
+    COMMANDER_TEAMMATE_PROFILE_ID, ROSTER_PROFILES, TEAM_STYLES,
+};
 pub use weights::{KbmFile, Tensor, WeightError, KBM_MAGIC, KBM_VERSION};

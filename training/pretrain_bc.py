@@ -20,7 +20,7 @@ TRAINING_ROOT = Path(__file__).resolve().parent
 if str(TRAINING_ROOT) not in sys.path:
     sys.path.insert(0, str(TRAINING_ROOT))
 
-from models.baseline_actor_critic import DeepSetsActor, SharedActorCritic
+from models import build_actor_critic
 
 
 def main() -> None:
@@ -31,6 +31,7 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch", type=int, default=512)
     ap.add_argument("--lr", type=float, default=1.5e-3)
+    ap.add_argument("--arch", choices=["deepsets", "attn_gru"], default="deepsets")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
 
@@ -66,7 +67,9 @@ def main() -> None:
     val_idx, tr_idx = perm[:n_val], perm[n_val:]
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
-    actor = DeepSetsActor().to(device)
+    ac_model = build_actor_critic(arch=args.arch).to(device)
+    actor = ac_model.actor
+    is_rec = bool(getattr(actor, "is_recurrent", False))
     opt = torch.optim.Adam(actor.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
 
@@ -90,7 +93,7 @@ def main() -> None:
         sm_tot = pm_tot = 0
         for s in range(0, len(idx), 4096):
             e, en, m, a, k, md, sp, pw = to_t(idx[s : s + 4096])
-            lk, ld, ls, lp = actor(e, en, m, a)
+            lk, ld, ls, lp = actor(e, en, m, a)[:4]
             kp = lk.argmax(-1)
             kc += int((kp == k).sum())
             tot += len(k)
@@ -124,7 +127,7 @@ def main() -> None:
         nb = 0
         for s in range(0, len(order), args.batch):
             e, en, m, a, k, md, sp, pw = to_t(order[s : s + args.batch])
-            lk, ld, ls, lp = actor(e, en, m, a)
+            lk, ld, ls, lp = actor(e, en, m, a)[:4]
             loss_k = F.cross_entropy(lk, k)
             loss_d = F.cross_entropy(ld, md)
             sm = (k == 0) | (k == 5)
@@ -147,7 +150,7 @@ def main() -> None:
             for s in range(0, len(val_idx), 4096):
                 ii = val_idx[s : s + 4096]
                 e, en, m, a, k, md, sp, pw = to_t(ii)
-                lk, ld, ls, lp = actor(e, en, m, a)
+                lk, ld, ls, lp = actor(e, en, m, a)[:4]
                 vl = F.cross_entropy(lk, k) + F.cross_entropy(ld, md)
                 vloss += float(vl.item())
                 vnb += 1
@@ -166,7 +169,7 @@ def main() -> None:
     actor.load_state_dict(best_state)
     final_acc = evaluate(val_idx)
     print("[bc] best val metrics: " + " ".join(f"{kk}={vv:.3f}" for kk, vv in final_acc.items()))
-    ac = SharedActorCritic()
+    ac = build_actor_critic(arch=args.arch)
     ac.actor.load_state_dict(actor.state_dict())
     ac.save_checkpoint(
         out_path,
@@ -175,6 +178,7 @@ def main() -> None:
             "scenario": args.scenario,
             "bc": True,
             "bc_val_metrics": final_acc,
+            "is_recurrent": is_rec,
         },
     )
     print(f"[bc] saved -> {out_path}")

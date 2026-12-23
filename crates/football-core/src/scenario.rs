@@ -6,7 +6,213 @@
 
 use crate::math::Vec3;
 use crate::sim::{Ball, MatchPhase, MatchSim, PlayerAction, BALL_RADIUS, PITCH_HALF_X};
+use crate::teams::{Formation, PlayerRole, TEAMS};
 use std::f32::consts::PI;
+
+/// 跨位置与跨阵容泛化随机化配置（M3.2，默认全关闭以保证旧行为逐位兼容）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PositionRandomizationConfig {
+    /// 是否启用开局随机阵型 + 外场能力槽位洗牌。
+    pub enabled: bool,
+    /// 属性均匀抖动半幅（如 `0.08` 表示每项能力 `±0.08`，钳制在 `[0.45, 0.99]`）。
+    pub attr_jitter: f32,
+    /// 单局中途随机触发 `Fwd/Wing ↔ Def/Mid` 角色互换的概率（`[0.0, 1.0]`）。
+    pub mid_swap_prob: f32,
+    /// 是否每局随机抽取 16 支球队中的不同能力模板（仅替换外场 1..11 能力，保留门将）。
+    pub randomize_teams: bool,
+}
+
+#[derive(Clone, Copy)]
+struct OutfieldSkills {
+    speed: f32,
+    accel: f32,
+    shoot_power: f32,
+    shoot_acc: f32,
+    pass: f32,
+    dribble: f32,
+    defense: f32,
+    header: f32,
+    max_stamina: f32,
+}
+
+/// 按 `sim.rng` 对指定球队执行随机阵型、外场能力洗牌与微扰（零外部依赖、100% 确定性）。
+pub fn apply_position_randomization(
+    sim: &mut MatchSim,
+    cfg: &PositionRandomizationConfig,
+    teams: [bool; 2],
+    reposition_kickoff: bool,
+) {
+    if !cfg.enabled {
+        return;
+    }
+    let jitter = cfg.attr_jitter.clamp(0.0, 0.25);
+
+    for team in 0..2 {
+        if !teams[team] {
+            continue;
+        }
+        // 1) 可选随机球队模板（只替换外场 1..11 能力，保持门将稳定）
+        if cfg.randomize_teams {
+            let tid = (sim.rng.next_u32() as usize) % TEAMS.len();
+            let tdef = &TEAMS[tid];
+            for s in 1..11 {
+                let tpl = tdef.players[s];
+                let p = &mut sim.players[team * 11 + s];
+                p.speed = (tpl.speed as f32 / 100.0).clamp(0.45, 0.99);
+                p.accel = (tpl.accel as f32 / 100.0).clamp(0.45, 0.99);
+                p.shoot_power = (tpl.shoot_power as f32 / 100.0).clamp(0.45, 0.99);
+                p.shoot_acc = (tpl.shoot_acc as f32 / 100.0).clamp(0.45, 0.99);
+                p.pass = (tpl.pass as f32 / 100.0).clamp(0.45, 0.99);
+                p.dribble = (tpl.dribble as f32 / 100.0).clamp(0.45, 0.99);
+                p.defense = (tpl.defense as f32 / 100.0).clamp(0.45, 0.99);
+                p.header = (tpl.header as f32 / 100.0).clamp(0.45, 0.99);
+                p.max_stamina = (tpl.stamina as f32 / 100.0).clamp(0.65, 1.0);
+            }
+        }
+
+        // 2) 随机选择 6 大标准阵型之一（更新全部 11 槽位的 role 与 home_anchor）
+        let form_idx = (sim.rng.next_u32() as usize) % Formation::ALL.len();
+        let form = Formation::ALL[form_idx];
+        sim.apply_formation(team, form);
+
+        // 3) 对外场 10 名球员（slot 1..11）的能力画像执行 Fisher-Yates 洗牌，解耦个体与位置
+        let mut skills = [OutfieldSkills {
+            speed: 0.7,
+            accel: 0.7,
+            shoot_power: 0.7,
+            shoot_acc: 0.7,
+            pass: 0.7,
+            dribble: 0.7,
+            defense: 0.7,
+            header: 0.7,
+            max_stamina: 0.85,
+        }; 10];
+        for (k, sk) in skills.iter_mut().enumerate() {
+            let p = &sim.players[team * 11 + 1 + k];
+            *sk = OutfieldSkills {
+                speed: p.speed,
+                accel: p.accel,
+                shoot_power: p.shoot_power,
+                shoot_acc: p.shoot_acc,
+                pass: p.pass,
+                dribble: p.dribble,
+                defense: p.defense,
+                header: p.header,
+                max_stamina: p.max_stamina,
+            };
+        }
+        for i in (1..10).rev() {
+            let j = (sim.rng.next_u32() as usize) % (i + 1);
+            skills.swap(i, j);
+        }
+        for (k, sk) in skills.iter().enumerate() {
+            let p = &mut sim.players[team * 11 + 1 + k];
+            let j = |base: f32, r: &mut crate::math::Rng| -> f32 {
+                if jitter > 0.0 {
+                    (base + r.range(-jitter, jitter)).clamp(0.45, 0.99)
+                } else {
+                    base.clamp(0.45, 0.99)
+                }
+            };
+            p.speed = j(sk.speed, &mut sim.rng);
+            p.accel = j(sk.accel, &mut sim.rng);
+            p.shoot_power = j(sk.shoot_power, &mut sim.rng);
+            p.shoot_acc = j(sk.shoot_acc, &mut sim.rng);
+            p.pass = j(sk.pass, &mut sim.rng);
+            p.dribble = j(sk.dribble, &mut sim.rng);
+            p.defense = j(sk.defense, &mut sim.rng);
+            p.header = j(sk.header, &mut sim.rng);
+            p.max_stamina = sk.max_stamina.clamp(0.65, 1.0);
+        }
+    }
+
+    if reposition_kickoff {
+        sim.setup_kickoff(0, true);
+    }
+}
+
+/// 局中实时互换同队两名外场球员的 `(role, home_anchor)`（绝不瞬移 `pos`/`vel`）。
+pub fn swap_outfield_roles(sim: &mut MatchSim, team: usize, slot_a: usize, slot_b: usize) -> bool {
+    if team >= 2 || !(1..11).contains(&slot_a) || !(1..11).contains(&slot_b) || slot_a == slot_b {
+        return false;
+    }
+    let ia = team * 11 + slot_a;
+    let ib = team * 11 + slot_b;
+    if !sim.players[ia].is_available() || !sim.players[ib].is_available() {
+        return false;
+    }
+    let role_a = sim.players[ia].role;
+    let anchor_a = sim.players[ia].home_anchor;
+    let role_b = sim.players[ib].role;
+    let anchor_b = sim.players[ib].home_anchor;
+    sim.players[ia].role = role_b;
+    sim.players[ia].home_anchor = anchor_b;
+    sim.players[ib].role = role_a;
+    sim.players[ib].home_anchor = anchor_a;
+    true
+}
+
+/// 局中随机挑选一对活跃外场球员互换角色与锚点（优先 `Fwd/Wing ↔ Def/Mid`）。
+pub fn trigger_random_mid_episode_swap(sim: &mut MatchSim, team: usize) -> Option<(usize, usize)> {
+    if team >= 2 {
+        return None;
+    }
+    let mut front = Vec::with_capacity(6);
+    let mut back = Vec::with_capacity(8);
+    let mut all = Vec::with_capacity(10);
+    for slot in 1..11 {
+        let p = &sim.players[team * 11 + slot];
+        if !p.is_available() {
+            continue;
+        }
+        all.push(slot);
+        match p.role {
+            PlayerRole::Fwd | PlayerRole::Wing => front.push(slot),
+            PlayerRole::Def | PlayerRole::Mid => back.push(slot),
+            PlayerRole::Gk => {}
+        }
+    }
+    if all.len() < 2 {
+        return None;
+    }
+    let (slot_a, slot_b) = if !front.is_empty() && !back.is_empty() {
+        let a = front[(sim.rng.next_u32() as usize) % front.len()];
+        let b = back[(sim.rng.next_u32() as usize) % back.len()];
+        (a, b)
+    } else {
+        let idx_a = (sim.rng.next_u32() as usize) % all.len();
+        let mut idx_b = (sim.rng.next_u32() as usize) % (all.len() - 1);
+        if idx_b >= idx_a {
+            idx_b += 1;
+        }
+        (all[idx_a], all[idx_b])
+    };
+    if swap_outfield_roles(sim, team, slot_a, slot_b) {
+        Some((slot_a, slot_b))
+    } else {
+        None
+    }
+}
+
+/// 直接覆写单名外场球员的角色与归一化锚点（绝不瞬移 `pos`/`vel`）。
+pub fn set_player_role_and_anchor(
+    sim: &mut MatchSim,
+    team: usize,
+    slot: usize,
+    role: PlayerRole,
+    home_anchor: (f32, f32),
+) -> bool {
+    if team >= 2 || !(1..11).contains(&slot) || role == PlayerRole::Gk {
+        return false;
+    }
+    let p = &mut sim.players[team * 11 + slot];
+    if !p.is_available() {
+        return false;
+    }
+    p.role = role;
+    p.home_anchor = home_anchor;
+    true
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScenarioKind {
@@ -363,5 +569,115 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn position_randomization_shuffles_formations_roles_and_jitter_deterministically() {
+        let rcfg = PositionRandomizationConfig {
+            enabled: true,
+            attr_jitter: 0.08,
+            mid_swap_prob: 0.5,
+            randomize_teams: true,
+        };
+        let mut cfg = MatchConfig::default();
+        cfg.fast_headless = true;
+        let mut sim_a = MatchSim::new_chacha(cfg, 777, 0);
+        let mut sim_b = MatchSim::new_chacha(cfg, 777, 0);
+        let gk0_before = (sim_a.players[0].speed, sim_a.players[0].gk, sim_a.players[0].role);
+
+        apply_position_randomization(&mut sim_a, &rcfg, [true, true], true);
+        apply_position_randomization(&mut sim_b, &rcfg, [true, true], true);
+
+        // 确定性：同种子结果逐位一致
+        assert_eq!(sim_a.cfg.home_formation, sim_b.cfg.home_formation);
+        assert_eq!(sim_a.cfg.away_formation, sim_b.cfg.away_formation);
+        for i in 0..22 {
+            assert_eq!(sim_a.players[i].role, sim_b.players[i].role);
+            assert_eq!(sim_a.players[i].home_anchor, sim_b.players[i].home_anchor);
+            assert_eq!(sim_a.players[i].speed, sim_b.players[i].speed);
+            assert_eq!(sim_a.players[i].defense, sim_b.players[i].defense);
+        }
+        // 门将槽位 0 保持不变
+        assert_eq!(
+            (sim_a.players[0].speed, sim_a.players[0].gk, sim_a.players[0].role),
+            gk0_before
+        );
+        // 所有抖动后的外场能力均严格落在 [0.45, 0.99]
+        for s in 1..11 {
+            let p = &sim_a.players[s];
+            for v in [
+                p.speed, p.accel, p.shoot_power, p.shoot_acc, p.pass, p.dribble, p.defense, p.header,
+            ] {
+                assert!((0.45..=0.99).contains(&v), "stat out of clamp range: {v}");
+            }
+        }
+        // 多个不同种子可覆盖全部 6 种阵型
+        let mut seen = [false; 6];
+        for seed in 0..120u64 {
+            let mut s = MatchSim::new_chacha(cfg, 1000 + seed, 0);
+            apply_position_randomization(&mut s, &rcfg, [true, false], false);
+            let idx = Formation::ALL
+                .iter()
+                .position(|&f| f == s.cfg.home_formation)
+                .unwrap();
+            seen[idx] = true;
+        }
+        assert!(seen.iter().all(|&x| x), "not all 6 formations sampled: {seen:?}");
+    }
+
+    #[test]
+    fn swap_outfield_roles_updates_obs_anchors_without_teleporting() {
+        use crate::action_exec::NUM_ACTION_KINDS;
+        use crate::obs::{extract_obs_into, EGO_OBS_DIM, ENTITY_DIM, MAX_ENTITIES};
+        let mut cfg = MatchConfig::default();
+        cfg.fast_headless = true;
+        let mut sim = MatchSim::new_chacha(cfg, 321, 0);
+        sim.apply_formation(0, Formation::F442);
+        sim.setup_kickoff(0, true);
+        sim.phase = MatchPhase::Playing;
+
+        // F442: slot 2 是 Def (-0.66, -0.22)，slot 9 是 Fwd (0.24, -0.22)
+        assert_eq!(sim.players[2].role, PlayerRole::Def);
+        assert_eq!(sim.players[9].role, PlayerRole::Fwd);
+        let pos2_before = sim.players[2].pos;
+        let pos9_before = sim.players[9].pos;
+
+        let mut ego_before = vec![0.0f32; 22 * EGO_OBS_DIM];
+        let mut ent = vec![0.0f32; 22 * MAX_ENTITIES * ENTITY_DIM];
+        let mut em = vec![0u8; 22 * MAX_ENTITIES];
+        let mut am = vec![0u8; 22 * NUM_ACTION_KINDS];
+        extract_obs_into(&sim, None, &mut ego_before, &mut ent, &mut em, &mut am);
+
+        assert!(swap_outfield_roles(&mut sim, 0, 2, 9));
+        // 绝不瞬移位置
+        assert_eq!(sim.players[2].pos, pos2_before);
+        assert_eq!(sim.players[9].pos, pos9_before);
+        assert_eq!(sim.players[2].role, PlayerRole::Fwd);
+        assert_eq!(sim.players[9].role, PlayerRole::Def);
+
+        let mut ego_after = vec![0.0f32; 22 * EGO_OBS_DIM];
+        extract_obs_into(&sim, None, &mut ego_after, &mut ent, &mut em, &mut am);
+
+        // obs_v1 ego[32..36] 为角色 one-hot（Def=33, Fwd=35），ego[30] 为纵向锚点偏移
+        let b2 = 2 * EGO_OBS_DIM;
+        let b9 = 9 * EGO_OBS_DIM;
+        assert_eq!(ego_before[b9 + 35], 1.0);
+        assert_eq!(ego_after[b9 + 33], 1.0);
+        assert_eq!(ego_before[b2 + 33], 1.0);
+        assert_eq!(ego_after[b2 + 35], 1.0);
+        // 原前锋 9 号改为后卫后，纵向锚点偏移应大幅指向后方（显著变负）
+        assert!(
+            ego_after[b9 + 30] < ego_before[b9 + 30] - 0.35,
+            "swapped Fwd->Def anchor delta should jump backward: before={} after={}",
+            ego_before[b9 + 30],
+            ego_after[b9 + 30]
+        );
+        // 原后卫 2 号改为前锋后，纵向锚点偏移应大幅指向前方（显著变正）
+        assert!(
+            ego_after[b2 + 30] > ego_before[b2 + 30] + 0.35,
+            "swapped Def->Fwd anchor delta should jump forward: before={} after={}",
+            ego_before[b2 + 30],
+            ego_after[b2 + 30]
+        );
     }
 }

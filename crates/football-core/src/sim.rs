@@ -1,10 +1,13 @@
 //! WE2002 风格 11v11 足球物理、规则、状态机、定位球、点球大战、回放缓冲与相机控制。
 
+use crate::command::{
+    issue_player_micro_command, TacticalAdaptParams, TacticalSliders, TeamCommandState,
+};
 use crate::events::Sfx;
 use crate::input::FrameInput;
 use crate::math::{angle_diff, lerp, lerp_angle, look_at, mat4_mul, perspective, wrap_angle, Mat4, Quat, Rng, Vec2, Vec3};
 use crate::physics::{self, BallTuning};
-use crate::teams::{resolve_away_kit, Condition, Formation, Kit, PlayerRole, TeamDef, TEAMS};
+use crate::teams::{resolve_away_kit, team_def, Condition, Formation, Kit, PlayerRole, TeamDef, TEAMS};
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -311,6 +314,17 @@ impl PracticeDrill {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KickStyle {
+    #[default]
+    Pass = 0,
+    Through = 1,
+    LongPass = 2,
+    Shot = 3,
+    Tackle = 4,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayerAction {
     Normal,
@@ -379,8 +393,16 @@ pub struct Player {
     pub lean_roll: f32,
     /// 射门蓄力/引腿挥摆进度（0.0..1.0，用于 3D 后摆蓄力与下压击球动画）
     pub shot_windup_frac: f32,
+    /// 出脚动作类型（短传/直塞/长传/射门/站立抢断）
+    pub kick_style: KickStyle,
     /// 高空胸部停球标记（true=胸部缓冲停球，false=脚背/大腿缓冲停球）
     pub trap_high: bool,
+    /// 停球部位：0=脚内侧地面停球, 1=大腿缓冲停球, 2=胸部挺胸缓冲
+    pub trap_zone: u8,
+    /// 离散带球触球脚：-1=左脚, 1=右脚
+    pub dribble_foot: i8,
+    /// 离散带球触球强度（0.0..1.0，慢速微操~0.32，慢跑~0.62，冲刺趟球~0.95）
+    pub dribble_intensity: f32,
     /// 节奏性盘带下次触球冷却（秒）
     pub dribble_touch_cd: f32,
     /// 当前连续控球时间（秒，驱动真实停球→带球观察→出球节奏）
@@ -651,6 +673,28 @@ pub struct GoalEvent {
     pub scorer_num: u8,
     pub minute: u32,
     pub is_penalty: bool,
+    pub is_own_goal: bool,
+}
+
+/// 死球两阶段状态：`FollowThrough` 延续真实动作/惯性/裁判跑位（不切镜头、不瞬移），
+/// `Ready` 才排布定位球站位并允许发球（同样保持微动作，不冻人）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetPieceStage {
+    FollowThrough,
+    Ready,
+}
+
+/// FIFA 第 5 条：有利原则窗口状态。
+#[derive(Clone, Copy, Debug)]
+pub struct AdvantageState {
+    pub offender: usize,
+    pub victim: usize,
+    pub foul_team: usize,
+    pub victim_team: usize,
+    pub foul_pos: Vec3,
+    pub severe: bool,
+    pub from_behind: bool,
+    pub timer: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -686,7 +730,11 @@ pub struct ReplayPlayer {
     pub lean_pitch: f32,
     pub lean_roll: f32,
     pub shot_windup_frac: f32,
+    pub kick_style: KickStyle,
     pub trap_high: bool,
+    pub trap_zone: u8,
+    pub dribble_foot: i8,
+    pub dribble_intensity: f32,
     pub dribble_kick_timer: f32,
 }
 
@@ -777,10 +825,10 @@ pub struct CameraState {
 impl Default for CameraState {
     fn default() -> Self {
         Self {
-            eye: Vec3::new(0.0, 26.0, 46.0),
-            target: Vec3::ZERO,
+            eye: Vec3::new(0.0, 21.0, 38.0),
+            target: Vec3::new(0.0, 0.4, 0.0),
             fov_deg: 42.0,
-            mode: CameraMode::WeWide,
+            mode: CameraMode::Normal,
             orbit_angle: 0.0,
         }
     }
@@ -819,6 +867,9 @@ pub struct MatchSim {
 
     pub active_home: usize,
     pub second_press_idx: Option<usize>,
+    /// 可选单人级外部接管掩码（M3.3 Cross-Play 种群混编）：
+    /// `Some(m)` 时逐球员判定 `m[idx]`；`None` 回退到 `cfg.external_outfield_ai[idx / 11]`。
+    pub external_player_mask: Option<[bool; 22]>,
     pub home_mentality: Mentality,
     pub away_mentality: Mentality,
     pub charge_kind: ChargeKind,
@@ -883,6 +934,24 @@ pub struct MatchSim {
     l1_combo_used: bool,
     /// 当前生效的球体物理参数（默认阶段 1 新模型，可由 `cfg.legacy_ball_physics` 切回旧版）
     pub ball_tuning: BallTuning,
+    /// M4.2: 实时微操指令与全局战术滑块状态（客户端 60Hz 维护；无指令时零开销）
+    pub cmd_state: TeamCommandState,
+    /// M4.4: 局内 CMA-ES 自适应防守阵型偏置（默认全零，中性时零行为变化）
+    pub adapt_params: [TacticalAdaptParams; 2],
+    /// 死球两阶段状态（先 `FollowThrough` 自然延续，再 `Ready` 排布定位球）
+    pub set_piece_stage: SetPieceStage,
+    /// `FollowThrough` 剩余秒数
+    pub dead_ball_timer: f32,
+    /// 死球/犯规/出界事件焦点（供裁判跑位与相机平滑跟随）
+    pub dead_ball_focus: Vec3,
+    /// 最近一次犯规的犯规者索引（供裁判跑近判罚）
+    pub foul_offender: Option<usize>,
+    /// FIFA 第 5 条有利原则激活状态
+    pub advantage: Option<AdvantageState>,
+    /// 本半场累计因进球/犯规/红黄牌产生的虚拟伤停补时（秒）
+    pub stoppage_accum_secs: f32,
+    /// 相机在阶段切换后的平滑缓冲剩余秒数
+    pub camera_smooth_timer: f32,
 }
 
 /// 双频步进返回摘要。
@@ -923,8 +992,8 @@ impl MatchSim {
         } else {
             Rng::new(seed as u32)
         };
-        let home_def = &TEAMS[cfg.home_team % TEAMS.len()];
-        let away_def = &TEAMS[cfg.away_team % TEAMS.len()];
+        let home_def = team_def(cfg.home_team);
+        let away_def = team_def(cfg.away_team);
         let home_kit = home_def.home_kit;
         let away_kit = resolve_away_kit(home_def, away_def);
 
@@ -983,7 +1052,11 @@ impl MatchSim {
                     lean_pitch: 0.0,
                     lean_roll: 0.0,
                     shot_windup_frac: 0.0,
+                    kick_style: KickStyle::Pass,
                     trap_high: false,
+                    trap_zone: 0,
+                    dribble_foot: 1,
+                    dribble_intensity: 0.0,
                     dribble_touch_cd: 0.0,
                     possession_time: 0.0,
                     ai_react_timer: rng.range(0.0, 0.24),
@@ -1025,6 +1098,7 @@ impl MatchSim {
             home_attack_dir: 1.0,
             active_home: 10,
             second_press_idx: None,
+            external_player_mask: None,
             home_mentality: Mentality::Balanced,
             away_mentality: Mentality::Balanced,
             charge_kind: ChargeKind::None,
@@ -1082,6 +1156,15 @@ impl MatchSim {
             cursor_lock_timer: 0.0,
             l1_combo_used: false,
             ball_tuning,
+            cmd_state: TeamCommandState::default(),
+            adapt_params: [TacticalAdaptParams::default(); 2],
+            set_piece_stage: SetPieceStage::Ready,
+            dead_ball_timer: 0.0,
+            dead_ball_focus: Vec3::ZERO,
+            foul_offender: None,
+            advantage: None,
+            stoppage_accum_secs: 0.0,
+            camera_smooth_timer: 0.0,
         };
 
         if cfg.practice_mode {
@@ -1125,7 +1208,11 @@ impl MatchSim {
             p.lean_pitch = 0.0;
             p.lean_roll = 0.0;
             p.shot_windup_frac = 0.0;
+            p.kick_style = KickStyle::Pass;
             p.trap_high = false;
+            p.trap_zone = 0;
+            p.dribble_foot = 1;
+            p.dribble_intensity = 0.0;
             p.dribble_touch_cd = 0.0;
             p.possession_time = 0.0;
             p.dribble_intent = Vec3::ZERO;
@@ -1337,16 +1424,26 @@ impl MatchSim {
             return;
         }
 
-        // 追球：有人持球则扑向持球人（预判一点跑动），无主球则奔向预测拦截点
+        // 追球：有人持球则扑向球侧（若被身体遮挡则侧向绕行到球侧），无主球则奔向预测拦截点
         let target = if let Some(o) = owner {
-            self.players[o].pos.add(self.players[o].vel.scale(0.10))
+            let o_pos = self.players[o].pos.add(self.players[o].vel.scale(0.10));
+            let base = bp.scale(0.75).add(o_pos.scale(0.25));
+            if segment_blocked_by_player(p_pos, bp, o_pos, PLAYER_RADIUS * 0.90) {
+                let to_o = o_pos.sub(p_pos).normalize_or(Vec3::X);
+                let side = Vec3::new(-to_o.z, 0.0, to_o.x);
+                let sgn = if (bp.z - o_pos.z) >= 0.0 { 1.0 } else { -1.0 };
+                base.add(side.scale(sgn * 1.1))
+            } else {
+                base
+            }
         } else {
             let spr = self.players[ci].move_speed_cap(true, false);
             self.predict_ball_intercept(p_pos, spr).0
         };
         let delta = target.sub(p_pos);
         let dist = delta.xz_len();
-        let spd = self.players[ci].move_speed_cap(true, false) * (0.80 + 0.16 * diff);
+        let base_spd = self.players[ci].move_speed_cap(true, false) * (0.80 + 0.16 * diff);
+        let spd = if dist < 1.3 { base_spd * 0.58 } else { base_spd };
         let look = bp.sub(p_pos);
         let look_ang = if look.xz_len() > 0.2 {
             Some(look.z.atan2(look.x))
@@ -1359,10 +1456,10 @@ impl MatchSim {
             self.players[ci].steer_with_inertia(Vec3::ZERO, 0.0, dt, look_ang);
         }
 
-        // 贴身抢断（attempt_standing_tackle 自带 0.45s 冷却，避免每帧判定）
-        if self.players[ci].kick_cd <= 0.0 && p_pos.dist_xz(bp) < 0.86 {
+        // 贴身抢断（attempt_standing_tackle 自带 0.45s 冷却与真实触球/遮挡判定）
+        if self.players[ci].kick_cd <= 0.0 && p_pos.dist_xz(bp) < 0.96 {
             if let Some(o) = owner {
-                if o / 11 == 0 && p_pos.dist_xz(self.players[o].pos) < 1.22 {
+                if o / 11 == 0 && p_pos.dist_xz(self.players[o].pos) < 1.85 {
                     self.attempt_standing_tackle(ci);
                 }
             }
@@ -1370,11 +1467,11 @@ impl MatchSim {
     }
 
     pub fn home_def(&self) -> &'static TeamDef {
-        &TEAMS[self.cfg.home_team % TEAMS.len()]
+        team_def(self.cfg.home_team)
     }
 
     pub fn away_def(&self) -> &'static TeamDef {
-        &TEAMS[self.cfg.away_team % TEAMS.len()]
+        team_def(self.cfg.away_team)
     }
 
     /// 某队当前进攻方向（+1 向 +X 球门进攻，-1 向 -X 球门进攻）。
@@ -1516,6 +1613,15 @@ impl MatchSim {
         });
     }
 
+    /// 判定指定球员槽位（外场）当前是否由外部策略接管（支持单队内神经 + 脚本 AI 混编）。
+    #[inline]
+    pub fn is_external_outfield(&self, idx: usize) -> bool {
+        match self.external_player_mask {
+            Some(m) => m[idx],
+            None => self.cfg.external_outfield_ai[idx / 11],
+        }
+    }
+
     pub fn apply_formation(&mut self, team: usize, form: Formation) {
         if team == 0 {
             self.cfg.home_formation = form;
@@ -1546,6 +1652,7 @@ impl MatchSim {
         self.pass_target_hint = None;
         self.pending_shot = None;
         self.aim_indicator_pos = None;
+        self.cmd_state.clear_micro();
 
         self.ball = Ball::default();
         self.ball.last_touch_team = kicking_team;
@@ -1562,6 +1669,7 @@ impl MatchSim {
             p.lean_roll = 0.0;
             p.shot_windup_frac = 0.0;
             p.trap_high = false;
+            p.trap_zone = 0;
             p.dribble_touch_cd = 0.0;
             p.possession_time = 0.0;
             p.ai_cached_target = Vec3::ZERO;
@@ -1571,7 +1679,10 @@ impl MatchSim {
             p.lean_pitch = 0.0;
             p.lean_roll = 0.0;
             p.shot_windup_frac = 0.0;
+            p.kick_style = KickStyle::Pass;
             p.trap_high = false;
+            p.trap_zone = 0;
+            p.dribble_intensity = 0.0;
             p.dribble_touch_cd = 0.0;
             p.possession_time = 0.0;
             p.ai_cached_target = Vec3::ZERO;
@@ -1687,6 +1798,7 @@ impl MatchSim {
             p.lean_roll = 0.0;
             p.shot_windup_frac = 0.0;
             p.trap_high = false;
+            p.trap_zone = 0;
             p.dribble_touch_cd = 0.0;
             p.possession_time = 0.0;
             p.ai_cached_target = Vec3::ZERO;
@@ -1789,10 +1901,43 @@ impl MatchSim {
                 self.setup_practice_drill(self.practice_drill);
                 self.push_sfx(Sfx::MenuMove);
             }
-        } else if input.tactics.pressed && !self.title_demo && !self.cfg.ai_home {
-            self.home_mentality = self.home_mentality.cycle();
-            self.push_sfx(Sfx::MenuMove);
-            self.push_banner("战术心态", self.home_mentality.label_zh(), [255, 224, 120], 1.0);
+        } else if !self.title_demo && !self.cfg.ai_home {
+            if input.tactics.pressed {
+                self.home_mentality = self.home_mentality.cycle();
+                self.cmd_state.sliders[0] = TacticalSliders::from_mentality(self.home_mentality);
+                self.push_sfx(Sfx::MenuMove);
+                self.push_banner("战术心态", self.home_mentality.label_zh(), [255, 224, 120], 1.0);
+            }
+            for k in 0..4 {
+                if input.slider_delta[k] != 0 {
+                    let (lbl, val) = self.cmd_state.sliders[0].cycle_step(k, input.slider_delta[k]);
+                    self.push_sfx(Sfx::MenuMove);
+                    self.push_banner(
+                        "战术滑块",
+                        format!("{lbl}: {}%", (val * 100.0).round() as i32),
+                        [130, 225, 255],
+                        1.1,
+                    );
+                }
+            }
+            if self.phase == MatchPhase::Playing {
+                if let Some(kind) = input.micro_cmd {
+                    let aim_opt = (input.move_vec.len() > 0.2).then_some(input.move_vec);
+                    let mut cmd_state = self.cmd_state;
+                    let issued = issue_player_micro_command(
+                        &mut cmd_state,
+                        self,
+                        0,
+                        self.active_home,
+                        kind,
+                        aim_opt,
+                    );
+                    self.cmd_state = cmd_state;
+                    if issued.is_some() {
+                        self.push_sfx(Sfx::MenuMove);
+                    }
+                }
+            }
         }
 
         // 氛围热度随球距球门接近度变化
@@ -1836,6 +1981,7 @@ impl MatchSim {
             }
             MatchPhase::HalfTime => {
                 self.phase_timer -= dt;
+                self.step_period_break(dt);
                 if self.title_demo || self.cfg.auto_play {
                     if self.phase_timer <= 0.0 {
                         self.advance_from_halftime();
@@ -1846,6 +1992,7 @@ impl MatchSim {
             }
             MatchPhase::ExtraTimeBreak => {
                 self.phase_timer -= dt;
+                self.step_period_break(dt);
                 if input.pass.pressed
                     || input.start.pressed
                     || (self.title_demo || self.cfg.auto_play) && self.phase_timer <= 0.0
@@ -1854,7 +2001,7 @@ impl MatchSim {
                 }
             }
             MatchPhase::FullTime => {
-                // 等待 UI 处理
+                self.step_period_break(dt);
             }
             MatchPhase::PenaltyShootout => {
                 self.step_shootout(dt, input);
@@ -1867,14 +2014,21 @@ impl MatchSim {
             | MatchPhase::GoalKick
             | MatchPhase::FreeKick
             | MatchPhase::PenaltyKick => {
-                self.step_set_piece(dt, input);
+                if self.set_piece_stage == SetPieceStage::FollowThrough {
+                    self.step_dead_ball_follow_through(dt, input);
+                } else {
+                    self.step_set_piece(dt, input);
+                }
             }
             MatchPhase::Offside => {
+                self.dead_ball_timer -= dt;
                 self.phase_timer -= dt;
-                self.step_ball_physics(dt, true);
-                if self.phase_timer <= 0.0 {
+                self.step_dead_ball_motion(dt);
+                let skip = !self.title_demo && !self.cfg.auto_play && (input.pass.pressed || input.start.pressed);
+                if self.phase_timer <= 0.0 || skip {
                     let opp = 1 - self.set_piece_team;
                     self.start_free_kick(opp, self.set_piece_pos);
+                    self.camera_smooth_timer = 0.85;
                 }
             }
             MatchPhase::Playing => {
@@ -1925,12 +2079,15 @@ impl MatchSim {
         self.home_attack_dir = -self.home_attack_dir;
         self.match_clock_secs = 45.0 * 60.0;
         self.stoppage_secs = 0.0;
+        self.stoppage_accum_secs = 0.0;
+        self.advantage = None;
         // 中场体能恢复
         for p in &mut self.players {
             p.stamina = (p.stamina + 0.34).min(1.0);
         }
         self.kickoff_team = 1 - self.kickoff_team;
         self.setup_kickoff(self.kickoff_team, true);
+        self.camera_smooth_timer = 0.9;
         self.push_sfx(Sfx::WhistleShort);
     }
 
@@ -1939,10 +2096,13 @@ impl MatchSim {
         self.home_attack_dir = -self.home_attack_dir;
         self.match_clock_secs = 105.0 * 60.0;
         self.stoppage_secs = 0.0;
+        self.stoppage_accum_secs = 0.0;
+        self.advantage = None;
         for p in &mut self.players {
             p.stamina = (p.stamina + 0.14).min(1.0);
         }
         self.setup_kickoff(1 - self.kickoff_team, true);
+        self.camera_smooth_timer = 0.9;
         self.push_sfx(Sfx::WhistleShort);
     }
 
@@ -1971,7 +2131,11 @@ impl MatchSim {
             p.lean_pitch = rf.players[i].lean_pitch;
             p.lean_roll = rf.players[i].lean_roll;
             p.shot_windup_frac = rf.players[i].shot_windup_frac;
+            p.kick_style = rf.players[i].kick_style;
             p.trap_high = rf.players[i].trap_high;
+            p.trap_zone = rf.players[i].trap_zone;
+            p.dribble_foot = rf.players[i].dribble_foot;
+            p.dribble_intensity = rf.players[i].dribble_intensity;
             p.dribble_kick_timer = rf.players[i].dribble_kick_timer;
         }
         self.ref_pos = rf.ref_pos;
@@ -2009,7 +2173,11 @@ impl MatchSim {
             lean_pitch: 0.0,
             lean_roll: 0.0,
             shot_windup_frac: 0.0,
+            kick_style: KickStyle::Pass,
             trap_high: false,
+            trap_zone: 0,
+            dribble_foot: 1,
+            dribble_intensity: 0.0,
             dribble_kick_timer: 0.0,
         }; 22];
         for (i, p) in self.players.iter().enumerate() {
@@ -2024,7 +2192,11 @@ impl MatchSim {
                 lean_pitch: p.lean_pitch,
                 lean_roll: p.lean_roll,
                 shot_windup_frac: p.shot_windup_frac,
+                kick_style: p.kick_style,
                 trap_high: p.trap_high,
+                trap_zone: p.trap_zone,
+                dribble_foot: p.dribble_foot,
+                dribble_intensity: p.dribble_intensity,
                 dribble_kick_timer: p.dribble_kick_timer,
             };
         }
@@ -2048,6 +2220,10 @@ impl MatchSim {
     fn step_celebration(&mut self, dt: f32) {
         let scorer = self.last_scorer.unwrap_or(10);
         let s_pos = self.players[scorer].pos;
+        let conceding_team = 1 - self.replay_goal_team;
+        let conceding_atk = self.attack_dir(conceding_team);
+        let conceding_own_gx = self.own_goal_x(conceding_team);
+        let center_goal = Vec3::new(-conceding_atk * 10.0, 0.0, 0.0);
         for i in 0..22 {
             let p = &mut self.players[i];
             if !p.is_available() {
@@ -2076,15 +2252,409 @@ impl MatchSim {
                     p.anim_speed = lerp(p.anim_speed, 0.0, (dt * 8.0).min(1.0));
                 }
             } else {
-                p.vel = Vec3::ZERO;
-                p.anim_speed = lerp(p.anim_speed, 0.0, (dt * 8.0).min(1.0));
+                // 失球方不冻住：门将完成扑救起身回门线，外场球员慢步走回中圈准备开球
+                if p.action == PlayerAction::GkDiving || p.action == PlayerAction::GkDiveRecover {
+                    p.action_timer = (p.action_timer - dt).max(0.0);
+                    p.pos.y = (p.pos.y - dt * 2.4).max(0.0);
+                    p.vel = p.vel.scale((-5.0 * dt).exp());
+                    p.pos.x += p.vel.x * dt;
+                    p.pos.z += p.vel.z * dt;
+                    if p.action_timer <= 0.0 {
+                        p.pos.y = 0.0;
+                        p.action = PlayerAction::Normal;
+                    }
+                    continue;
+                }
                 p.action = PlayerAction::Normal;
+                let tgt = if p.role == PlayerRole::Gk {
+                    Vec3::new(conceding_own_gx + conceding_atk * 2.2, 0.0, 0.0)
+                } else {
+                    Vec3::new(center_goal.x + (p.slot as f32 - 5.5) * 1.4, 0.0, (p.slot as f32 - 5.5) * 2.4)
+                };
+                let to_t = tgt.sub(p.pos);
+                let dist = to_t.xz_len();
+                if dist > 1.2 {
+                    let dir = to_t.scale(1.0 / dist);
+                    let spd = if p.role == PlayerRole::Gk { 1.9 } else { 1.65 };
+                    p.vel.x = lerp(p.vel.x, dir.x * spd, (dt * 4.0).min(1.0));
+                    p.vel.z = lerp(p.vel.z, dir.z * spd, (dt * 4.0).min(1.0));
+                    p.pos.x = (p.pos.x + p.vel.x * dt).clamp(-PITCH_HALF_X + 1.5, PITCH_HALF_X - 1.5);
+                    p.pos.z = (p.pos.z + p.vel.z * dt).clamp(-PITCH_HALF_Z + 1.5, PITCH_HALF_Z - 1.5);
+                    p.facing = lerp_angle(p.facing, dir.z.atan2(dir.x), (dt * 4.5).min(1.0));
+                    let v = p.vel.xz_len();
+                    p.anim_speed = lerp(p.anim_speed, v, (dt * 6.0).min(1.0));
+                    p.anim_phase += dt * (4.0 + 0.55 * v);
+                } else {
+                    p.vel = p.vel.scale((-4.0 * dt).exp());
+                    p.anim_speed = lerp(p.anim_speed, 0.0, (dt * 5.0).min(1.0));
+                    p.anim_phase += dt * 1.8;
+                }
+                p.lean_pitch = lerp(p.lean_pitch, -0.06, (dt * 3.0).min(1.0));
             }
         }
     }
 
+    /// 死球跟进动作（出界/犯规/红黄牌/越位）：球自由滚动减速、受伤/扑救/滑铲自然收尾、
+    /// 发球手慢跑靠近发球点、犯规者停步面对裁判、其余球员慢跑调整站位、裁判快步跑向事发点。
+    fn step_dead_ball_motion(&mut self, dt: f32) {
+        self.step_ball_physics(dt, true);
+        let focus = self.dead_ball_focus;
+        let taker = self.set_piece_taker;
+        let phase = self.phase;
+        let sp_pos = self.set_piece_pos;
+        let off_idx = self.foul_offender;
+        let ref_pos = self.ref_pos;
+        let anchors = [
+            crate::ai::compute_team_anchors(self, 0),
+            crate::ai::compute_team_anchors(self, 1),
+        ];
+        let own_gxs = [self.own_goal_x(0), self.own_goal_x(1)];
+        let atks = [self.attack_dir(0), self.attack_dir(1)];
+
+        for i in 0..22 {
+            let p = &mut self.players[i];
+            if !p.is_available() {
+                continue;
+            }
+            if matches!(
+                p.action,
+                PlayerAction::Sliding
+                    | PlayerAction::Stumbled
+                    | PlayerAction::Kicking
+                    | PlayerAction::GkDiving
+                    | PlayerAction::GkDiveRecover
+                    | PlayerAction::Jumping
+                    | PlayerAction::Trapping
+                    | PlayerAction::ThrowInRelease
+            ) {
+                continue;
+            }
+            let team = i / 11;
+            let slot = i % 11;
+            let (target, spd_cap, look_pt): (Vec3, f32, Vec3) = if Some(i) == off_idx {
+                (p.pos, 0.0, ref_pos)
+            } else if i == taker && matches!(phase, MatchPhase::ThrowIn | MatchPhase::CornerKick | MatchPhase::GoalKick) {
+                (sp_pos, 3.4, sp_pos)
+            } else if p.role == PlayerRole::Gk {
+                let gx = own_gxs[team] + atks[team] * 2.2;
+                (Vec3::new(gx, 0.0, focus.z.clamp(-3.2, 3.2)), 2.2, focus)
+            } else if phase == MatchPhase::Offside && team == self.set_piece_team && i == self.set_piece_taker {
+                let own_x = p.pos.x - atks[team] * 6.0;
+                (Vec3::new(own_x, 0.0, p.pos.z), 2.4, ref_pos)
+            } else {
+                (anchors[team][slot], 2.0, focus)
+            };
+            let to_t = target.sub(p.pos);
+            let dist = to_t.xz_len();
+            if spd_cap > 0.1 && dist > 1.8 {
+                let dir = to_t.scale(1.0 / dist);
+                let desired_v = dir.scale(spd_cap.min(dist * 0.9));
+                p.vel.x = lerp(p.vel.x, desired_v.x, (dt * 4.5).min(1.0));
+                p.vel.z = lerp(p.vel.z, desired_v.z, (dt * 4.5).min(1.0));
+                p.facing = lerp_angle(p.facing, dir.z.atan2(dir.x), (dt * 5.0).min(1.0));
+            } else {
+                p.vel = p.vel.scale((-4.5 * dt).exp());
+                let to_l = look_pt.sub(p.pos);
+                if to_l.xz_len() > 0.3 {
+                    p.facing = lerp_angle(p.facing, to_l.z.atan2(to_l.x), (dt * 4.0).min(1.0));
+                }
+            }
+        }
+
+        self.step_players(dt);
+
+        // 裁判跑向犯规/出界/越位焦点（犯规场景冲刺到近距离判罚）
+        let ref_spd_cap: f32 = if off_idx.is_some() { 5.2 } else { 3.5 };
+        let stop_d: f32 = if off_idx.is_some() { 2.8 } else { 6.5 };
+        let to_f = focus.sub(self.ref_pos);
+        let fd = to_f.xz_len();
+        if fd > stop_d {
+            let v = to_f.scale(1.0 / fd * ref_spd_cap.min(fd * 1.6));
+            let s = v.xz_len();
+            self.ref_pos.x = (self.ref_pos.x + v.x * dt).clamp(-PITCH_HALF_X + 2.0, PITCH_HALF_X - 2.0);
+            self.ref_pos.z = (self.ref_pos.z + v.z * dt).clamp(-PITCH_HALF_Z + 1.5, PITCH_HALF_Z - 1.5);
+            self.ref_speed = lerp(self.ref_speed, s, (dt * 8.0).min(1.0));
+            self.ref_anim += dt * (2.6 + s * 1.38);
+        } else {
+            self.ref_speed = lerp(self.ref_speed, 0.0, (dt * 8.0).min(1.0));
+            self.ref_anim += dt * 1.8;
+        }
+        let ref_look = off_idx
+            .map(|idx| self.players[idx].pos)
+            .unwrap_or(focus)
+            .sub(self.ref_pos);
+        if ref_look.xz_len() > 0.2 {
+            self.ref_facing = lerp_angle(self.ref_facing, ref_look.z.atan2(ref_look.x), (dt * 6.0).min(1.0));
+        }
+    }
+
+    fn step_dead_ball_follow_through(&mut self, dt: f32, input: &FrameInput) {
+        self.dead_ball_timer -= dt;
+        self.step_dead_ball_motion(dt);
+        let skip = !self.title_demo && !self.cfg.auto_play && (input.pass.pressed || input.start.pressed);
+        if self.dead_ball_timer <= 0.0 || skip {
+            let phase = self.phase;
+            let team = self.set_piece_team;
+            let pos = self.set_piece_pos;
+            match phase {
+                MatchPhase::ThrowIn => self.start_throw_in(team, pos.x, pos.z),
+                MatchPhase::CornerKick => {
+                    let prev_c = self.stats[team].corners;
+                    self.start_corner_kick(team, pos.z);
+                    self.stats[team].corners = prev_c;
+                }
+                MatchPhase::GoalKick => self.start_goal_kick(team),
+                MatchPhase::FreeKick => self.start_free_kick(team, pos),
+                MatchPhase::PenaltyKick => self.start_penalty_kick(team),
+                _ => {}
+            }
+            self.camera_smooth_timer = 0.85;
+        }
+    }
+
+    /// 中场休息 / 加时换边 / 终场的持续活体动作（球自然滚停，球员慢走回通道或庆祝/握手）。
+    fn step_period_break(&mut self, dt: f32) {
+        self.step_ball_physics(dt, true);
+        let tunnel = Vec3::new(0.0, 0.0, PITCH_HALF_Z + 1.8);
+        let phase = self.phase;
+        let winner = self.winner;
+        let atks = [self.attack_dir(0), self.attack_dir(1)];
+        for i in 0..22 {
+            let p = &mut self.players[i];
+            if !p.is_available() {
+                continue;
+            }
+            if matches!(
+                p.action,
+                PlayerAction::Sliding
+                    | PlayerAction::Stumbled
+                    | PlayerAction::Kicking
+                    | PlayerAction::GkDiving
+                    | PlayerAction::GkDiveRecover
+                    | PlayerAction::Jumping
+                    | PlayerAction::ThrowInRelease
+            ) {
+                continue;
+            }
+            let (target, spd, celebrate, head_down) = match phase {
+                MatchPhase::FullTime => {
+                    if winner == Some(p.team) {
+                        let gather = Vec3::new((p.slot as f32 - 5.0) * 1.8, 0.0, (p.slot as f32 - 5.5) * 1.1);
+                        (gather, 2.3, true, false)
+                    } else if winner.is_some() {
+                        let t = Vec3::new((p.slot as f32 - 5.5) * 1.6, 0.0, tunnel.z);
+                        (t, 1.5, false, true)
+                    } else {
+                        let shake = Vec3::new((p.team as f32 * 2.0 - 1.0) * 2.6, 0.0, (p.slot as f32 - 5.5) * 1.5);
+                        (shake, 1.8, false, false)
+                    }
+                }
+                MatchPhase::ExtraTimeBreak => {
+                    let atk = atks[p.team];
+                    let gather = Vec3::new(-atk * (6.0 + (p.slot % 4) as f32 * 2.0), 0.0, (p.slot as f32 - 5.5) * 2.2);
+                    (gather, 2.1, false, false)
+                }
+                _ => {
+                    let t = Vec3::new((p.slot as f32 - 5.5) * 1.8, 0.0, tunnel.z);
+                    (t, 2.2, false, false)
+                }
+            };
+            if celebrate {
+                p.action = PlayerAction::Celebrating;
+                p.anim_phase += dt * 7.2;
+            } else {
+                p.action = PlayerAction::Normal;
+            }
+            let to_t = target.sub(p.pos);
+            let d = to_t.xz_len();
+            if d > 1.6 {
+                let dir = to_t.scale(1.0 / d);
+                p.vel.x = lerp(p.vel.x, dir.x * spd, (dt * 3.5).min(1.0));
+                p.vel.z = lerp(p.vel.z, dir.z * spd, (dt * 3.5).min(1.0));
+                p.facing = lerp_angle(p.facing, dir.z.atan2(dir.x), (dt * 4.5).min(1.0));
+            } else {
+                p.vel = p.vel.scale((-4.0 * dt).exp());
+            }
+            if head_down {
+                p.lean_pitch = lerp(p.lean_pitch, -0.10, (dt * 3.0).min(1.0));
+            }
+        }
+        self.step_players(dt);
+        // 裁判慢慢走向边线通道
+        let ref_t = if phase == MatchPhase::ExtraTimeBreak {
+            Vec3::new(0.0, 0.0, 4.0)
+        } else {
+            Vec3::new(0.0, 0.0, PITCH_HALF_Z + 0.5)
+        };
+        let to_r = ref_t.sub(self.ref_pos);
+        let rd = to_r.xz_len();
+        if rd > 1.5 {
+            let dir = to_r.scale(1.0 / rd);
+            self.ref_pos.x += dir.x * 1.8 * dt;
+            self.ref_pos.z = (self.ref_pos.z + dir.z * 1.8 * dt).clamp(-PITCH_HALF_Z - 1.5, PITCH_HALF_Z + 1.5);
+            self.ref_facing = lerp_angle(self.ref_facing, dir.z.atan2(dir.x), (dt * 4.0).min(1.0));
+            self.ref_speed = lerp(self.ref_speed, 1.8, (dt * 5.0).min(1.0));
+            self.ref_anim += dt * 4.6;
+        } else {
+            self.ref_speed = lerp(self.ref_speed, 0.0, (dt * 5.0).min(1.0));
+            self.ref_anim += dt * 1.4;
+        }
+    }
+
+    /// 定位球 Ready 阶段活体微动作（角球禁区卡位、点球门将左右晃动、任意球人墙呼吸、球门球拉开接应）。
+    fn step_set_piece_living_idle(&mut self, dt: f32) {
+        let phase = self.phase;
+        let team = self.set_piece_team;
+        let taker = self.set_piece_taker;
+        let bp = self.ball.pos;
+        let t_now = self.frame_count as f32 * FIXED_DT;
+        let target_gx = self.target_goal_x(team);
+        let own_gx = self.own_goal_x(team);
+        let team_atk = self.attack_dir(team);
+        let atks = [self.attack_dir(0), self.attack_dir(1)];
+        for i in 0..22 {
+            let p = &mut self.players[i];
+            if !p.is_available() {
+                continue;
+            }
+            if i == taker {
+                p.anim_phase += dt * 2.2;
+                p.anim_speed = lerp(p.anim_speed, 0.0, (dt * 6.0).min(1.0));
+                continue;
+            }
+            let phase_off = i as f32 * 0.93;
+            match phase {
+                MatchPhase::PenaltyKick if i == (1 - team) * 11 => {
+                    // 门将在门线上左右垫步晃动干扰罚球手
+                    let sway = (t_now * 4.8).sin() * 0.45;
+                    let target_z = sway;
+                    let dz = target_z - p.pos.z;
+                    p.vel.x = 0.0;
+                    p.vel.z = dz * 4.0;
+                    p.pos.z = (p.pos.z + p.vel.z * dt).clamp(-1.4, 1.4);
+                    p.anim_phase += dt * 6.5;
+                    p.anim_speed = (p.vel.z.abs() * 1.8).clamp(0.4, 2.5);
+                    continue;
+                }
+                MatchPhase::CornerKick | MatchPhase::FreeKick => {
+                    if p.role == PlayerRole::Gk {
+                        let gz = (bp.z * 0.06 + (t_now * 2.0 + phase_off).sin() * 0.25).clamp(-2.2, 2.2);
+                        p.pos.z = lerp(p.pos.z, gz, (dt * 3.0).min(1.0));
+                        p.anim_phase += dt * 3.0;
+                    } else {
+                        // 禁区内小幅晃身卡位与起跑预备
+                        let amp = if phase == MatchPhase::CornerKick && p.pos.dist_xz(Vec3::new(target_gx, 0.0, 0.0)) < 22.0 {
+                            0.55
+                        } else {
+                            0.18
+                        };
+                        let vx = (t_now * 2.2 + phase_off).sin() * amp;
+                        let vz = (t_now * 1.9 + phase_off * 1.3).cos() * amp;
+                        p.pos.x = (p.pos.x + vx * dt).clamp(-PITCH_HALF_X + 1.0, PITCH_HALF_X - 1.0);
+                        p.pos.z = (p.pos.z + vz * dt).clamp(-PITCH_HALF_Z + 1.0, PITCH_HALF_Z - 1.0);
+                        p.anim_speed = (vx * vx + vz * vz).sqrt();
+                        p.anim_phase += dt * (2.2 + p.anim_speed * 2.0);
+                    }
+                    let look = bp.sub(p.pos);
+                    if look.xz_len() > 0.3 {
+                        p.facing = lerp_angle(p.facing, look.z.atan2(look.x), (dt * 4.0).min(1.0));
+                    }
+                }
+                MatchPhase::GoalKick => {
+                    if p.role != PlayerRole::Gk {
+                        let atk = atks[p.team];
+                        let push_z = (t_now * 1.4 + phase_off).sin() * 0.65;
+                        p.pos.z = (p.pos.z + push_z * dt).clamp(-PITCH_HALF_Z + 2.0, PITCH_HALF_Z - 2.0);
+                        if p.team == 1 - team {
+                            let dx = (p.pos.x - own_gx) * team_atk;
+                            if dx < PENALTY_BOX_X + 1.5 && p.pos.z.abs() < PENALTY_BOX_HALF_Z + 1.2 {
+                                p.pos.x = own_gx + team_atk * (PENALTY_BOX_X + 1.6);
+                            }
+                        } else {
+                            p.pos.x = (p.pos.x + atk * 0.35 * dt).clamp(-PITCH_HALF_X + 4.0, PITCH_HALF_X - 4.0);
+                        }
+                        p.anim_phase += dt * 2.8;
+                        p.anim_speed = 0.6;
+                    }
+                }
+                MatchPhase::PenaltyKick | MatchPhase::KickOff => {
+                    p.anim_phase += dt * 2.3;
+                    p.anim_speed = lerp(p.anim_speed, 0.0, (dt * 6.0).min(1.0));
+                    let look = bp.sub(p.pos);
+                    if look.xz_len() > 0.3 {
+                        p.facing = lerp_angle(p.facing, look.z.atan2(look.x), (dt * 3.0).min(1.0));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn begin_out_of_bounds_follow_through(
+        &mut self,
+        target_phase: MatchPhase,
+        team: usize,
+        sp_pos: Vec3,
+        title: &'static str,
+        subtitle: &'static str,
+        color: [u8; 3],
+        duration: f32,
+    ) {
+        if let Some(o) = self.ball.owner.take() {
+            self.players[o].has_ball = false;
+        }
+        self.phase = target_phase;
+        self.set_piece_stage = SetPieceStage::FollowThrough;
+        self.set_piece_team = team;
+        self.set_piece_pos = sp_pos;
+        self.dead_ball_focus = self.ball.pos;
+        self.dead_ball_timer = duration;
+        self.foul_offender = None;
+        self.advantage = None;
+        self.pass_receiver = None;
+        self.pass_lead_pos = None;
+        self.pass_target_hint = None;
+        self.preview_pass_target = None;
+        self.pending_shot = None;
+        self.charge_kind = ChargeKind::None;
+        self.charge_val = 0.0;
+        self.action_queue.clear();
+        self.cmd_state.clear_micro();
+        self.set_piece_taker = if target_phase == MatchPhase::GoalKick {
+            team * 11
+        } else {
+            self.nearest_field_player(team, sp_pos)
+        };
+        if target_phase == MatchPhase::CornerKick {
+            self.stats[team].corners += 1;
+        }
+        self.push_banner(title, subtitle, color, duration + 0.35);
+    }
+
+    /// 推进有利原则窗口：受害方进球或保持控球超时则平滑取消；丢球或出界则拉回原位判罚犯规。
+    fn step_advantage(&mut self, dt: f32) -> bool {
+        let Some(mut adv) = self.advantage else {
+            return false;
+        };
+        adv.timer -= dt;
+        let owner_team = self.ball.owner.map(|o| o / 11);
+        if owner_team == Some(adv.foul_team) {
+            self.advantage = None;
+            self.push_banner("吹回犯规", "未形成有利 · 任意球", [255, 196, 64], 1.4);
+            self.commit_foul(adv.offender, adv.victim, adv.foul_pos, adv.severe, adv.from_behind, false, false);
+            return true;
+        }
+        if adv.timer <= 0.0 {
+            self.advantage = None;
+            return false;
+        }
+        self.advantage = Some(adv);
+        false
+    }
+
     fn step_kickoff_wait(&mut self, dt: f32, input: &FrameInput) {
         self.phase_timer -= dt;
+        self.step_set_piece_living_idle(dt);
         let human_kick = self.set_piece_team == 0
             && !self.cfg.ai_home
             && (input.pass.pressed || input.shoot.pressed || input.through.pressed || input.move_vec.len() > 0.4);
@@ -2149,6 +2719,9 @@ impl MatchSim {
                     self.players[j].pos = p;
                 }
             }
+            self.step_referee(dt);
+        } else {
+            self.step_set_piece_living_idle(dt);
             self.step_referee(dt);
         }
 
@@ -2294,6 +2867,13 @@ impl MatchSim {
         self.players[taker].has_ball = false;
         self.players[taker].action = PlayerAction::Kicking;
         self.players[taker].action_timer = 0.34;
+        self.players[taker].kick_style = match phase {
+            MatchPhase::PenaltyKick => KickStyle::Shot,
+            MatchPhase::FreeKick if is_shot => KickStyle::Shot,
+            MatchPhase::FreeKick if is_loft => KickStyle::LongPass,
+            MatchPhase::CornerKick | MatchPhase::GoalKick => KickStyle::LongPass,
+            _ => KickStyle::Pass,
+        };
         self.push_sfx(Sfx::WhistleShort);
 
         match phase {
@@ -2352,6 +2932,8 @@ impl MatchSim {
                 let spin_y = self.ball.pos.z.signum() * 7.0;
                 self.kick_ball(taker, to_box.scale(speed).add(Vec3::new(0.0, 7.4 + power * 3.0, 0.0)), Vec3::new(0.0, spin_y, 0.0), false, false);
                 self.ball.pass_team = Some(team);
+                // FIFA 第 11 条：角球直接接球无越位
+                self.ball.offside_mask = 0;
                 self.assign_pass_receiver(team, taker, None);
             }
             MatchPhase::GoalKick => {
@@ -2369,6 +2951,8 @@ impl MatchSim {
                     self.players[taker].action_timer = 0.42;
                     self.players[taker].kick_cd = 0.70;
                     self.ball.pass_team = Some(team);
+                    // FIFA 第 11 条：球门球直接接球无越位
+                    self.ball.offside_mask = 0;
                     self.assign_pass_receiver(team, taker, pref);
             }
             MatchPhase::ThrowIn => {
@@ -2637,11 +3221,19 @@ impl MatchSim {
         };
         if self.match_clock_secs >= half_end {
             if self.stoppage_secs == 0.0 {
-                self.stoppage_secs = 120.0; // +2 分钟伤停补时
+                let mins = (self.stoppage_accum_secs / 60.0).ceil().clamp(1.0, 5.0);
+                self.stoppage_secs = mins * 60.0;
             }
             if self.match_clock_secs >= half_end + self.stoppage_secs {
-                self.handle_period_end();
-                return;
+                // FIFA 第 7 条：补时到点但最后一次进攻/射门仍在进行时，延后吹哨（最多再给 90 虚拟秒）
+                let final_attack_active = self.match_clock_secs < half_end + self.stoppage_secs + 90.0
+                    && ((self.ball.was_shot && self.ball.owner.is_none())
+                        || (self.ball.pos.x.abs() > PITCH_HALF_X - 24.0
+                            && self.ball.pos.x * self.ball.vel.x > 0.0));
+                if !final_attack_active {
+                    self.handle_period_end();
+                    return;
+                }
             }
         }
 
@@ -2750,6 +3342,18 @@ impl MatchSim {
         // 球权争夺、停球、守门员扑救与越位判定
         self.resolve_ball_interactions(dt, prev_ball_pos);
 
+        // FIFA 第 5 条：推进有利原则窗口（若丢球则吹回犯规地点）
+        if self.phase == MatchPhase::Playing && self.step_advantage(dt) {
+            return;
+        }
+
+        // M4.2: 推进微操指令倒计时并在丢球瞬间自动清零进攻类指令（仅在有指令且非快路径训练时执行）
+        if !self.cfg.fast_headless && !self.cmd_state.is_default() {
+            let mut cmd_state = self.cmd_state;
+            cmd_state.tick(self, dt);
+            self.cmd_state = cmd_state;
+        }
+
         // 裁判跑位
         self.step_referee(dt);
 
@@ -2778,7 +3382,10 @@ impl MatchSim {
                     self.half = 3;
                     self.match_clock_secs = 90.0 * 60.0;
                     self.stoppage_secs = 0.0;
+                    self.stoppage_accum_secs = 0.0;
+                    self.advantage = None;
                     self.setup_kickoff(self.kickoff_team, true);
+                    self.camera_smooth_timer = 0.9;
                     self.push_sfx(Sfx::WhistleDouble);
                     self.push_banner("加时赛", "EXTRA TIME", [255, 196, 64], 2.5);
                 } else if self.score[0] == self.score[1] && self.cfg.penalties_enabled && !self.title_demo {
@@ -3112,9 +3719,39 @@ impl MatchSim {
                     self.players[idx].stamina = (self.players[idx].stamina - dt * 0.042).max(0.0);
                 }
             } else if !has_ball && !team_has_or_receiving && input.pass.held {
-                // 防守按住 × 自动上抢逼防持球人：全速扑向球的预测点
+                // 防守按住 × 自动上抢逼防持球人：若被持球人身体遮挡则提前侧切超车至球前，避免在背后左右摆动
+                let p_pos = self.players[idx].pos;
                 let bp = self.ball.pos.add(self.ball.vel.scale(0.10));
-                let dir = bp.sub(self.players[idx].pos).normalize_or_zero();
+                let target = if let Some(o) = self.ball.owner {
+                    if o / 11 != 0 {
+                        let o_pos = self.players[o].pos;
+                        let o_vel = self.players[o].vel;
+                        let lead_bp = if o_vel.dot(self.players[o].forward()) > 1.2 {
+                            bp.add(o_vel.scale(0.28))
+                        } else {
+                            bp
+                        };
+                        if segment_blocked_by_player(p_pos, bp, o_pos, PLAYER_RADIUS * 0.90) {
+                            let to_o = o_pos.sub(p_pos).normalize_or(Vec3::X);
+                            let side = Vec3::new(-to_o.z, 0.0, to_o.x);
+                            let sgn = if (p_pos.z - o_pos.z).abs() > 0.12 {
+                                (p_pos.z - o_pos.z).signum()
+                            } else if (bp.z - o_pos.z) >= 0.0 {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                            lead_bp.add(side.scale(sgn * 0.95))
+                        } else {
+                            lead_bp
+                        }
+                    } else {
+                        bp
+                    }
+                } else {
+                    bp
+                };
+                let dir = target.sub(p_pos).normalize_or_zero();
                 let spd = self.players[idx].move_speed_cap(true, false);
                 self.players[idx].steer_with_inertia(dir, spd, dt, None);
             } else if !is_kicking {
@@ -3140,11 +3777,17 @@ impl MatchSim {
                     )
                 {
                     let def = self.players[idx].defense;
-                    let reach_ball = 0.86 + def * 0.42;
-                    let reach_owner = 1.08 + def * 0.40;
+                    let reach_ball = 0.72 + def * 0.24;
+                    let reach_owner = reach_ball + 0.95;
                     let d_ball = self.players[idx].pos.dist_xz(self.ball.pos);
                     let d_owner = self.players[idx].pos.dist_xz(self.players[owner].pos);
-                    if d_ball <= reach_ball && d_owner <= reach_owner {
+                    let blocked = segment_blocked_by_player(
+                        self.players[idx].pos,
+                        self.ball.pos,
+                        self.players[owner].pos,
+                        PLAYER_RADIUS * 0.78,
+                    );
+                    if d_ball <= reach_ball && d_owner <= reach_owner && self.ball.pos.y <= 0.68 && !blocked {
                         self.attempt_standing_tackle(idx);
                     }
                 }
@@ -3542,16 +4185,24 @@ impl MatchSim {
             .normalize_or(target_dir)
     }
 
+    /// 计算出球方向与球员当前朝向的偏轴惩罚系数（0.0=正对目标 ≤~31°；~0.46=侧身 90°；1.0=背身 180°）。
+    #[inline]
+    fn kick_off_axis(body_fwd: Vec3, kick_dir: Vec3) -> f32 {
+        let align = body_fwd.dot(kick_dir).clamp(-1.0, 1.0);
+        ((0.85 - align) / 1.85).clamp(0.0, 1.0)
+    }
+
     pub fn perform_pass(&mut self, passer: usize, input_dir: Vec2, power: f32, is_through: bool, lofted: bool) {
         let tuning = self.ball_tuning;
         self.pass_lead_pos = None;
         let team = self.players[passer].team;
+        let body_fwd = self.players[passer].forward();
         let is_human = team == 0 && !self.cfg.ai_home;
         let mode = if is_human { self.cfg.pass_mode } else { PassMode::Auto };
         let raw_dir = if input_dir.len() > 0.1 {
             Vec3::new(input_dir.x, 0.0, input_dir.y).normalize_or_zero()
         } else {
-            self.players[passer].forward()
+            body_fwd
         };
         let target = self.find_pass_target_with_mode(passer, input_dir, power, is_through, false, mode);
         let acc = self.players[passer].pass;
@@ -3677,34 +4328,50 @@ impl MatchSim {
                 };
                 // 记住真实落点：接球人前插跑向该点迎球，而不是回身/原地在脚下等球
                 self.pass_lead_pos = Some(lead_pos);
-                let err = (1.0 - acc) * 0.04;
+                let off_axis = Self::kick_off_axis(body_fwd, final_dir);
+                let err = (1.0 - acc) * 0.04 + off_axis * 0.14;
                 let a = final_dir.z.atan2(final_dir.x) + self.rng.range(-err, err);
+                let p_scale = 1.0 - off_axis * 0.22;
 
                 if lofted {
                     // 挑传直塞：按提前量与弧线飞行时间设定竖直初速，再反推带空气阻力的
                     // 水平初速，让球落在提前点附近（旧公式越远越飞过头）
                     let flight_t = ((d_ball / 17.0) + 0.42).clamp(0.62, 1.55);
                     let v_y = (0.5 * GRAVITY * flight_t).clamp(6.0, 11.0);
-                    let v_h = physics::air_pass_vh_for((d_ball - 1.0).max(1.5), v_y, &tuning);
+                    let v_h = physics::air_pass_vh_for((d_ball - 1.0).max(1.5), v_y, &tuning) * p_scale;
                     (a, v_h, v_y)
                 } else {
                     // 地滚直塞带速度穿透防线：到提前点仍保持 4.8~9.5m/s（旧版仅 2.8~6.2，
                     // 球到点就软下来像“传到脚下”），接球人前插可顺势带走。
                     let arrive_v =
                         (4.8 + d_ball * 0.085 + power * 2.2 + recv_spd * 0.25).clamp(4.8, 9.5);
-                    let v0 = physics::ground_pass_v0_for(d_ball.max(1.5), arrive_v, &tuning).clamp(6.0, 56.0);
+                    let v0 = (physics::ground_pass_v0_for(d_ball.max(1.5), arrive_v, &tuning) * p_scale)
+                        .clamp(6.0, 56.0);
                     (a, v0, 0.30)
                 }
             } else {
-                let err = (1.0 - acc) * 0.08;
+                let off_axis = Self::kick_off_axis(body_fwd, raw_dir);
+                let err = (1.0 - acc) * 0.08 + off_axis * 0.14;
                 let a = raw_dir.z.atan2(raw_dir.x) + self.rng.range(-err, err);
-                let v0 = 18.5 + power * 19.5;
+                let v0 = (18.5 + power * 19.5) * (1.0 - off_axis * 0.22);
                 let v_y = if lofted { 6.2 + power * 4.4 } else { 0.32 };
                 (a, v0, v_y)
             }
         } else {
-            let dir = if let Some(ti) = target {
-                let target_dir = self.players[ti].pos.sub(self.ball.pos).normalize_or(raw_dir);
+            // 短传预测队友跑动提前量，避免球滚到跑动中队友的身后
+            let pred_target = target.map(|ti| {
+                let tp = self.players[ti].pos;
+                let tv = self.players[ti].vel;
+                let d_raw = tp.dist_xz(self.ball.pos);
+                let t_est = (d_raw / 15.0).clamp(0.08, 0.72);
+                Vec3::new(
+                    (tp.x + tv.x * t_est * 0.62).clamp(-PITCH_HALF_X + 1.2, PITCH_HALF_X - 1.2),
+                    0.0,
+                    (tp.z + tv.z * t_est * 0.62).clamp(-PITCH_HALF_Z + 1.2, PITCH_HALF_Z - 1.2),
+                )
+            });
+            let dir = if let Some(pred_pos) = pred_target {
+                let target_dir = pred_pos.sub(self.ball.pos).normalize_or(raw_dir);
                 if mode == PassMode::SemiAuto {
                     Self::semi_auto_blend(target_dir, raw_dir, 0.28)
                 } else {
@@ -3713,24 +4380,28 @@ impl MatchSim {
             } else {
                 raw_dir
             };
-            let target_dist = target.map(|ti| self.players[ti].pos.dist_xz(self.ball.pos));
+            let target_dist = pred_target.map(|p| p.dist_xz(self.ball.pos));
             let dist = target_dist.unwrap_or(14.0 + power * 24.0);
-            let err = (1.0 - acc) * match mode {
-                PassMode::Manual => 0.08,
-                PassMode::SemiAuto => 0.10,
-                PassMode::Auto => 0.13,
+            let off_axis = Self::kick_off_axis(body_fwd, dir);
+            let base_err = (1.0 - acc) * match mode {
+                PassMode::Manual => 0.05,
+                PassMode::SemiAuto => 0.06,
+                PassMode::Auto => 0.065,
             };
+            let err = base_err + off_axis * (0.14 + (1.0 - acc) * 0.14);
             let a = dir.z.atan2(dir.x) + self.rng.range(-err, err);
+            let p_scale = 1.0 - off_axis * 0.24;
             let v0 = if mode == PassMode::Manual {
-                14.5 + power * 15.0
+                (14.5 + power * 15.0) * p_scale
             } else if let Some(d_t) = target_dist {
-                // 短传力度按「目标距离 + 期望到达速度」反推草皮/空气阻尼：近距离卸力柔和，
-                // 远距离提高初速仍能带速度送到脚下（不再被 26 m/s 旧上限卡死在 26m 内）。
+                // 短传力度按「预判目标距离 + 期望到达速度」反推草皮/空气阻尼，再乘朝向衰减
                 let arrive_v = (5.0 + d_t * 0.075 + power * 2.5).clamp(5.0, 12.0);
-                physics::ground_pass_v0_for(d_t.max(1.2), arrive_v, &tuning).clamp(7.0, 48.0)
+                (physics::ground_pass_v0_for(d_t.max(1.2), arrive_v, &tuning) * p_scale)
+                    .clamp(7.0, 48.0)
             } else {
                 // 方向锥内无人（空当传球）：按蓄力想送出的距离把球滚到落点附近自然停住
-                physics::ground_pass_v0_for((dist + 2.0).max(4.0), 1.2, &tuning).clamp(7.0, 48.0)
+                (physics::ground_pass_v0_for((dist + 2.0).max(4.0), 1.2, &tuning) * p_scale)
+                    .clamp(7.0, 48.0)
             };
             let v_y = if lofted { 6.2 + power * 4.4 } else { 0.35 };
             (a, v0, v_y)
@@ -3739,6 +4410,11 @@ impl MatchSim {
         self.record_offside_snapshot(team, passer);
         self.kick_ball(passer, Vec3::new(fdir.x * speed, vy, fdir.z * speed), Vec3::ZERO, false, speed > 27.0);
         self.players[passer].action = PlayerAction::Kicking;
+        self.players[passer].kick_style = if is_through {
+            KickStyle::Through
+        } else {
+            KickStyle::Pass
+        };
         self.players[passer].action_timer = 0.28;
         self.players[passer].facing = ang;
         self.stats[team].passes += 1;
@@ -3769,6 +4445,8 @@ impl MatchSim {
         let tuning = self.ball_tuning;
         self.pass_lead_pos = None;
         let team = self.players[passer].team;
+        let body_fwd = self.players[passer].forward();
+        let acc = self.players[passer].pass;
         let is_human = team == 0 && !self.cfg.ai_home;
         let mode = if is_human { self.cfg.pass_mode } else { PassMode::Auto };
         let atk = self.attack_dir(team);
@@ -3776,15 +4454,18 @@ impl MatchSim {
         let raw_dir = if input_dir.len() > 0.1 {
             Vec3::new(input_dir.x, 0.0, input_dir.y).normalize_or_zero()
         } else {
-            self.players[passer].forward()
+            body_fwd
         };
 
         let mut target_hint = None;
-        let dir = if in_wing && mode != PassMode::Manual {
-            // 边路自动/半自动向禁区传中
+        let mut target_dist: Option<f32> = None;
+        let base_dir = if in_wing && mode != PassMode::Manual {
+            // 边路自动/半自动向禁区传中（按真实禁区落点距离反推）
             let box_x = self.target_goal_x(team) - atk * (7.5 + self.rng.range(-2.0, 3.0));
             let box_z = self.rng.range(-4.5, 4.5);
-            let cross_dir = Vec3::new(box_x - self.ball.pos.x, 0.0, box_z - self.ball.pos.z).normalize_or(raw_dir);
+            let box_pos = Vec3::new(box_x, 0.0, box_z);
+            target_dist = Some(box_pos.dist_xz(self.ball.pos));
+            let cross_dir = box_pos.sub(self.ball.pos).normalize_or(raw_dir);
             if mode == PassMode::SemiAuto {
                 Self::semi_auto_blend(cross_dir, raw_dir, 0.25)
             } else {
@@ -3792,7 +4473,17 @@ impl MatchSim {
             }
         } else if let Some(ti) = self.find_pass_target_with_mode(passer, input_dir, power, false, true, mode) {
             target_hint = Some(ti);
-            let td = self.players[ti].pos.sub(self.ball.pos).normalize_or(raw_dir);
+            let tp = self.players[ti].pos;
+            let tv = self.players[ti].vel;
+            let d_raw = tp.dist_xz(self.ball.pos);
+            let t_est = (d_raw / 18.0).clamp(0.45, 1.75);
+            let pred_pos = Vec3::new(
+                (tp.x + tv.x * t_est * 0.55).clamp(-PITCH_HALF_X + 1.5, PITCH_HALF_X - 1.5),
+                0.0,
+                (tp.z + tv.z * t_est * 0.55).clamp(-PITCH_HALF_Z + 1.5, PITCH_HALF_Z - 1.5),
+            );
+            target_dist = Some(pred_pos.dist_xz(self.ball.pos));
+            let td = pred_pos.sub(self.ball.pos).normalize_or(raw_dir);
             if mode == PassMode::SemiAuto {
                 Self::semi_auto_blend(td, raw_dir, 0.28)
             } else {
@@ -3802,10 +4493,19 @@ impl MatchSim {
             raw_dir
         };
 
-        // 高球长传：按真实出球仰角（约 32°~37°）反推带空气阻力的初速，弧顶随距离自然抬高
-        // （18m≈3.3m、36m≈7.7m、49m≈11.8m、54m≈14m），落点与蓄力预期距离一致；
-        // 低平长传保持原力度。
-        let desired_long = 18.0 + power * 36.0;
+        // 朝向偏轴惩罚：背身/侧身大角度长传将降低精度与出球力量
+        let off_axis = Self::kick_off_axis(body_fwd, base_dir);
+        let ang_err = (1.0 - acc) * 0.04 + off_axis * (0.18 + (1.0 - acc) * 0.16);
+        let ang = base_dir.z.atan2(base_dir.x) + self.rng.range(-ang_err, ang_err);
+        let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
+
+        // 高球长传：锁定目标时按真实距离解算（power 仅微调 ±2.25m），手动空当长传保持 18~54m
+        let mut desired_long = if let Some(d_t) = target_dist {
+            (d_t + (power - 0.5) * 4.5).clamp(10.0, 56.0)
+        } else {
+            18.0 + power * 36.0
+        };
+        desired_long = (desired_long * (1.0 - off_axis * 0.28)).max(8.0);
         let spin_y = if in_wing { self.ball.pos.z.signum() * 6.2 } else { 0.0 };
         // 高球长传带少量回旋（弧线更"吊"、落地不前窜），反推初速时已把旋转计入弹道
         let spin_z = if lofted { 2.5 + power * 1.5 } else { 0.0 };
@@ -3814,13 +4514,14 @@ impl MatchSim {
             let angle_deg = 32.0 + power * 5.0;
             physics::lofted_pass_velocity_for(desired_long, angle_deg, spin, &tuning)
         } else {
-            (25.5 + power * 13.5, 1.8 + power * 1.6)
+            ((25.5 + power * 13.5) * (1.0 - off_axis * 0.28), 1.8 + power * 1.6)
         };
         self.record_offside_snapshot(team, passer);
         self.kick_ball(passer, Vec3::new(dir.x * speed, vy, dir.z * speed), spin, false, true);
         self.players[passer].action = PlayerAction::Kicking;
+        self.players[passer].kick_style = KickStyle::LongPass;
         self.players[passer].action_timer = 0.34;
-        self.players[passer].facing = dir.z.atan2(dir.x);
+        self.players[passer].facing = ang;
         self.stats[team].passes += 1;
         self.stats[team].long_passes += 1;
         if self.ball.pos.x * atk > 0.0 && dir.x * atk < -0.25 {
@@ -3867,21 +4568,27 @@ impl MatchSim {
         let dist_scale = (shot_dist / 22.0).clamp(0.60, 1.65);
         let red = ((power - 0.82) / 0.18).clamp(0.0, 1.0);
         let overcharge = (power - 0.84).max(0.0) * 4.5;
-        // 即使顶级射术(acc≈0.95)也保留 0.8m 级基准散布（随距离缩放），避免"指哪打哪"
+        let body_fwd = self.players[shooter].forward();
+        let goal_dir = Vec3::new(gx - self.ball.pos.x, 0.0, aim_z - self.ball.pos.z).normalize_or(body_fwd);
+        let off_axis = Self::kick_off_axis(body_fwd, goal_dir);
+        // 即使顶级射术(acc≈0.95)也保留 0.8m 级基准散布（随距离缩放），背身/侧身起脚显著降准降力
         let err_z = ((0.85 + (1.0 - acc) * 5.0) * dist_scale
             + pressure
             + mover_err
-            + red * 0.55 * dist_scale)
+            + red * 0.55 * dist_scale
+            + off_axis * (2.6 + (1.0 - acc) * 2.4) * dist_scale)
             * if finesse { 0.82 } else { 1.0 }
             * if is_header { 1.25 } else { 1.0 };
         let target_z = aim_z + self.rng.range(-err_z, err_z);
 
         // 射高：红色力量条（HUD >=0.82 变红）=0 未进红区、1 红条蓄满。
-        //  - <=0.82（绿/黄）：目标贴地~半高 + 射术/压迫/跑动纵向误差，稳定在门框内；
-        //  - 0.88 左右：刚进红区略升高，基本仍在门内；
-        //  - 0.95+ / 满红：目标点升到横梁上方并叠加明显纵向误差，大概率/几乎必踢飞。
-        let err_y = ((1.0 - acc) * 1.6 * dist_scale + pressure * 0.45 + mover_err * 0.35 + red * 0.55)
-            .clamp(0.0, 1.6);
+        let err_y_cap = if off_axis > 0.0 { 2.4 } else { 1.6 };
+        let err_y = ((1.0 - acc) * 1.6 * dist_scale
+            + pressure * 0.45
+            + mover_err * 0.35
+            + red * 0.55
+            + off_axis * 0.95)
+            .clamp(0.0, err_y_cap);
         let target_y = if chip {
             (2.10 + power * 0.95).clamp(0.28, 4.4)
         } else if is_header {
@@ -3894,7 +4601,7 @@ impl MatchSim {
 
         let dx = gx - self.ball.pos.x;
         let dz = target_z - self.ball.pos.z;
-        let base_speed = if chip {
+        let base_speed = (if chip {
             18.5 + power * 9.5
         } else if is_header {
             // 头球力量：真实头球出球速度约 8~17m/s（旧公式最高 39m/s，比正脚背抽射还快）。
@@ -3904,7 +4611,7 @@ impl MatchSim {
             (23.5 + power * 15.5) * (0.86 + pwr_stat * 0.28)
         } else {
             (25.5 + power * 19.5) * (0.86 + pwr_stat * 0.30)
-        };
+        }) * (1.0 - off_axis * 0.28);
         let spin_y = if finesse {
             -aim_z.signum() * (11.0 + power * 6.5)
         } else {
@@ -3929,6 +4636,7 @@ impl MatchSim {
 
         self.kick_ball(shooter, vel, spin, true, !is_header && power > 0.35);
         self.players[shooter].action = if is_header { PlayerAction::Jumping } else { PlayerAction::Kicking };
+        self.players[shooter].kick_style = KickStyle::Shot;
         self.players[shooter].action_timer = 0.38;
         self.players[shooter].facing = dz.atan2(dx);
         self.stats[team].shots += 1;
@@ -4274,12 +4982,16 @@ impl MatchSim {
     pub fn attempt_standing_tackle(&mut self, tackler: usize) {
         let team = self.players[tackler].team;
         let def = self.players[tackler].defense;
-        let lunge = self.ball.pos.sub(self.players[tackler].pos).normalize_or(self.players[tackler].forward());
+        let t_pos = self.players[tackler].pos;
+        let bp = self.ball.pos;
+        let lunge = bp.sub(t_pos).normalize_or(self.players[tackler].forward());
+        self.players[tackler].facing = lunge.z.atan2(lunge.x);
         self.players[tackler].vel = self.players[tackler].vel.scale(0.55).add(lunge.scale(2.8));
         // 出脚后的收脚冷却随防守水平缩短（0.20~0.29s），贴住对手可连续尝试
         self.players[tackler].kick_cd = (0.34 - def * 0.12).clamp(0.20, 0.30);
         self.players[tackler].action = PlayerAction::Kicking;
-        self.players[tackler].action_timer = 0.2;
+        self.players[tackler].kick_style = KickStyle::Tackle;
+        self.players[tackler].action_timer = 0.20;
         let Some(owner) = self.ball.owner else {
             return;
         };
@@ -4291,20 +5003,51 @@ impl MatchSim {
         {
             return;
         }
-        let d_ball = self.players[tackler].pos.dist_xz(self.ball.pos);
-        let d_owner = self.players[tackler].pos.dist_xz(self.players[owner].pos);
-        // 抢断覆盖范围随防守水平增加：防守型球员伸脚更远（球 ~1.04~1.34m，人 ~1.25~1.54m）
-        if d_ball > 0.86 + def * 0.42 || d_owner > 1.08 + def * 0.40 {
+        // 真实高度与脚接触距离限制（禁止隔空断球）
+        if bp.y > 0.68 {
+            return;
+        }
+        let o_pos = self.players[owner].pos;
+        let d_ball = t_pos.dist_xz(bp);
+        let d_owner = t_pos.dist_xz(o_pos);
+        let reach_ball = 0.72 + def * 0.24;
+        let reach_owner = reach_ball + 0.95;
+
+        // 身体护球遮挡判定：球被持球人身体挡在后方时，无法穿身抢到球
+        if segment_blocked_by_player(t_pos, bp, o_pos, PLAYER_RADIUS * 0.78) {
+            if d_owner < PLAYER_RADIUS * 2.2 {
+                let away = o_pos.sub(t_pos).normalize_or(lunge);
+                let to_t = t_pos.sub(o_pos).normalize_or_zero();
+                let from_behind = to_t.dot(self.players[owner].forward()) < -0.35;
+                self.players[owner].vel = self.players[owner].vel.add(away.scale(1.1));
+                let foul_p = if from_behind { 0.24 } else { 0.08 };
+                if !self.cfg.practice_mode && self.rng.f32() < foul_p {
+                    self.call_foul(tackler, owner, false);
+                }
+            }
+            return;
+        }
+
+        // 抢断覆盖范围按真实伸脚触球距离判定（球 ~0.78~0.92m，人 ~1.09~1.26m）
+        if d_ball > reach_ball || d_owner > reach_owner {
             return;
         }
         // 成功率由防守水平对位盘带水平决定；同等能力约五成，强防守对弱盘带可达九成
         let owner_dribble = self.players[owner].dribble;
         let win_prob = 0.46 + (def * 1.08 - owner_dribble) * 0.85;
         if self.rng.f32() < win_prob.clamp(0.16, 0.92) {
+            let tackler_vel = self.players[tackler].vel;
             self.players[owner].has_ball = false;
             self.players[owner].action = PlayerAction::Stumbled;
             self.players[owner].action_timer = 0.42;
+            if d_owner < 1.1 {
+                let nudge = o_pos.sub(t_pos).normalize_or(lunge);
+                self.players[owner].vel = self.players[owner].vel.add(nudge.scale(1.4));
+            }
             self.ball.owner = Some(tackler);
+            // 给球施加真实出脚冲量，不瞬移球位
+            let imp = lunge.scale(2.4 + def * 0.8).add(tackler_vel.scale(0.45));
+            self.ball.vel = Vec3::new(imp.x, self.ball.vel.y.max(0.12), imp.z);
             self.players[tackler].has_ball = true;
             self.players[tackler].possession_time = 0.0;
             self.players[tackler].dribble_touch_cd = 0.26;
@@ -4312,9 +5055,14 @@ impl MatchSim {
             self.ball.last_touch_player = Some(tackler);
             self.stats[team].tackles += 1;
             self.push_sfx(Sfx::KickSoft);
-        } else if self.rng.f32() < (0.11 - def * 0.08).clamp(0.02, 0.08) && !self.cfg.practice_mode {
-            // 抢断未果的犯规率随防守水平降低；练习模式不吹罚犯规，避免打断训练节奏
-            self.call_foul(tackler, owner, false);
+        } else {
+            // 抢到半脚发生轻量侧向物理拨偏，而非将球踢到持球人身后
+            let lat = Vec3::new(-lunge.z, 0.0, lunge.x);
+            self.ball.vel = self.ball.vel.add(lat.scale(0.18));
+            if self.rng.f32() < (0.11 - def * 0.08).clamp(0.02, 0.08) && !self.cfg.practice_mode {
+                // 抢断未果的犯规率随防守水平降低；练习模式不吹罚犯规，避免打断训练节奏
+                self.call_foul(tackler, owner, false);
+            }
         }
     }
 
@@ -4348,39 +5096,162 @@ impl MatchSim {
         let off_team = offender / 11;
         let vic_team = victim / 11;
         let pos = self.players[victim].pos;
+        let own_gx = self.own_goal_x(off_team);
+        let in_box = (pos.x - own_gx).abs() < PENALTY_BOX_X && pos.z.abs() < PENALTY_BOX_HALF_Z;
+
+        // 背后铲球判定
+        let to_off = self.players[offender].pos.sub(pos).normalize_or_zero();
+        let from_behind = severe && to_off.dot(self.players[victim].forward()) < -0.35;
+
+        // DOGSO（破坏明显进球机会）：受害者在前场 30m 内且身前无对方外场后卫
+        let vic_atk = self.attack_dir(vic_team);
+        let target_gx = self.target_goal_x(vic_team);
+        let dist_to_goal = (target_gx - pos.x).abs();
+        let mut defenders_ahead = 0usize;
+        if dist_to_goal < 30.0 {
+            let vic_u = pos.x * vic_atk;
+            for s in 1..11 {
+                let di = off_team * 11 + s;
+                if self.players[di].is_available() && self.players[di].pos.x * vic_atk > vic_u + 1.5 {
+                    defenders_ahead += 1;
+                }
+            }
+        }
+        let is_dogso = dist_to_goal < 30.0 && defenders_ahead == 0;
+
+        // FIFA 第 5 条：有利原则（非禁区、非 DOGSO、受害方仍保有进攻优势时继续比赛）
+        if !self.cfg.practice_mode && !in_box && !is_dogso && self.advantage.is_none() {
+            let ball_u = self.ball.pos.x * vic_atk;
+            let owner_is_vic = self.ball.owner.map(|o| o / 11) == Some(vic_team);
+            let mut near_mate_d = f32::MAX;
+            let mut near_opp_d = f32::MAX;
+            for s in 1..11 {
+                let mi = vic_team * 11 + s;
+                if mi != victim && self.players[mi].is_available() {
+                    near_mate_d = near_mate_d.min(self.players[mi].pos.dist_xz(self.ball.pos));
+                }
+                let oi = off_team * 11 + s;
+                if oi != offender && self.players[oi].is_available() {
+                    near_opp_d = near_opp_d.min(self.players[oi].pos.dist_xz(self.ball.pos));
+                }
+            }
+            if ball_u > -12.0 && (owner_is_vic || (near_mate_d < 11.0 && near_mate_d + 1.2 < near_opp_d)) {
+                self.players[victim].action = PlayerAction::Stumbled;
+                self.players[victim].action_timer = 0.35;
+                self.advantage = Some(AdvantageState {
+                    offender,
+                    victim,
+                    foul_team: off_team,
+                    victim_team: vic_team,
+                    foul_pos: pos,
+                    severe,
+                    from_behind,
+                    timer: 2.4,
+                });
+                self.push_banner("有利原则 ADVANTAGE", "继续进攻", [120, 238, 165], 1.5);
+                return;
+            }
+        }
+
+        self.commit_foul(offender, victim, pos, severe, from_behind, is_dogso, in_box);
+    }
+
+    fn commit_foul(
+        &mut self,
+        offender: usize,
+        victim: usize,
+        pos: Vec3,
+        severe: bool,
+        from_behind: bool,
+        is_dogso: bool,
+        in_box: bool,
+    ) {
+        let off_team = offender / 11;
+        let vic_team = victim / 11;
         self.stats[off_team].fouls += 1;
+        self.stoppage_accum_secs += 25.0;
         self.players[victim].action = PlayerAction::Stumbled;
-        self.players[victim].action_timer = 0.85;
+        self.players[victim].action_timer = 0.95;
+        self.players[victim].has_ball = false;
+        if let Some(o) = self.ball.owner.take() {
+            self.players[o].has_ball = false;
+            self.ball.vel = self.players[o].vel.scale(0.35).add(Vec3::new(0.0, 0.3, 0.0));
+        }
+        self.pass_receiver = None;
+        self.pass_lead_pos = None;
+        self.pending_shot = None;
+        self.charge_kind = ChargeKind::None;
+        self.charge_val = 0.0;
+        self.action_queue.clear();
+        self.cmd_state.clear_micro();
         self.push_sfx(Sfx::WhistleShort);
         self.push_sfx(Sfx::CrowdBoo);
 
-        // 红黄牌判定
-        if severe && self.rng.f32() < 0.42 {
+        // 红黄牌判定（含 FIFA 第 12 条 DOGSO 规则：禁区外直红，禁区内降为黄牌+点球）
+        let mut card_shown = false;
+        if is_dogso && !in_box && !self.players[offender].red_card {
+            self.players[offender].red_card = true;
+            self.stats[off_team].red_cards += 1;
+            self.stoppage_accum_secs += 20.0;
+            card_shown = true;
+            self.push_banner("直红 RED CARD", "破坏明显进球机会", [255, 64, 64], 2.4);
+        } else if in_box && is_dogso && !self.players[offender].red_card {
             self.players[offender].yellow_cards += 1;
             self.stats[off_team].yellow_cards += 1;
+            self.stoppage_accum_secs += 15.0;
+            card_shown = true;
             if self.players[offender].yellow_cards >= 2 {
                 self.players[offender].red_card = true;
                 self.stats[off_team].red_cards += 1;
-                self.push_banner("红牌 RED CARD", self.players[offender].name, [255, 64, 64], 2.2);
+                self.push_banner("两黄变一红 RED", self.players[offender].name, [255, 64, 64], 2.3);
             } else {
-                self.push_banner("黄牌 YELLOW CARD", self.players[offender].name, [255, 224, 48], 1.8);
+                self.push_banner("黄牌+点球 YELLOW", self.players[offender].name, [255, 224, 48], 2.0);
+            }
+        } else if severe {
+            let direct_red = from_behind && self.rng.f32() < 0.15;
+            let yellow_prob = if from_behind { 0.65 } else { 0.42 };
+            if direct_red && !self.players[offender].red_card {
+                self.players[offender].red_card = true;
+                self.stats[off_team].red_cards += 1;
+                self.stoppage_accum_secs += 20.0;
+                card_shown = true;
+                self.push_banner("直红 RED CARD", "背后恶劣铲球", [255, 64, 64], 2.4);
+            } else if self.rng.f32() < yellow_prob {
+                self.players[offender].yellow_cards += 1;
+                self.stats[off_team].yellow_cards += 1;
+                self.stoppage_accum_secs += 15.0;
+                card_shown = true;
+                if self.players[offender].yellow_cards >= 2 {
+                    self.players[offender].red_card = true;
+                    self.stats[off_team].red_cards += 1;
+                    self.push_banner("红牌 RED CARD", self.players[offender].name, [255, 64, 64], 2.2);
+                } else {
+                    self.push_banner("黄牌 YELLOW CARD", self.players[offender].name, [255, 224, 48], 1.8);
+                }
+            } else {
+                self.push_banner("犯规 FOUL", if vic_team == 0 { "主队任意球" } else { "客队任意球" }, [255, 190, 64], 1.5);
             }
         } else {
             self.push_banner("犯规 FOUL", if vic_team == 0 { "主队任意球" } else { "客队任意球" }, [255, 190, 64], 1.5);
         }
 
-        // 判定是否在禁区内犯规 -> 点球！
-        let own_gx = self.own_goal_x(off_team);
-        let in_box = (pos.x - own_gx).abs() < PENALTY_BOX_X && pos.z.abs() < PENALTY_BOX_HALF_Z;
-        if in_box {
-            self.start_penalty_kick(vic_team);
+        self.phase = if in_box {
+            MatchPhase::PenaltyKick
         } else {
-            self.start_free_kick(vic_team, pos);
-        }
+            MatchPhase::FreeKick
+        };
+        self.set_piece_stage = SetPieceStage::FollowThrough;
+        self.set_piece_team = vic_team;
+        self.set_piece_pos = pos;
+        self.dead_ball_focus = pos;
+        self.foul_offender = Some(offender);
+        self.dead_ball_timer = if card_shown { 1.75 } else { 1.35 };
     }
 
     pub fn start_penalty_kick(&mut self, team: usize) {
         self.phase = MatchPhase::PenaltyKick;
+        self.set_piece_stage = SetPieceStage::Ready;
+        self.foul_offender = None;
         self.phase_timer = 1.6;
         self.set_piece_team = team;
         self.pass_receiver = None;
@@ -4407,6 +5278,7 @@ impl MatchSim {
             p.lean_roll = 0.0;
             p.shot_windup_frac = 0.0;
             p.trap_high = false;
+            p.trap_zone = 0;
             p.dribble_touch_cd = 0.0;
             p.possession_time = 0.0;
             p.ai_cached_target = Vec3::ZERO;
@@ -4432,6 +5304,8 @@ impl MatchSim {
 
     pub fn start_free_kick(&mut self, team: usize, pos: Vec3) {
         self.phase = MatchPhase::FreeKick;
+        self.set_piece_stage = SetPieceStage::Ready;
+        self.foul_offender = None;
         self.phase_timer = 1.5;
         self.set_piece_team = team;
         self.pass_receiver = None;
@@ -4439,6 +5313,7 @@ impl MatchSim {
         self.pass_target_hint = None;
         self.pending_shot = None;
         self.last_set_piece = SetPieceKind::FreeKick;
+        self.cmd_state.clear_micro();
         let clamped = Vec3::new(
             pos.x.clamp(-PITCH_HALF_X + 3.0, PITCH_HALF_X - 3.0),
             BALL_RADIUS,
@@ -4463,6 +5338,7 @@ impl MatchSim {
             p.lean_roll = 0.0;
             p.shot_windup_frac = 0.0;
             p.trap_high = false;
+            p.trap_zone = 0;
             p.dribble_touch_cd = 0.0;
             p.possession_time = 0.0;
             p.ai_cached_target = Vec3::ZERO;
@@ -4500,6 +5376,8 @@ impl MatchSim {
 
     pub fn start_throw_in(&mut self, team: usize, x: f32, side_z: f32) {
         self.phase = MatchPhase::ThrowIn;
+        self.set_piece_stage = SetPieceStage::Ready;
+        self.foul_offender = None;
         self.phase_timer = 1.65;
         self.set_piece_team = team;
         self.pass_receiver = None;
@@ -4508,6 +5386,7 @@ impl MatchSim {
         self.preview_pass_target = None;
         self.pending_shot = None;
         self.last_set_piece = SetPieceKind::ThrowIn;
+        self.cmd_state.clear_micro();
         let side_sign = if side_z >= 0.0 { 1.0 } else { -1.0 };
         let inbound = -side_sign;
         let atk = self.attack_dir(team);
@@ -4528,6 +5407,7 @@ impl MatchSim {
             p.lean_roll = 0.0;
             p.shot_windup_frac = 0.0;
             p.trap_high = false;
+            p.trap_zone = 0;
             p.dribble_touch_cd = 0.0;
             p.possession_time = 0.0;
             p.ai_cached_target = Vec3::ZERO;
@@ -4648,6 +5528,8 @@ impl MatchSim {
 
     pub fn start_corner_kick(&mut self, team: usize, side_z: f32) {
         self.phase = MatchPhase::CornerKick;
+        self.set_piece_stage = SetPieceStage::Ready;
+        self.foul_offender = None;
         self.phase_timer = 1.3;
         self.set_piece_team = team;
         self.pass_receiver = None;
@@ -4655,6 +5537,7 @@ impl MatchSim {
         self.pass_target_hint = None;
         self.pending_shot = None;
         self.last_set_piece = SetPieceKind::CornerKick;
+        self.cmd_state.clear_micro();
         self.stats[team].corners += 1;
         let atk = self.attack_dir(team);
         let pos = Vec3::new(atk * (PITCH_HALF_X - 0.6), BALL_RADIUS, side_z.signum() * (PITCH_HALF_Z - 0.6));
@@ -4674,6 +5557,7 @@ impl MatchSim {
             p.lean_roll = 0.0;
             p.shot_windup_frac = 0.0;
             p.trap_high = false;
+            p.trap_zone = 0;
             p.dribble_touch_cd = 0.0;
             p.possession_time = 0.0;
             p.ai_cached_target = Vec3::ZERO;
@@ -4694,6 +5578,25 @@ impl MatchSim {
                 p.pos = Vec3::new(atk * (PITCH_HALF_X - 7.5 - slot_off * 1.6), 0.0, (slot_off - 1.5) * 3.0);
             }
         }
+        // FIFA 第 17 条：角球开出前对手须距角球点至少 9.15m
+        let opp = 1 - team;
+        for s in 1..11 {
+            let j = opp * 11 + s;
+            if !self.players[j].is_available() {
+                continue;
+            }
+            if self.players[j].pos.dist_xz(pos) < 9.15 {
+                let away = self.players[j]
+                    .pos
+                    .sub(pos)
+                    .normalize_or(Vec3::new(-atk, 0.0, -side_z.signum()));
+                let mut np = pos.add(away.scale(9.4));
+                np.x = np.x.clamp(-PITCH_HALF_X + 1.2, PITCH_HALF_X - 1.2);
+                np.z = np.z.clamp(-PITCH_HALF_Z + 1.2, PITCH_HALF_Z - 1.2);
+                np.y = 0.0;
+                self.players[j].pos = np;
+            }
+        }
         if team == 0 {
             self.active_home = taker;
         }
@@ -4702,6 +5605,8 @@ impl MatchSim {
 
     pub fn start_goal_kick(&mut self, team: usize) {
         self.phase = MatchPhase::GoalKick;
+        self.set_piece_stage = SetPieceStage::Ready;
+        self.foul_offender = None;
         self.phase_timer = 0.95;
         self.set_piece_team = team;
         self.pass_receiver = None;
@@ -4709,6 +5614,7 @@ impl MatchSim {
         self.pass_target_hint = None;
         self.pending_shot = None;
         self.last_set_piece = SetPieceKind::GoalKick;
+        self.cmd_state.clear_micro();
         let atk = self.attack_dir(team);
         let pos = Vec3::new(-atk * (PITCH_HALF_X - GOAL_BOX_X), BALL_RADIUS, 0.0);
         self.set_piece_pos = pos;
@@ -4726,6 +5632,7 @@ impl MatchSim {
             p.lean_roll = 0.0;
             p.shot_windup_frac = 0.0;
             p.trap_high = false;
+            p.trap_zone = 0;
             p.dribble_touch_cd = 0.0;
             p.possession_time = 0.0;
             p.ai_cached_target = Vec3::ZERO;
@@ -4733,6 +5640,19 @@ impl MatchSim {
         self.players[taker].pos = Vec3::new(pos.x - atk * 1.3, 0.0, 0.0);
         self.players[taker].facing = self.set_piece_aim;
         self.players[taker].action = PlayerAction::SetPiece;
+        // FIFA 第 16 条：球门球开出前对手不得留在踢球方禁区内
+        let opp = 1 - team;
+        let own_gx = self.own_goal_x(team);
+        for s in 1..11 {
+            let j = opp * 11 + s;
+            if !self.players[j].is_available() {
+                continue;
+            }
+            let in_x = (self.players[j].pos.x - own_gx) * atk;
+            if in_x < PENALTY_BOX_X + 1.5 && self.players[j].pos.z.abs() < PENALTY_BOX_HALF_Z + 1.2 {
+                self.players[j].pos.x = own_gx + atk * (PENALTY_BOX_X + 1.8);
+            }
+        }
         if team == 0 {
             // 守门员由 AI 自主开球，玩家光标留在最近场内球员
             self.active_home = self.nearest_field_player(0, pos);
@@ -4799,6 +5719,16 @@ impl MatchSim {
         for i in 0..22 {
             let p = &mut self.players[i];
             if !p.is_available() {
+                // 被罚下红牌球员缓慢走向边线离场（渲染端在离场前保持可见）
+                if p.active && p.red_card && p.pos.z.abs() < PITCH_HALF_Z + 1.8 {
+                    let side = if p.pos.z >= 0.0 { 1.0 } else { -1.0 };
+                    p.vel = Vec3::new(0.0, 0.0, side * 2.3);
+                    p.pos.z += p.vel.z * dt;
+                    p.facing = lerp_angle(p.facing, side * FRAC_PI_2, (dt * 4.0).min(1.0));
+                    p.anim_speed = 2.3;
+                    p.anim_phase += dt * 5.2;
+                    p.lean_pitch = lerp(p.lean_pitch, -0.10, (dt * 3.0).min(1.0));
+                }
                 continue;
             }
             p.kick_cd = (p.kick_cd - dt).max(0.0);
@@ -4840,6 +5770,7 @@ impl MatchSim {
                         }
                         if p.action == PlayerAction::Trapping {
                             p.trap_high = false;
+                            p.trap_zone = 0;
                         }
                         p.action = PlayerAction::Normal;
                     }
@@ -4965,7 +5896,7 @@ impl MatchSim {
             }
         }
 
-        // 球员间柔和分离 + 铲球犯规检查
+        // 球员间质量加权刚体分离 + 真实动量守恒碰撞 + 铲球犯规检查
         for i in 0..22 {
             if !self.players[i].is_available() {
                 continue;
@@ -4982,18 +5913,36 @@ impl MatchSim {
                     let d = d2.sqrt();
                     let nx = dx / d;
                     let nz = dz / d;
-                    let push = (min_d - d) * 0.5;
-                    self.players[i].pos.x -= nx * push;
-                    self.players[i].pos.z -= nz * push;
-                    self.players[j].pos.x += nx * push;
-                    self.players[j].pos.z += nz * push;
+                    let mi = self.players[i].mass_index();
+                    let mj = self.players[j].mass_index();
+                    let wi = mj / (mi + mj);
+                    let wj = mi / (mi + mj);
+                    let overlap = min_d - d;
+                    self.players[i].pos.x -= nx * overlap * wi;
+                    self.players[i].pos.z -= nz * overlap * wi;
+                    self.players[j].pos.x += nx * overlap * wj;
+                    self.players[j].pos.z += nz * overlap * wj;
 
-                    // 铲球命中判定（门将抱球受规则保护不可抢断）
-                    if self.players[i].team != self.players[j].team {
+                    let (vix, viz) = (self.players[i].vel.x, self.players[i].vel.z);
+                    let (vjx, vjz) = (self.players[j].vel.x, self.players[j].vel.z);
+                    let closing = (vix - vjx) * nx + (viz - vjz) * nz;
+
+                    // 铲球鞋尖触球判定（仅比赛进行中触发）
+                    if self.phase == MatchPhase::Playing && self.players[i].team != self.players[j].team {
                         if self.players[i].action == PlayerAction::Sliding
                             && self.players[j].action == PlayerAction::Normal
                         {
-                            if self.players[j].has_ball && self.players[i].pos.dist_xz(bp) > 0.98 {
+                            let slide_dir = self.players[i].forward();
+                            let boot_tip = self.players[i].pos.add(slide_dir.scale(0.72));
+                            let clean_hit = (boot_tip.dist_xz(bp) < 0.46
+                                || self.players[i].pos.dist_xz(bp) < 0.62)
+                                && !segment_blocked_by_player(
+                                    self.players[i].pos,
+                                    bp,
+                                    self.players[j].pos,
+                                    PLAYER_RADIUS * 0.78,
+                                );
+                            if self.players[j].has_ball && !clean_hit {
                                 self.call_foul(i, j, true);
                                 return;
                             } else if self.players[j].has_ball {
@@ -5001,12 +5950,26 @@ impl MatchSim {
                                 self.players[j].action = PlayerAction::Stumbled;
                                 self.players[j].action_timer = 0.55;
                                 self.ball.owner = None;
-                                self.ball.vel = Vec3::new(nx * 6.5, 1.0, nz * 6.5);
+                                self.ball.vel = slide_dir.scale(7.2).add(Vec3::new(0.0, 0.85, 0.0));
                                 self.ball.last_touch_team = self.players[i].team;
+                                self.ball.last_touch_player = Some(i);
                                 self.push_sfx(Sfx::KickSoft);
+                                continue;
                             }
-                        } else if self.players[j].action == PlayerAction::Sliding && self.players[i].action == PlayerAction::Normal {
-                            if self.players[i].has_ball && self.players[j].pos.dist_xz(bp) > 0.98 {
+                        } else if self.players[j].action == PlayerAction::Sliding
+                            && self.players[i].action == PlayerAction::Normal
+                        {
+                            let slide_dir = self.players[j].forward();
+                            let boot_tip = self.players[j].pos.add(slide_dir.scale(0.72));
+                            let clean_hit = (boot_tip.dist_xz(bp) < 0.46
+                                || self.players[j].pos.dist_xz(bp) < 0.62)
+                                && !segment_blocked_by_player(
+                                    self.players[j].pos,
+                                    bp,
+                                    self.players[i].pos,
+                                    PLAYER_RADIUS * 0.78,
+                                );
+                            if self.players[i].has_ball && !clean_hit {
                                 self.call_foul(j, i, true);
                                 return;
                             } else if self.players[i].has_ball {
@@ -5014,49 +5977,80 @@ impl MatchSim {
                                 self.players[i].action = PlayerAction::Stumbled;
                                 self.players[i].action_timer = 0.55;
                                 self.ball.owner = None;
-                                self.ball.vel = Vec3::new(-nx * 6.5, 1.0, -nz * 6.5);
+                                self.ball.vel = slide_dir.scale(7.2).add(Vec3::new(0.0, 0.85, 0.0));
                                 self.ball.last_touch_team = self.players[j].team;
+                                self.ball.last_touch_player = Some(j);
+                                self.push_sfx(Sfx::KickSoft);
+                                continue;
+                            }
+                        }
+                    }
+
+                    let is_offball_shoulder = self.phase == MatchPhase::Playing
+                        && self.players[i].team != self.players[j].team
+                        && self.players[i].action == PlayerAction::Normal
+                        && self.players[j].action == PlayerAction::Normal
+                        && !self.players[i].has_ball
+                        && !self.players[j].has_ball
+                        && self.players[i].role != PlayerRole::Gk
+                        && self.players[j].role != PlayerRole::Gk;
+
+                    if is_offball_shoulder {
+                        // 阶段 3.3 无球贴身对抗动量交换（保留 bump_cd 冷却保护）
+                        if self.players[i].bump_cd <= 0.0
+                            && self.players[j].bump_cd <= 0.0
+                            && closing > 2.4
+                        {
+                            let jimp = (1.0 + 0.10) * closing / (1.0 / mi + 1.0 / mj);
+                            let di = jimp / mi;
+                            let dj = jimp / mj;
+                            self.players[i].vel.x -= nx * di;
+                            self.players[i].vel.z -= nz * di;
+                            self.players[j].vel.x += nx * dj;
+                            self.players[j].vel.z += nz * dj;
+                            self.players[i].bump_cd = 0.85;
+                            self.players[j].bump_cd = 0.85;
+                            if di > 1.0 && mi < mj {
+                                self.players[i].action = PlayerAction::Stumbled;
+                                self.players[i].action_timer = 0.40;
+                            }
+                            if dj > 1.0 && mj <= mi {
+                                self.players[j].action = PlayerAction::Stumbled;
+                                self.players[j].action_timer = 0.40;
+                            }
+                            if di > 1.0 || dj > 1.0 {
                                 self.push_sfx(Sfx::KickSoft);
                             }
-                        } else if self.players[i].action == PlayerAction::Normal
-                            && self.players[j].action == PlayerAction::Normal
-                            && !self.players[i].has_ball
-                            && !self.players[j].has_ball
-                            && self.players[i].bump_cd <= 0.0
-                            && self.players[j].bump_cd <= 0.0
-                            && self.players[i].role != PlayerRole::Gk
-                            && self.players[j].role != PlayerRole::Gk
-                        {
-                            // 阶段 3.3 无球贴身对抗动量交换：非铲球、双方正常跑动且迎面接近时，
-                            // 按质量指数（防守/头球/速度派生）做一维冲量碰撞（e=0.10），
-                            // 轻的一方被顶开更远且可能踉跄；**不改变球权**。
-                            // 持球人/上抢者的贴身碰撞仍走既有抢断、护球与概率判定（避免破坏自动逼抢手感）。
-                            let (vix, viz) = (self.players[i].vel.x, self.players[i].vel.z);
-                            let (vjx, vjz) = (self.players[j].vel.x, self.players[j].vel.z);
-                            let closing = (vix - vjx) * nx + (viz - vjz) * nz;
-                            if closing > 2.4 {
-                                let mi = self.players[i].mass_index();
-                                let mj = self.players[j].mass_index();
-                                let jimp = (1.0 + 0.10) * closing / (1.0 / mi + 1.0 / mj);
-                                let di = jimp / mi;
-                                let dj = jimp / mj;
-                                self.players[i].vel.x -= nx * di;
-                                self.players[i].vel.z -= nz * di;
-                                self.players[j].vel.x += nx * dj;
-                                self.players[j].vel.z += nz * dj;
-                                self.players[i].bump_cd = 0.85;
-                                self.players[j].bump_cd = 0.85;
-                                if di > 1.0 && mi < mj {
-                                    self.players[i].action = PlayerAction::Stumbled;
-                                    self.players[i].action_timer = 0.40;
-                                }
-                                if dj > 1.0 && mj <= mi {
-                                    self.players[j].action = PlayerAction::Stumbled;
-                                    self.players[j].action_timer = 0.40;
-                                }
-                                if di > 1.0 || dj > 1.0 {
-                                    self.push_sfx(Sfx::KickSoft);
-                                }
+                        }
+                    } else if closing > 0.15 {
+                        // 其余所有球员重叠碰撞（持球人 vs 防守者、队友之间、中低速贴身挤压）
+                        let jimp = (1.0 + 0.08) * closing / (1.0 / mi + 1.0 / mj);
+                        let di = jimp / mi;
+                        let dj = jimp / mj;
+                        self.players[i].vel.x -= nx * di;
+                        self.players[i].vel.z -= nz * di;
+                        self.players[j].vel.x += nx * dj;
+                        self.players[j].vel.z += nz * dj;
+
+                        if self.players[i].team != self.players[j].team {
+                            // 对抗时附加切向卡位摩擦，避免贴身穿行毫无阻力
+                            let tx = -nz;
+                            let tz = nx;
+                            let rv_t = (vix - vjx) * tx + (viz - vjz) * tz;
+                            let ft = rv_t * 0.03;
+                            self.players[i].vel.x -= tx * ft * wi;
+                            self.players[i].vel.z -= tz * ft * wi;
+                            self.players[j].vel.x += tx * ft * wj;
+                            self.players[j].vel.z += tz * ft * wj;
+
+                            if (self.players[i].has_ball || self.players[j].has_ball)
+                                && closing > 2.8
+                                && self.players[i].bump_cd <= 0.0
+                                && self.players[j].bump_cd <= 0.0
+                            {
+                                self.players[i].bump_cd = 0.55;
+                                self.players[j].bump_cd = 0.55;
+                                self.push_sfx(Sfx::KickSoft);
                             }
                         }
                     }
@@ -5130,23 +6124,39 @@ impl MatchSim {
             }
 
             if p_action == PlayerAction::Trapping {
-                // 真实停球缓冲与高空回落过程（重力落体 + 草皮摩擦缓冲，不强制瞬移夹持）
+                // 真实停球缓冲与高空回落过程（分脚内侧/大腿/胸部三段卸力，不强制瞬移夹持）
+                let p_trap_zone = self.players[owner].trap_zone;
+                let p_spd = p_vel.xz_len();
                 self.ball.vel.y -= GRAVITY * dt;
-                // 脚部缓冲吸能：球的水平速度跟随球员重心同步减速（相对速度快速衰减），
-                // 球员收脚刹停时球也同步停住，不再带着惯性从脚边弹开。
-                let rel_x = self.ball.vel.x - p_vel.x;
-                let rel_z = self.ball.vel.z - p_vel.z;
-                let absorb = (-dt * 22.0).exp();
-                self.ball.vel.x = p_vel.x + rel_x * absorb;
-                self.ball.vel.z = p_vel.z + rel_z * absorb;
-                let fric = (-dt * 3.5).exp();
+                // 胸部/大腿停球把落点轻柔引导至身前 ~0.55m；高速跑动地面停球保留顺步前引
+                if p_trap_zone >= 1 && self.ball.pos.y > BALL_RADIUS + 0.08 {
+                    let drop_target = Vec3::new(
+                        p_pos.x + p_fwd.x * 0.55,
+                        BALL_RADIUS,
+                        p_pos.z + p_fwd.z * 0.55,
+                    );
+                    let to_drop_x = drop_target.x - self.ball.pos.x;
+                    let to_drop_z = drop_target.z - self.ball.pos.z;
+                    let guide = (dt * 6.5).min(1.0);
+                    self.ball.vel.x = lerp(self.ball.vel.x, p_vel.x + to_drop_x * 2.2, guide);
+                    self.ball.vel.z = lerp(self.ball.vel.z, p_vel.z + to_drop_z * 2.2, guide);
+                } else {
+                    let rel_x = self.ball.vel.x - p_vel.x;
+                    let rel_z = self.ball.vel.z - p_vel.z;
+                    let absorb_k = if p_trap_zone == 0 && p_spd > 2.2 { 15.0 } else { 22.0 };
+                    let absorb = (-dt * absorb_k).exp();
+                    self.ball.vel.x = p_vel.x + rel_x * absorb;
+                    self.ball.vel.z = p_vel.z + rel_z * absorb;
+                }
+                let fric = (-dt * if p_trap_zone == 0 && p_spd > 2.2 { 2.4 } else { 3.5 }).exp();
                 self.ball.vel.x *= fric;
                 self.ball.vel.z *= fric;
                 self.ball.pos = self.ball.pos.add(self.ball.vel.scale(dt));
                 if self.ball.pos.y < BALL_RADIUS {
                     self.ball.pos.y = BALL_RADIUS;
                     if self.ball.vel.y < -0.9 {
-                        self.ball.vel.y = -self.ball.vel.y * 0.34;
+                        let bounce = if p_trap_zone >= 1 { 0.26 } else { 0.34 };
+                        self.ball.vel.y = -self.ball.vel.y * bounce;
                     } else {
                         self.ball.vel.y = 0.0;
                     }
@@ -5212,14 +6222,19 @@ impl MatchSim {
 
                 let p_spd = p_vel.xz_len();
                 if p_spd > 0.45 || p_intent.xz_len() > 0.1 {
-                    let move_dir = if p_spd > 0.45 {
+                    let passive_knockback = p_intent.xz_len() <= 0.1 && p_vel.dot(p_fwd) < -0.25;
+                    let move_dir = if passive_knockback {
+                        p_fwd
+                    } else if p_spd > 0.45 {
                         Vec3::new(p_vel.x, 0.0, p_vel.z).scale(1.0 / p_spd)
                     } else if p_intent.xz_len() > 0.1 {
                         p_intent
                     } else {
                         p_fwd
                     };
-                    let intent_dir = if p_intent.xz_len() > 0.1 {
+                    let intent_dir = if passive_knockback {
+                        p_fwd
+                    } else if p_intent.xz_len() > 0.1 {
                         p_intent
                     } else {
                         move_dir
@@ -5369,7 +6384,23 @@ impl MatchSim {
                                 kv = kv.scale(spd.clamp(min_s, max_s) / spd);
                             }
                             self.ball.vel = Vec3::new(kv.x, self.ball.vel.y.max(0.0), kv.z);
-                            self.players[owner].dribble_kick_timer = 0.16;
+                            let touch_foot = if d_lat.abs() > 0.08 {
+                                if d_lat >= 0.0 { 1 } else { -1 }
+                            } else if self.players[owner].anim_phase.sin() >= 0.0 {
+                                1
+                            } else {
+                                -1
+                            };
+                            let intensity = if p_spd > 5.8 {
+                                0.95
+                            } else if p_spd > 3.6 {
+                                0.62
+                            } else {
+                                0.32
+                            };
+                            self.players[owner].dribble_foot = touch_foot;
+                            self.players[owner].dribble_intensity = intensity;
+                            self.players[owner].dribble_kick_timer = if p_spd > 5.8 { 0.20 } else { 0.16 };
                             self.players[owner].dribble_touch_cd =
                                 (0.24 + (p_spd / 8.0) * 0.08 - p_dribble * 0.04).clamp(0.18, 0.30);
                         } else if d_to_ball <= 1.05 && d_ahead <= catch_d && p_touch_cd <= 0.0 {
@@ -5379,7 +6410,7 @@ impl MatchSim {
                             } else if p_spd <= 5.8 {
                                 3.05 + (p_spd - 4.0) * 0.32
                             } else {
-                                3.85 + (p_spd - 5.8) * 0.42
+                                4.15 + (p_spd - 5.8) * 0.46
                             };
                             let v_fwd = p_spd + delta_v;
                             let lat_fac = k_eff / (1.0 - (-k_eff * 0.62).exp());
@@ -5389,7 +6420,23 @@ impl MatchSim {
                                 self.ball.vel.y.max(0.0),
                                 ctrl_dir.z * v_fwd + right_dir.z * v_lat,
                             );
-                            self.players[owner].dribble_kick_timer = 0.16;
+                            let touch_foot = if d_lat.abs() > 0.08 {
+                                if d_lat >= 0.0 { 1 } else { -1 }
+                            } else if self.players[owner].anim_phase.sin() >= 0.0 {
+                                1
+                            } else {
+                                -1
+                            };
+                            let intensity = if p_spd > 5.8 {
+                                0.95
+                            } else if p_spd > 3.6 {
+                                0.62
+                            } else {
+                                0.32
+                            };
+                            self.players[owner].dribble_foot = touch_foot;
+                            self.players[owner].dribble_intensity = intensity;
+                            self.players[owner].dribble_kick_timer = if p_spd > 5.8 { 0.20 } else { 0.16 };
                             self.players[owner].dribble_touch_cd =
                                 (0.28 + (p_spd / 8.0) * 0.10 - p_dribble * 0.04).clamp(0.22, 0.38);
                         } else if d_to_ball > reach_turn
@@ -5529,6 +6576,19 @@ impl MatchSim {
         }
 
         if ignore_out_of_bounds {
+            // 死球滚出后碰到场边广告牌轻弹减速，避免球飞出视野消失
+            let bx_lim = PITCH_HALF_X + 4.2;
+            let bz_lim = PITCH_HALF_Z + 4.2;
+            if self.ball.pos.x.abs() > bx_lim {
+                self.ball.pos.x = self.ball.pos.x.signum() * bx_lim;
+                self.ball.vel.x *= -0.25;
+                self.ball.vel.z *= 0.72;
+            }
+            if self.ball.pos.z.abs() > bz_lim {
+                self.ball.pos.z = self.ball.pos.z.signum() * bz_lim;
+                self.ball.vel.z *= -0.25;
+                self.ball.vel.x *= 0.72;
+            }
             return;
         }
 
@@ -5576,7 +6636,15 @@ impl MatchSim {
                 let bx = self.ball.pos.x;
                 let team = 1 - self.ball.last_touch_team;
                 self.push_sfx(Sfx::WhistleShort);
-                self.start_throw_in(team, bx, side_z);
+                self.begin_out_of_bounds_follow_through(
+                    MatchPhase::ThrowIn,
+                    team,
+                    Vec3::new(bx.clamp(-PITCH_HALF_X + 2.0, PITCH_HALF_X - 2.0), 1.7, side_z),
+                    "界外球",
+                    "THROW IN",
+                    [220, 238, 255],
+                    1.05,
+                );
             } else if self.ball.pos.x.abs() > PITCH_HALF_X + BALL_RADIUS * 1.1 {
                 let side = self.ball.pos.x.signum();
                 let side_z = self.ball.pos.z;
@@ -5584,22 +6652,56 @@ impl MatchSim {
                 let defending_team = if side * self.home_attack_dir > 0.0 { 1 } else { 0 };
                 self.push_sfx(Sfx::WhistleShort);
                 if self.ball.last_touch_team == defending_team {
-                    self.start_corner_kick(1 - defending_team, side_z);
+                    let atk_t = 1 - defending_team;
+                    let atk = self.attack_dir(atk_t);
+                    let pos = Vec3::new(atk * (PITCH_HALF_X - 0.6), BALL_RADIUS, side_z.signum() * (PITCH_HALF_Z - 0.6));
+                    self.begin_out_of_bounds_follow_through(
+                        MatchPhase::CornerKick,
+                        atk_t,
+                        pos,
+                        "角球 CORNER",
+                        if atk_t == 0 { "主队角球" } else { "客队角球" },
+                        [255, 224, 96],
+                        1.20,
+                    );
                 } else {
-                    self.start_goal_kick(defending_team);
+                    let atk = self.attack_dir(defending_team);
+                    let pos = Vec3::new(-atk * (PITCH_HALF_X - GOAL_BOX_X), BALL_RADIUS, 0.0);
+                    self.begin_out_of_bounds_follow_through(
+                        MatchPhase::GoalKick,
+                        defending_team,
+                        pos,
+                        "球门球",
+                        "GOAL KICK",
+                        [220, 238, 255],
+                        1.10,
+                    );
                 }
             }
         }
     }
 
     fn trigger_goal(&mut self, scoring_team: usize) {
+        self.advantage = None;
         self.score[scoring_team] += 1;
         self.replay_goal_team = scoring_team;
-        let scorer = self
+        self.stoppage_accum_secs += 30.0;
+        let is_own_goal = self
             .ball
             .last_touch_player
-            .filter(|&i| i / 11 == scoring_team)
-            .unwrap_or(scoring_team * 11 + 10);
+            .map(|i| i / 11 == 1 - scoring_team)
+            .unwrap_or(false)
+            && !self.ball.was_shot;
+        let scorer = if is_own_goal {
+            self.ball
+                .last_touch_player
+                .unwrap_or((1 - scoring_team) * 11 + 2)
+        } else {
+            self.ball
+                .last_touch_player
+                .filter(|&i| i / 11 == scoring_team)
+                .unwrap_or(scoring_team * 11 + 10)
+        };
         self.last_scorer = Some(scorer);
         let minute = ((self.match_clock_secs / 60.0).floor() as u32 + 1).min(120);
         let s_name = self.players[scorer].name;
@@ -5610,6 +6712,7 @@ impl MatchSim {
             scorer_num: s_num,
             minute,
             is_penalty: self.last_set_piece == SetPieceKind::PenaltyKick,
+            is_own_goal,
         });
         self.phase = MatchPhase::GoalScored;
         self.phase_timer = 2.6;
@@ -5622,12 +6725,12 @@ impl MatchSim {
         } else {
             self.away_def().name_zh
         };
-        self.push_banner(
-            "GOAL!",
-            format!("{tname}  #{s_num} {s_name}  {minute}'"),
-            [255, 224, 56],
-            2.8,
-        );
+        let sub = if is_own_goal {
+            format!("{tname} (乌龙 OG)  #{s_num} {s_name}  {minute}'")
+        } else {
+            format!("{tname}  #{s_num} {s_name}  {minute}'")
+        };
+        self.push_banner("GOAL!", sub, [255, 224, 56], 2.8);
     }
 
     pub fn resolve_ball_interactions(&mut self, _dt: f32, prev_bp: Vec3) {
@@ -5686,6 +6789,53 @@ impl MatchSim {
                     }
                 }
             }
+            // 持球状态下：对方外场球员脚/小腿真实撞上球体且未被持球人身体遮挡时，触发 50/50 捅球脱脚
+            if self.phase == MatchPhase::Playing
+                && self.players[owner].role != PlayerRole::Gk
+                && !matches!(
+                    self.players[owner].action,
+                    PlayerAction::GkHolding | PlayerAction::GkPickup | PlayerAction::GkDiveRecover
+                )
+            {
+                let bp = self.ball.pos;
+                let o_pos = self.players[owner].pos;
+                for j in 0..22 {
+                    if !self.players[j].is_available()
+                        || self.players[j].team == o_team
+                        || self.players[j].role == PlayerRole::Gk
+                        || self.players[j].kick_cd > 0.0
+                        || self.players[j].action == PlayerAction::Stumbled
+                    {
+                        continue;
+                    }
+                    let j_pos = self.players[j].pos;
+                    let mut poke_dir = bp.sub(j_pos).normalize_or(self.players[j].forward());
+                    let closing_on_ball = self.players[j].vel.dot(poke_dir);
+                    if j_pos.dist_xz(bp) < 0.30
+                        && closing_on_ball > 0.8
+                        && bp.y <= 0.68
+                        && !segment_blocked_by_player(j_pos, bp, o_pos, PLAYER_RADIUS * 0.78)
+                    {
+                        let to_o = o_pos.sub(bp).normalize_or_zero();
+                        if poke_dir.dot(to_o) > 0.4 {
+                            let perp = Vec3::new(-poke_dir.z, 0.0, poke_dir.x);
+                            let sgn = if (j_pos.z - o_pos.z) >= 0.0 { 1.0 } else { -1.0 };
+                            poke_dir = poke_dir.scale(0.35).add(perp.scale(sgn * 0.94)).normalize_or(perp);
+                        }
+                        self.players[owner].has_ball = false;
+                        self.players[owner].kick_cd = 0.24;
+                        self.players[j].kick_cd = 0.18;
+                        self.ball.owner = None;
+                        self.ball.pass_team = None;
+                        self.ball.offside_mask = 0;
+                        self.ball.vel = Vec3::new(poke_dir.x * 4.6, 0.35, poke_dir.z * 4.6);
+                        self.ball.last_touch_team = self.players[j].team;
+                        self.ball.last_touch_player = Some(j);
+                        self.push_sfx(Sfx::KickSoft);
+                        return;
+                    }
+                }
+            }
             return;
         }
         if self.ball.pass_team.is_none() || (self.ball.vel.xz_len() < 1.0 && self.ball.pos.y < 0.35) {
@@ -5693,20 +6843,76 @@ impl MatchSim {
             self.pass_lead_pos = None;
         }
         let bp = self.ball.pos;
+        const BODY_BALL_R: f32 = PLAYER_RADIUS * 0.68 + BALL_RADIUS;
         for i in 0..22 {
             let p_red = !self.players[i].is_available();
-            let p_kick_cd = self.players[i].kick_cd;
-            let p_action = self.players[i].action;
-            if p_red || p_kick_cd > 0.0 || matches!(p_action, PlayerAction::Stumbled | PlayerAction::GkDiveRecover) {
+            if p_red {
                 continue;
             }
+            let p_kick_cd = self.players[i].kick_cd;
+            let p_action = self.players[i].action;
+            // 仅跳过刚出脚瞬间的踢球者，避免自撞刚踢出的球
+            if self.ball.last_touch_player == Some(i) && p_kick_cd > 0.14 {
+                continue;
+            }
+            let can_control = p_kick_cd <= 0.0
+                && !matches!(p_action, PlayerAction::Stumbled | PlayerAction::GkDiveRecover);
             let p_team = self.players[i].team;
             let p_pos = self.players[i].pos;
+            let p_vel = self.players[i].vel;
             let p_fwd = self.players[i].forward();
             let p_dive_dir = self.players[i].dive_dir;
             let p_gk = self.players[i].gk;
             let is_gk = self.players[i].role == PlayerRole::Gk;
             let is_friendly_pass = self.ball.pass_team == Some(p_team);
+
+            if !can_control {
+                // 无法主动控球（硬直/踉跄/门将倒地起身）的球员仍具有物理躯干碰撞体积，球不能穿身而过
+                let contact_bp = closest_ball_xz_on_segment(p_pos, prev_bp, bp);
+                let max_y = if p_action == PlayerAction::Jumping {
+                    p_pos.y + 2.08
+                } else {
+                    1.88
+                };
+                if contact_bp.y <= max_y && p_pos.dist_xz(contact_bp) < BODY_BALL_R {
+                    let raw_n = contact_bp.sub(p_pos);
+                    let n = if raw_n.xz_len() > 0.04 {
+                        Vec3::new(raw_n.x, 0.0, raw_n.z).normalize_or(p_fwd)
+                    } else {
+                        let to_prev = prev_bp.sub(p_pos);
+                        if to_prev.xz_len() > 1e-4 {
+                            Vec3::new(to_prev.x, 0.0, to_prev.z).normalize_or(p_fwd)
+                        } else {
+                            Vec3::new(-self.ball.vel.x, 0.0, -self.ball.vel.z).normalize_or(p_fwd)
+                        }
+                    };
+                    self.ball.pos = Vec3::new(
+                        p_pos.x + n.x * (BODY_BALL_R + 0.01),
+                        contact_bp.y,
+                        p_pos.z + n.z * (BODY_BALL_R + 0.01),
+                    );
+                    let rvx = self.ball.vel.x - p_vel.x;
+                    let rvz = self.ball.vel.z - p_vel.z;
+                    let vn = rvx * n.x + rvz * n.z;
+                    if vn < 0.0 {
+                        let tx = -n.z;
+                        let tz = n.x;
+                        let vt = rvx * tx + rvz * tz;
+                        let out_n = -vn * 0.38;
+                        let out_t = vt * 0.85;
+                        self.ball.vel.x = p_vel.x + n.x * out_n + tx * out_t;
+                        self.ball.vel.z = p_vel.z + n.z * out_n + tz * out_t;
+                    }
+                    self.ball.was_shot = false;
+                    self.ball.pass_team = None;
+                    self.ball.offside_mask = 0;
+                    self.ball.last_touch_team = p_team;
+                    self.ball.last_touch_player = Some(i);
+                    self.push_sfx(Sfx::KickSoft);
+                    return;
+                }
+                continue;
+            }
 
             let hit_pos = if is_gk && p_action == PlayerAction::GkDiving {
                 // 扑救守门员：躯干竖直胶囊（覆盖贴身高/低球）+ 沿扑救方向的手臂胶囊连续碰撞检测，
@@ -5755,11 +6961,11 @@ impl MatchSim {
                 } else {
                     let fwd_dot = contact_bp.sub(p_pos).normalize_or_zero().dot(p_fwd);
                     if is_friendly_pass {
-                        if fwd_dot > 0.30 { 0.68 } else { 0.54 }
+                        if fwd_dot > 0.30 { 0.60 } else { 0.48 }
                     } else if fwd_dot > 0.30 {
-                        0.62
+                        0.50
                     } else {
-                        0.48
+                        0.40
                     }
                 };
                 if contact_bp.y <= max_y && p_pos.dist_xz(contact_bp) < reach {
@@ -5778,8 +6984,16 @@ impl MatchSim {
                     self.stats[p_team].offsides += 1;
                     self.set_piece_team = p_team;
                     self.set_piece_pos = p_pos;
+                    self.dead_ball_focus = p_pos;
+                    self.foul_offender = None;
+                    self.set_piece_taker = i;
+                    self.advantage = None;
+                    if let Some(o) = self.ball.owner.take() {
+                        self.players[o].has_ball = false;
+                    }
                     self.phase = MatchPhase::Offside;
                     self.phase_timer = 1.4;
+                    self.dead_ball_timer = 1.4;
                     self.push_sfx(Sfx::WhistleShort);
                     let p_name = self.players[i].name;
                     self.push_banner("越位 OFFSIDE", p_name, [255, 196, 64], 1.6);
@@ -5796,22 +7010,51 @@ impl MatchSim {
                     self.stats[p_team].passes_completed += 1;
                 }
 
-                // 场内球员面对高速来球或滑铲封堵：物理折射反弹，绝不磁吸粘脚
-                if !is_gk
-                    && ((!is_friendly_pass && self.ball.vel.len() > 19.0)
-                        || (p_action == PlayerAction::Sliding && self.ball.vel.len() > 8.0))
-                {
-                    let away = hit_pos.sub(p_pos).normalize_or(p_fwd);
-                    let incoming_spd = self.ball.vel.len();
-                    let rebound_spd = (incoming_spd * 0.34).clamp(4.0, 11.5);
-                    let defl_dir = away
-                        .scale(0.72)
-                        .add(self.ball.vel.normalize_or_zero().scale(-0.28))
-                        .normalize_or(away);
+                // 场内球员面对高速来球、射门封堵、滑铲阻挡或背后击球：真实法向反弹偏转，绝不磁吸粘脚
+                let hit_fwd_dot = hit_pos.sub(p_pos).normalize_or_zero().dot(p_fwd);
+                let ball_spd_in = self.ball.vel.len();
+                let is_deflect = !is_gk
+                    && ((self.ball.was_shot && ball_spd_in > 14.0)
+                        || (!is_friendly_pass && ball_spd_in > 17.5)
+                        || (p_action == PlayerAction::Sliding && ball_spd_in > 7.0)
+                        || (hit_fwd_dot < -0.35 && ball_spd_in > 11.0 && !is_friendly_pass));
+                if is_deflect {
+                    let raw_n = hit_pos.sub(p_pos);
+                    let radial_n = if raw_n.xz_len() > 0.04 {
+                        Vec3::new(raw_n.x, 0.0, raw_n.z).normalize_or(p_fwd)
+                    } else {
+                        let to_prev = prev_bp.sub(p_pos);
+                        if to_prev.xz_len() > 1e-4 {
+                            Vec3::new(to_prev.x, 0.0, to_prev.z).normalize_or(p_fwd)
+                        } else {
+                            Vec3::new(-self.ball.vel.x, 0.0, -self.ball.vel.z).normalize_or(p_fwd)
+                        }
+                    };
+                    let neg_vel = Vec3::new(-self.ball.vel.x, 0.0, -self.ball.vel.z).normalize_or(radial_n);
+                    let n = radial_n.scale(0.50).add(neg_vel.scale(0.50)).normalize_or(neg_vel);
+                    self.ball.pos = Vec3::new(
+                        p_pos.x + n.x * (BODY_BALL_R + 0.02),
+                        hit_pos.y,
+                        p_pos.z + n.z * (BODY_BALL_R + 0.02),
+                    );
+                    let rvx = self.ball.vel.x - p_vel.x;
+                    let rvz = self.ball.vel.z - p_vel.z;
+                    let vn = rvx * n.x + rvz * n.z;
+                    let tx = -n.z;
+                    let tz = n.x;
+                    let vt = rvx * tx + rvz * tz;
+                    let e = if self.ball.was_shot { 0.44 } else { 0.36 };
+                    let out_n = (-vn).max(ball_spd_in * 0.32) * e;
+                    let out_t = vt * 0.45;
+                    let vx = p_vel.x + n.x * out_n + tx * out_t;
+                    let vz = p_vel.z + n.z * out_n + tz * out_t;
+                    let hs = (vx * vx + vz * vz).sqrt();
+                    let clamped_s = hs.clamp(3.6, 12.5);
+                    let scale = if hs > 1e-4 { clamped_s / hs } else { 0.0 };
                     self.ball.vel = Vec3::new(
-                        defl_dir.x * rebound_spd,
-                        (1.2 + incoming_spd * 0.08).clamp(1.2, 4.2),
-                        defl_dir.z * rebound_spd,
+                        vx * scale,
+                        (1.0 + ball_spd_in * 0.07).clamp(1.0, 4.0),
+                        vz * scale,
                     );
                     self.ball.was_shot = false;
                     self.ball.pass_team = None;
@@ -5886,6 +7129,7 @@ impl MatchSim {
                 if is_gk {
                     self.players[i].kick_cd = 0.14;
                     self.players[i].trap_high = false;
+                    self.players[i].trap_zone = 0;
                     self.gk_hold_timer = 0.0;
                     let side_z = hit_pos.z - p_pos.z;
                     let lunge_save = was_shot_in && incoming_spd > 11.0 && side_z.abs() > 0.36;
@@ -5935,6 +7179,7 @@ impl MatchSim {
                     self.players[i].action_timer = 0.0;
                     self.players[i].kick_cd = 0.0;
                     self.players[i].trap_high = false;
+                    self.players[i].trap_zone = 0;
                     self.try_execute_queued_action(i, true, false);
                     if self.ball.owner != Some(i) {
                         return;
@@ -5948,6 +7193,13 @@ impl MatchSim {
                         self.players[i].action = PlayerAction::Trapping;
                         self.players[i].action_timer = trap_dur;
                         self.players[i].trap_high = incoming_y > 0.90;
+                        self.players[i].trap_zone = if incoming_y > 1.05 {
+                            2
+                        } else if incoming_y > 0.52 {
+                            1
+                        } else {
+                            0
+                        };
                         self.players[i].kick_cd = (trap_dur * 0.85).clamp(0.18, 0.34);
                         // 停球缓冲结束后留出收脚站稳时间，避免刚停下脚就被推进盘带再踢飞
                         self.players[i].dribble_touch_cd = (trap_dur + 0.10).clamp(0.30, 0.52);
@@ -5974,6 +7226,7 @@ impl MatchSim {
                     } else {
                         self.players[i].kick_cd = 0.14;
                         self.players[i].trap_high = false;
+                        self.players[i].trap_zone = 0;
                     }
                 } else if incoming_spd > 4.0 || incoming_y > 0.45 {
                     let trap_dur = (0.18
@@ -5984,6 +7237,13 @@ impl MatchSim {
                     self.players[i].action = PlayerAction::Trapping;
                     self.players[i].action_timer = trap_dur;
                     self.players[i].trap_high = incoming_y > 0.90;
+                    self.players[i].trap_zone = if incoming_y > 1.05 {
+                        2
+                    } else if incoming_y > 0.52 {
+                        1
+                    } else {
+                        0
+                    };
                     self.players[i].kick_cd = (trap_dur * 0.85).clamp(0.18, 0.34);
                     // 停球缓冲结束后留出收脚站稳时间，避免刚停下脚就被推进盘带再踢飞
                     self.players[i].dribble_touch_cd = (trap_dur + 0.10).clamp(0.30, 0.52);
@@ -6010,6 +7270,7 @@ impl MatchSim {
                 } else {
                     self.players[i].kick_cd = 0.14;
                     self.players[i].trap_high = false;
+                    self.players[i].trap_zone = 0;
                 }
                 if i > 0 && i < 11 && !self.cfg.ai_home {
                     self.active_home = i;
@@ -6043,6 +7304,7 @@ impl MatchSim {
     }
 
     pub fn update_camera(&mut self, dt: f32) {
+        self.camera_smooth_timer = (self.camera_smooth_timer - dt).max(0.0);
         let bp = self.ball.pos;
         if self.title_demo {
             self.camera.orbit_angle += dt * 0.14;
@@ -6056,6 +7318,14 @@ impl MatchSim {
         }
 
         let (desired_eye, desired_tgt, desired_fov) = match self.phase {
+            MatchPhase::PenaltyKick if self.set_piece_stage == SetPieceStage::FollowThrough => {
+                let f = self.dead_ball_focus;
+                (
+                    Vec3::new(f.x * 0.78, 19.0, (f.z + 32.0).clamp(24.0, 48.0)),
+                    f.add(Vec3::new(0.0, 0.8, 0.0)),
+                    42.0,
+                )
+            }
             MatchPhase::PenaltyKick | MatchPhase::PenaltyShootout => {
                 let atk = if self.phase == MatchPhase::PenaltyShootout {
                     1.0
@@ -6073,6 +7343,15 @@ impl MatchSim {
                     42.0,
                 )
             }
+            MatchPhase::HalfTime | MatchPhase::FullTime => {
+                self.camera.orbit_angle += dt * 0.12;
+                let a = self.camera.orbit_angle;
+                (
+                    Vec3::new(a.cos() * 34.0, 21.0, a.sin() * 26.0 + 18.0),
+                    Vec3::new(0.0, 0.8, 4.0),
+                    44.0,
+                )
+            }
             MatchPhase::GoalScored => {
                 let scorer = self.last_scorer.unwrap_or(10);
                 let sp = self.players[scorer].pos;
@@ -6087,8 +7366,21 @@ impl MatchSim {
                 )
             }
             _ => {
+                let focus_base = if matches!(
+                    self.phase,
+                    MatchPhase::ThrowIn
+                        | MatchPhase::CornerKick
+                        | MatchPhase::GoalKick
+                        | MatchPhase::FreeKick
+                        | MatchPhase::Offside
+                ) && self.set_piece_stage == SetPieceStage::FollowThrough
+                {
+                    self.dead_ball_focus
+                } else {
+                    bp
+                };
                 let lead = Vec3::new(self.ball.vel.x * 0.20, 0.0, self.ball.vel.z * 0.12);
-                let focus = bp.add(lead);
+                let focus = focus_base.add(lead);
                 // 相机纵向参考限制在靠近边线范围内，避免出界/练习模式时视角飞出场外
                 let fz = focus.z.clamp(-34.0, 36.0);
                 // 高球（长传/挑传）升空时视线中心适当抬高，球在弧顶仍留在画面上部而不出框；
@@ -6131,7 +7423,8 @@ impl MatchSim {
             }
         };
 
-        let k = (dt * 3.8).min(1.0);
+        let base_k = if self.camera_smooth_timer > 0.0 { 2.2 } else { 3.8 };
+        let k = (dt * base_k).min(1.0);
         self.camera.eye = self.camera.eye.lerp(desired_eye, k);
         self.camera.target = self.camera.target.lerp(desired_tgt, k);
         self.camera.fov_deg = lerp(self.camera.fov_deg, desired_fov, (dt * 4.0).min(1.0));
@@ -6486,6 +7779,26 @@ fn swept_ball_hits_capsule(prev_bp: Vec3, bp: Vec3, cap_a: Vec3, cap_b: Vec3, ra
     None
 }
 
+/// 判定 `blocker` 是否位于水平线段 `a → b` 之间并形成物理身体遮挡。
+#[inline]
+fn segment_blocked_by_player(a: Vec3, b: Vec3, blocker: Vec3, block_radius: f32) -> bool {
+    let abx = b.x - a.x;
+    let abz = b.z - a.z;
+    let len2 = abx * abx + abz * abz;
+    if len2 < 1e-6 {
+        return false;
+    }
+    let proj = ((blocker.x - a.x) * abx + (blocker.z - a.z) * abz) / len2;
+    if !(0.15..=0.92).contains(&proj) {
+        return false;
+    }
+    let cx = a.x + abx * proj;
+    let cz = a.z + abz * proj;
+    let dx = blocker.x - cx;
+    let dz = blocker.z - cz;
+    dx * dx + dz * dz < block_radius * block_radius
+}
+
 /// 球轨迹 [prev_bp, bp] 在 XZ 平面上距离 player_pos 最近的插值位置（保留对应 Y 高度）。
 #[inline]
 fn closest_ball_xz_on_segment(player_pos: Vec3, prev_bp: Vec3, bp: Vec3) -> Vec3 {
@@ -6691,5 +8004,495 @@ mod m1_2_tests {
         assert!(sim.players[0].pos.x.is_finite() && start_gk_home.x.is_finite());
         // 客队未启用 external_outfield_ai，应正常运行
         assert!(sim.players[21].pos.x.is_finite());
+    }
+
+    #[test]
+    fn per_player_external_mask_supports_mixed_neural_and_scripted_teammates() {
+        use crate::action_exec::SemanticAction;
+        let mut cfg = MatchConfig::default();
+        cfg.fast_headless = true;
+        cfg.auto_play = true;
+        cfg.use_chacha_rng = true;
+        cfg.external_outfield_ai = [true, false];
+        let mut sim = MatchSim::new_chacha(cfg, 99, 0);
+        sim.setup_kickoff(0, false);
+        sim.phase = MatchPhase::Playing;
+        // 主队 1..=5 由脚本 AI 控制（false），6..=10 由外部策略控制（true）
+        let mut mask = [false; 22];
+        for s in 6..=10 {
+            mask[s] = true;
+        }
+        sim.external_player_mask = Some(mask);
+        assert!(!sim.is_external_outfield(0));
+        assert!(!sim.is_external_outfield(2));
+        assert!(sim.is_external_outfield(9));
+        assert!(!sim.is_external_outfield(15));
+
+        let starts: Vec<Vec3> = (0..11).map(|i| sim.players[i].pos).collect();
+        let empty = FrameInput::default();
+        let acts = [SemanticAction::idle(); 22];
+        for _ in 0..20 {
+            sim.step_semantic_decision(&acts, &empty);
+        }
+        // 脚本控制的队友应自主移动
+        let scripted_moved = (1..=5).any(|s| sim.players[s].pos.dist_xz(starts[s]) > 0.5);
+        assert!(scripted_moved, "scripted teammates in hybrid team must move autonomously");
+        // 外部控制（输入 idle）的队友应基本停在原处
+        let ext_max_move = (6..=10)
+            .map(|s| sim.players[s].pos.dist_xz(starts[s]))
+            .fold(0.0f32, f32::max);
+        assert!(ext_max_move < 0.5, "idle external slots should stay put: max={ext_max_move}");
+        // 门将保持有限且仍走脚本逻辑
+        assert!(sim.players[0].pos.is_finite());
+    }
+
+    #[test]
+    fn live_micro_command_drives_teammate_and_clears_on_turnover() {
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = false;
+        cfg.fast_headless = false;
+        cfg.skip_replays = true;
+        cfg.use_chacha_rng = true;
+        let mut sim = MatchSim::new_chacha(cfg, 4242, 0);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = Some(5);
+        sim.ball.pos = sim.players[5].pos;
+        sim.active_home = 5;
+
+        let mut inp = FrameInput::default();
+        inp.micro_cmd = Some(crate::command::MicroCommandKind::RunInBehind);
+        sim.step(FIXED_DT, &inp);
+
+        let (runner_idx, cmd_kind) = (1..11)
+            .find_map(|s| {
+                let k = sim.cmd_state.micro[s].kind;
+                (k != crate::command::MicroCommandKind::None).then_some((s, k))
+            })
+            .expect("RunInBehind should be assigned to a teammate");
+        assert_eq!(cmd_kind, crate::command::MicroCommandKind::RunInBehind);
+        let target = sim.cmd_state.micro[runner_idx].target_world;
+        let start_d = sim.players[runner_idx].pos.dist_xz(target);
+
+        let empty = FrameInput::default();
+        for _ in 0..90 {
+            sim.ball.owner = Some(5);
+            sim.ball.pos = sim.players[5].pos;
+            sim.step(FIXED_DT, &empty);
+        }
+        let end_d = sim.players[runner_idx].pos.dist_xz(target);
+        assert!(
+            end_d + 2.0 < start_d,
+            "commanded runner should close distance toward target: start={start_d:.2}, end={end_d:.2}"
+        );
+
+        // 丢球瞬间自动清零 RunInBehind
+        sim.ball.owner = Some(15);
+        sim.ball.pos = sim.players[15].pos;
+        sim.step(FIXED_DT, &empty);
+        assert_eq!(
+            sim.cmd_state.micro[runner_idx].kind,
+            crate::command::MicroCommandKind::None
+        );
+
+        // def_line 滑块抬升应前移 TeamBlock 防线锚点
+        sim.cmd_state.sliders[0].def_line = 0.0;
+        let low_u = crate::ai::compute_team_anchors(&sim, 0)[2].x * sim.attack_dir(0);
+        sim.cmd_state.sliders[0].def_line = 1.0;
+        let high_u = crate::ai::compute_team_anchors(&sim, 0)[2].x * sim.attack_dir(0);
+        assert!(high_u > low_u + 1.5, "def_line high={high_u:.2} should exceed low={low_u:.2}");
+    }
+
+    #[test]
+    fn out_of_bounds_uses_living_follow_through_before_arranging_set_piece() {
+        let mut cfg = MatchConfig::default();
+        cfg.auto_play = true;
+        cfg.fast_headless = false;
+        let mut sim = MatchSim::new(cfg, 2026);
+        sim.phase = MatchPhase::Playing;
+        sim.ball.owner = None;
+        sim.ball.last_touch_team = 1;
+        sim.ball.pos = Vec3::new(8.0, 0.25, PITCH_HALF_Z + 0.35);
+        sim.ball.vel = Vec3::new(2.0, 0.0, 3.0);
+        let p5_before = sim.players[5].pos;
+
+        sim.step_ball_physics(FIXED_DT, false);
+        assert_eq!(sim.phase, MatchPhase::ThrowIn);
+        assert_eq!(sim.set_piece_stage, SetPieceStage::FollowThrough);
+        assert_eq!(sim.set_piece_team, 0);
+        // 触发瞬间不瞬移球员和皮球
+        assert!((sim.players[5].pos.dist_xz(p5_before)) < 1e-4);
+        assert!(sim.ball.pos.z > PITCH_HALF_Z);
+
+        let empty = FrameInput::default();
+        let bx_start = sim.ball.pos.x;
+        for _ in 0..20 {
+            sim.step(FIXED_DT, &empty);
+        }
+        // FollowThrough 期间球继续自然滚动且未跳回发球手手中
+        assert_eq!(sim.set_piece_stage, SetPieceStage::FollowThrough);
+        assert!(sim.ball.pos.x > bx_start + 0.1, "ball should keep rolling during FollowThrough");
+
+        for _ in 0..60 {
+            sim.step(FIXED_DT, &empty);
+        }
+        assert_eq!(sim.set_piece_stage, SetPieceStage::Ready);
+    }
+
+    #[test]
+    fn foul_plays_advantage_and_pulls_back_on_turnover() {
+        let mut cfg = MatchConfig::default();
+        cfg.auto_play = true;
+        cfg.fast_headless = false;
+        let mut sim = MatchSim::new(cfg, 77);
+        sim.phase = MatchPhase::Playing;
+        sim.players[10].pos = Vec3::new(4.0, 0.0, 0.0);
+        sim.players[10].facing = 0.0;
+        sim.players[9].pos = Vec3::new(6.0, 0.0, 2.0);
+        sim.players[12].pos = Vec3::new(3.0, 0.0, 0.0);
+        sim.players[13].pos = Vec3::new(15.0, 0.0, 0.0);
+        sim.ball.pos = Vec3::new(6.2, BALL_RADIUS, 2.0);
+        sim.ball.owner = Some(9);
+
+        sim.call_foul(12, 10, false);
+        assert_eq!(sim.phase, MatchPhase::Playing, "should play advantage instead of blowing whistle");
+        assert!(sim.advantage.is_some());
+
+        // 对方抢回球权时吹回原位判任意球
+        sim.ball.owner = Some(13);
+        sim.ball.pos = Vec3::new(sim.players[13].pos.x, BALL_RADIUS, sim.players[13].pos.z);
+        let empty = FrameInput::default();
+        sim.step(FIXED_DT, &empty);
+        assert_eq!(sim.phase, MatchPhase::FreeKick);
+        assert_eq!(sim.set_piece_stage, SetPieceStage::FollowThrough);
+        assert!(sim.advantage.is_none());
+    }
+
+    #[test]
+    fn halftime_and_fulltime_keep_players_and_ball_moving_not_frozen() {
+        let mut cfg = MatchConfig::default();
+        cfg.auto_play = true;
+        cfg.fast_headless = false;
+        let mut sim = MatchSim::new(cfg, 91);
+        sim.phase = MatchPhase::HalfTime;
+        sim.phase_timer = 5.0;
+        sim.ball.owner = None;
+        sim.ball.pos = Vec3::new(0.0, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::new(5.0, 0.0, 0.0);
+        let p5_ht = sim.players[5].pos;
+        let empty = FrameInput::default();
+        for _ in 0..45 {
+            sim.step(FIXED_DT, &empty);
+        }
+        assert!(sim.players[5].pos.dist_xz(p5_ht) > 0.4, "players must walk during HalfTime");
+        assert!(sim.ball.pos.x > 0.5, "ball must roll naturally during HalfTime");
+
+        sim.score = [2, 1];
+        sim.winner = Some(0);
+        sim.phase = MatchPhase::FullTime;
+        let p6_ft = sim.players[6].pos;
+        for _ in 0..45 {
+            sim.step(FIXED_DT, &empty);
+        }
+        assert_eq!(sim.players[6].action, PlayerAction::Celebrating, "winners celebrate at FullTime");
+        assert!(sim.players[6].pos.dist_xz(p6_ft) > 0.4);
+        assert!(sim.players[15].pos.z.abs() <= PITCH_HALF_Z + 3.6);
+    }
+
+    #[test]
+    fn corner_and_goal_kick_have_no_offside_and_respect_fifa_distances() {
+        let mut cfg = MatchConfig::default();
+        cfg.auto_play = true;
+        cfg.fast_headless = false;
+        let mut sim = MatchSim::new(cfg, 33);
+
+        // 球门球：对手必须退出本方禁区，开球无越位
+        sim.players[20].pos = Vec3::new(-PITCH_HALF_X + 8.0, 0.0, 0.0);
+        sim.start_goal_kick(0);
+        assert!(sim.players[20].pos.x >= -PITCH_HALF_X + PENALTY_BOX_X + 1.5);
+        sim.execute_set_piece(sim.set_piece_taker, 0.6, false, true);
+        assert_eq!(sim.ball.offside_mask, 0);
+
+        // 角球：对手距角球点至少 9.15m，开球无越位
+        sim.players[15].pos = Vec3::new(PITCH_HALF_X - 2.0, 0.0, PITCH_HALF_Z - 2.0);
+        sim.start_corner_kick(0, PITCH_HALF_Z);
+        let corner_spot = sim.set_piece_pos;
+        for s in 1..11 {
+            assert!(sim.players[11 + s].pos.dist_xz(corner_spot) >= 9.0);
+        }
+        sim.execute_set_piece(sim.set_piece_taker, 0.7, false, true);
+        assert_eq!(sim.ball.offside_mask, 0);
+    }
+
+    #[test]
+    fn standing_tackle_requires_real_ball_contact_and_cannot_steal_through_dribbler() {
+        let mut sim = MatchSim::new(MatchConfig::default(), 77);
+        sim.phase = MatchPhase::Playing;
+        // 持球人 (10) 护球面向 +X，球在身前 (0.55, 0)
+        sim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[10].facing = 0.0;
+        sim.players[10].has_ball = true;
+        sim.ball.owner = Some(10);
+        sim.ball.pos = Vec3::new(0.55, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+
+        // 1) 防守者 (15) 隔在持球人身后 (-0.55, 0)：身体遮挡 + 球距 > reach_ball，绝不能穿身抢走
+        sim.players[15].pos = Vec3::new(-0.55, 0.0, 0.0);
+        sim.players[15].defense = 0.99;
+        sim.players[15].kick_cd = 0.0;
+        sim.attempt_standing_tackle(15);
+        assert_eq!(sim.ball.owner, Some(10), "防守者不得穿过持球人身体隔空断球");
+
+        // 2) 防守者移至球正前方但距离过远 (1.75, 0)，仍不可抢到
+        sim.players[15].pos = Vec3::new(1.75, 0.0, 0.0);
+        sim.players[15].action = PlayerAction::Normal;
+        sim.players[15].kick_cd = 0.0;
+        sim.attempt_standing_tackle(15);
+        assert_eq!(sim.ball.owner, Some(10), "超出伸脚触球范围不得隔空断球");
+
+        // 3) 防守者正面贴近球 (1.10, 0，距球 0.55m，无遮挡) 时可以真实触球争抢
+        let mut won = false;
+        for seed in 1..20u32 {
+            let mut s = MatchSim::new(MatchConfig::default(), seed);
+            s.phase = MatchPhase::Playing;
+            s.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+            s.players[10].facing = 0.0;
+            s.players[10].has_ball = true;
+            s.players[10].dribble = 0.5;
+            s.ball.owner = Some(10);
+            s.ball.pos = Vec3::new(0.55, BALL_RADIUS, 0.0);
+            s.ball.vel = Vec3::ZERO;
+            s.players[15].pos = Vec3::new(1.10, 0.0, 0.0);
+            s.players[15].defense = 0.95;
+            s.players[15].kick_cd = 0.0;
+            s.attempt_standing_tackle(15);
+            if s.ball.owner == Some(15) {
+                won = true;
+                assert!(s.ball.vel.xz_len() > 0.5, "断球瞬间应赋予球物理接触冲量");
+                break;
+            }
+        }
+        assert!(won, "无遮挡正面触球范围内应能真实断球");
+    }
+
+    #[test]
+    fn free_ball_physically_collides_with_player_body_never_ghosts() {
+        let mut sim = MatchSim::new(MatchConfig::default(), 88);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].active = i == 15;
+        }
+        // 15 号处于硬直 (Stumbled) 无法主动控球，但躯干仍须挡住高速自由球
+        sim.players[15].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[15].vel = Vec3::ZERO;
+        sim.players[15].action = PlayerAction::Stumbled;
+        sim.players[15].action_timer = 0.5;
+        sim.players[15].kick_cd = 0.0;
+
+        sim.ball.owner = None;
+        sim.ball.pass_team = None;
+        sim.ball.last_touch_player = None;
+        let prev_bp = Vec3::new(-0.8, 0.3, 0.0);
+        sim.ball.pos = Vec3::new(0.15, 0.3, 0.0);
+        sim.ball.vel = Vec3::new(14.0, 0.0, 0.0);
+
+        sim.resolve_ball_interactions(FIXED_DT, prev_bp);
+        assert_eq!(sim.ball.owner, None, "硬直球员不应吸附球权");
+        assert!(sim.ball.vel.x < 0.0, "球撞上球员躯干后应物理反弹: vel={:?}", sim.ball.vel);
+        assert!(sim.ball.pos.dist_xz(sim.players[15].pos) >= PLAYER_RADIUS * 0.68 + BALL_RADIUS);
+        assert_eq!(sim.ball.last_touch_player, Some(15));
+    }
+
+    #[test]
+    fn player_to_player_dribbler_collision_conserves_momentum_and_blocks() {
+        let mut sim = MatchSim::new(MatchConfig::default(), 99);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].active = i == 10 || i == 15;
+        }
+        sim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+        sim.players[10].vel = Vec3::new(3.5, 0.0, 0.0);
+        sim.players[10].has_ball = true;
+        sim.players[10].defense = 0.45;
+        sim.players[10].header = 0.45;
+        sim.players[10].speed = 0.6;
+        sim.players[10].action = PlayerAction::Normal;
+
+        sim.players[15].pos = Vec3::new(0.80, 0.0, 0.0);
+        sim.players[15].vel = Vec3::new(-2.0, 0.0, 0.0);
+        sim.players[15].has_ball = false;
+        sim.players[15].defense = 1.05;
+        sim.players[15].header = 1.05;
+        sim.players[15].speed = 0.9;
+        sim.players[15].action = PlayerAction::Normal;
+        sim.ball.owner = Some(10);
+
+        let m10 = sim.players[10].mass_index();
+        let m15 = sim.players[15].mass_index();
+        let p_before = m10 * sim.players[10].vel.x + m15 * sim.players[15].vel.x;
+        let x10_before = sim.players[10].pos.x;
+        let x15_before = sim.players[15].pos.x;
+        sim.step_players(FIXED_DT);
+        let p_after = m10 * sim.players[10].vel.x + m15 * sim.players[15].vel.x;
+
+        assert!((p_after - p_before).abs() < 1e-3, "持球对抗应满足动量守恒: {p_before:.4} -> {p_after:.4}");
+        assert!(sim.players[10].vel.x < 1.5, "持球人迎面撞上重型防守者应明显减速受阻: {}", sim.players[10].vel.x);
+        assert!(sim.players[10].pos.dist_xz(sim.players[15].pos) >= PLAYER_RADIUS * 2.0 - 1e-4);
+        // 质量加权分离：相对无碰撞自由运动位移，较轻的 10 号被推退幅度应大于较重的 15 号
+        let free10_x = x10_before + 3.5 * FIXED_DT;
+        let free15_x = x15_before - 2.0 * FIXED_DT;
+        let shift10 = (sim.players[10].pos.x - free10_x).abs();
+        let shift15 = (sim.players[15].pos.x - free15_x).abs();
+        assert!(shift10 > shift15, "轻者分离位移应大于重者: shift10={shift10:.4} shift15={shift15:.4}");
+    }
+
+    #[test]
+    fn long_pass_lands_near_locked_teammate_instead_of_overshooting() {
+        let mut cfg = MatchConfig::default();
+        cfg.ai_home = true;
+        cfg.offside_enabled = false;
+        let mut sim = MatchSim::new(cfg, 301);
+        sim.phase = MatchPhase::Playing;
+        for i in 0..22 {
+            sim.players[i].active = i == 8 || i == 10;
+            sim.players[i].vel = Vec3::ZERO;
+        }
+        sim.players[10].pos = Vec3::new(-10.0, 0.0, 0.0);
+        sim.players[10].facing = 0.0;
+        sim.players[10].pass = 0.92;
+        sim.players[8].pos = Vec3::new(12.0, 0.0, 0.0); // 距离 22m
+        sim.ball.owner = Some(10);
+        sim.ball.pos = Vec3::new(-9.5, BALL_RADIUS, 0.0);
+        sim.ball.vel = Vec3::ZERO;
+
+        // 即使使用高档力度 0.92（旧逻辑会按 51.1m 踢飞过头），也应按目标距离 ~21.5m 解算落点
+        sim.perform_long_pass(10, Vec2::new(1.0, 0.0), 0.92, true);
+        let mut land_x = None;
+        for _ in 0..240 {
+            let prev_vy = sim.ball.vel.y;
+            sim.step_ball_physics(FIXED_DT, true);
+            if land_x.is_none() && prev_vy < -1.0 && sim.ball.vel.y > 0.0 {
+                land_x = Some(sim.ball.pos.x);
+                break;
+            }
+        }
+        let lx = land_x.expect("长传应落地");
+        assert!(
+            (lx - 12.0).abs() <= 4.5,
+            "长传落点应贴近目标队友 (12.0m)，而非飞过头: land_x={lx:.2}"
+        );
+    }
+
+    #[test]
+    fn short_pass_leads_moving_teammate_and_penalizes_back_to_target() {
+        let make = |facing: f32, mate_vz: f32| -> Vec3 {
+            let mut cfg = MatchConfig::default();
+            cfg.ai_home = true;
+            cfg.offside_enabled = false;
+            let mut sim = MatchSim::new(cfg, 404);
+            sim.phase = MatchPhase::Playing;
+            for i in 0..22 {
+                sim.players[i].active = i == 8 || i == 10;
+                sim.players[i].vel = Vec3::ZERO;
+            }
+            sim.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+            sim.players[10].facing = facing;
+            sim.players[10].pass = 0.85;
+            sim.players[8].pos = Vec3::new(14.0, 0.0, 0.0);
+            sim.players[8].vel = Vec3::new(0.0, 0.0, mate_vz);
+            sim.ball.owner = Some(10);
+            sim.ball.pos = Vec3::new(0.5, BALL_RADIUS, 0.0);
+            sim.ball.vel = Vec3::ZERO;
+            sim.perform_pass(10, Vec2::new(1.0, 0.0), 0.4, false, false);
+            sim.ball.vel
+        };
+        let v_fwd_still = make(0.0, 0.0);
+        let v_fwd_move = make(0.0, 5.5);
+        let v_back = make(PI, 0.0);
+        assert!(
+            v_fwd_move.z > v_fwd_still.z + 1.0,
+            "短传应预判队友跑动提前量: move_vz={:.2} still_vz={:.2}",
+            v_fwd_move.z,
+            v_fwd_still.z
+        );
+        assert!(
+            v_back.xz_len() < v_fwd_still.xz_len() * 0.84,
+            "背身短传出球速度应显著低于正对目标: back={:.2} fwd={:.2}",
+            v_back.xz_len(),
+            v_fwd_still.xz_len()
+        );
+    }
+
+    #[test]
+    fn shot_and_long_pass_degrade_power_and_accuracy_when_facing_away() {
+        let mut shot_fwd_spd = 0.0f32;
+        let mut shot_back_spd = 0.0f32;
+        let mut lp_fwd_spd = 0.0f32;
+        let mut lp_back_spd = 0.0f32;
+        let mut shot_fwd_err = 0.0f32;
+        let mut shot_back_err = 0.0f32;
+        let n = 16usize;
+        for seed in 1..=(n as u32) {
+            let run_shot = |facing: f32| -> (f32, f32) {
+                let mut cfg = MatchConfig::default();
+                cfg.ai_home = true;
+                let mut s = MatchSim::new(cfg, 500 + seed);
+                s.phase = MatchPhase::Playing;
+                for i in 0..22 {
+                    s.players[i].active = i == 10;
+                    s.players[i].vel = Vec3::ZERO;
+                }
+                s.players[10].pos = Vec3::new(30.0, 0.0, 0.0);
+                s.players[10].facing = facing;
+                s.players[10].shoot_acc = 0.85;
+                s.players[10].shoot_power = 0.85;
+                s.ball.owner = Some(10);
+                s.ball.pos = Vec3::new(30.5, BALL_RADIUS, 0.0);
+                s.perform_shot(10, Vec2::new(1.0, 0.0), 0.65, false, false, false);
+                (s.ball.vel.len(), s.ball.vel.z.abs())
+            };
+            let (fs, fe) = run_shot(0.0);
+            let (bs, be) = run_shot(PI);
+            shot_fwd_spd += fs;
+            shot_back_spd += bs;
+            shot_fwd_err += fe;
+            shot_back_err += be;
+
+            let run_lp = |facing: f32| -> f32 {
+                let mut cfg = MatchConfig::default();
+                cfg.pass_mode = PassMode::Manual;
+                let mut s = MatchSim::new(cfg, 700 + seed);
+                s.phase = MatchPhase::Playing;
+                for i in 0..22 {
+                    s.players[i].active = i == 10;
+                    s.players[i].vel = Vec3::ZERO;
+                }
+                s.players[10].pos = Vec3::new(0.0, 0.0, 0.0);
+                s.players[10].facing = facing;
+                s.ball.owner = Some(10);
+                s.ball.pos = Vec3::new(0.5, BALL_RADIUS, 0.0);
+                s.perform_long_pass(10, Vec2::new(1.0, 0.0), 0.6, true);
+                s.ball.vel.len()
+            };
+            lp_fwd_spd += run_lp(0.0);
+            lp_back_spd += run_lp(PI);
+        }
+        assert!(
+            shot_back_spd < shot_fwd_spd * 0.82,
+            "背身射门力量应明显衰减: back={:.2} fwd={:.2}",
+            shot_back_spd / n as f32,
+            shot_fwd_spd / n as f32
+        );
+        assert!(
+            shot_back_err > shot_fwd_err,
+            "背身射门偏离误差应大于正对射门: back={:.2} fwd={:.2}",
+            shot_back_err / n as f32,
+            shot_fwd_err / n as f32
+        );
+        assert!(
+            lp_back_spd < lp_fwd_spd * 0.90,
+            "背身长传力量应明显衰减: back={:.2} fwd={:.2}",
+            lp_back_spd / n as f32,
+            lp_fwd_spd / n as f32
+        );
     }
 }

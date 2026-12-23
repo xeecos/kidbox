@@ -4,7 +4,7 @@
 //! - Self（14 维）
 //! - Ball（12 维）
 //! - Field & Role Anchor（10 维）
-//! - Player Command `c`（12 维，M1–M3 默认全零占位，M4 激活）
+//! - Player Command `c`（12 维，M1–M3 默认全零占位，M4.1 起由 `command::TeamCommandState` 激活）
 //! - Entities（`21 × 12` + `entity_mask: [u8; 21]`）
 //! - Action Mask（`[u8; 8]`，与 `action_exec::ActionKind` 对齐）
 

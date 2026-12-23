@@ -15,7 +15,8 @@ fn main() {
 
     let net = ActorNet::from_path(&model).expect("load .kbm model");
     println!(
-        "[bench] model={model} params={} ego={} ent=({}x{}) hidden={} heads=({},{},{},{})",
+        "[bench] model={model} arch={} params={} ego={} ent=({}x{}) hidden={} heads=({},{},{},{})",
+        net.arch_name(),
         net.param_count(),
         net.ego_dim,
         football_core::obs::MAX_ENTITIES,
@@ -36,12 +37,28 @@ fn main() {
     let mut out = vec![0.0f32; n * net.out_dim()];
     let mut scratch = ActorScratch::for_net(&net);
     let bench_batch = |label: &str, net: &ActorNet, out: &mut Vec<f32>, scratch: &mut ActorScratch| {
+        let mut h_a = vec![0.0f32; n * net.hidden_dim];
+        let mut h_b = vec![0.0f32; n * net.hidden_dim];
         for _ in 0..200 {
-            net.forward_batch(&ego, &entities, &entity_mask, &action_mask, n, out, scratch);
+            if net.is_recurrent() {
+                net.forward_batch_recurrent(
+                    &ego, &entities, &entity_mask, &action_mask, Some(&h_a), n, out, Some(&mut h_b), scratch,
+                );
+                std::mem::swap(&mut h_a, &mut h_b);
+            } else {
+                net.forward_batch(&ego, &entities, &entity_mask, &action_mask, n, out, scratch);
+            }
         }
         let t0 = Instant::now();
         for _ in 0..iters {
-            net.forward_batch(&ego, &entities, &entity_mask, &action_mask, n, out, scratch);
+            if net.is_recurrent() {
+                net.forward_batch_recurrent(
+                    &ego, &entities, &entity_mask, &action_mask, Some(&h_a), n, out, Some(&mut h_b), scratch,
+                );
+                std::mem::swap(&mut h_a, &mut h_b);
+            } else {
+                net.forward_batch(&ego, &entities, &entity_mask, &action_mask, n, out, scratch);
+            }
         }
         let secs = t0.elapsed().as_secs_f64();
         let per_call_us = secs / iters as f64 * 1e6;

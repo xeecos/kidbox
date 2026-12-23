@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "count": 6,
+  "total_bytes": 2030310,
+  "profiles": [
+    {
+      "id": "beginner_rookie",
+      "file": "beginner_rookie.kbm",
+      "arch": "attn_gru",
+      "params": 94046,
+      "bytes": 377259,
+      "style": "rookie",
+      "elo": 980,
+      "tier": "beginner",
+      "description": "M3.1 BC rookie baseline (Beginner)"
+    },
+    {
+      "id": "amateur_balanced",
+      "file": "amateur_balanced.kbm",
+      "arch": "deepsets",
+      "params": 35774,
+      "bytes": 143906,
+      "style": "balanced",
+      "elo": 1015,
+      "tier": "amateur",
+      "description": "M2 11v11 DeepSets balanced (Amateur)"
+    },
+    {
+      "id": "pro_balanced",
+      "file": "pro_balanced.kbm",
+      "arch": "attn_gru",
+      "params": 94046,
+      "bytes": 377281,
+      "style": "balanced",
+      "elo": 1050,
+      "tier": "professional",
+      "description": "M3.2 cross-position wide balanced (Professional)"
+    },
+    {
+      "id": "pro_high_press",
+      "file": "pro_high_press.kbm",
+      "arch": "attn_gru",
+      "params": 94046,
+      "bytes": 377285,
+      "style": "high_press",
+      "elo": 1058,
+      "tier": "professional",
+      "description": "M3.3 League high-press specialist (Professional)"
+    },
+    {
+      "id": "pro_possession_cmd",
+      "file": "pro_possession_cmd.kbm",
+      "arch": "attn_gru",
+      "params": 94046,
+      "bytes": 377300,
+      "style": "possession",
+      "elo": 1051,
+      "tier": "professional",
+      "description": "M4.1 possession & command-responsive specialist"
+    },
+    {
+      "id": "top_counter",
+      "file": "top_counter.kbm",
+      "arch": "attn_gru",
+      "params": 94046,
+      "bytes": 377279,
+      "style": "counter",
+      "elo": 1073,
+      "tier": "top",
+      "description": "M3.4 COMA+Voronoi peak-Elo counter specialist (TopPlayer)"
+    }
+  ],
+  "team_styles": {
+    "BRA": "possession",
+    "FRA": "counter",
+    "ARG": "possession",
+    "ITA": "counter",
+    "ENG": "high_press",
+    "GER": "high_press",
+    "ESP": "possession",
+    "NED": "possession",
+    "POR": "balanced",
+    "JPN": "possession",
+    "KOR": "high_press",
+    "CHN": "balanced",
+    "CZE": "counter",
+    "SWE": "high_press",
+    "WXI": "balanced",
+    "EXI": "counter"
+  }
+}

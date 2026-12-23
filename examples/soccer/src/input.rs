@@ -10,12 +10,15 @@
 //! - W / R    = L2（攻守心态）/ R2（精密控球 / 弧线）
 //! - Enter    = Start（暂停 / 跳过）
 //! - Backspace / V = Select（切换视角）
+//! - 1/2/3/4  = 局部微操指令（前插/回撤/逼抢/要球；亦支持 L2+△×□○ 或 右摇杆 轻拨）
+//! - 5/6/7/8  = 循环调整战术滑块（防线高度/压迫强度/进攻宽度/传球冒险）
 //! - Esc / 鼠标右键 = 退出
 //! - F3       = 切换帧率 OSD
 //! - F9       = 开始/停止本地录像（MJPEG AVI，默认存 $HOME/kidbox_data/soccer/records/）
 
 use crate::math::Vec2;
 use eframe::egui::{self, Key};
+use football_core::command::MicroCommandKind;
 use gilrs::{Axis, Button, Gilrs};
 
 pub use football_core::input::{BtnState, FrameInput};
@@ -70,6 +73,8 @@ pub struct InputHub {
     last_menu_y: i8,
     menu_repeat_x: f32,
     menu_repeat_y: f32,
+    l2_combo_used: bool,
+    rstick_latched: bool,
 }
 
 impl InputHub {
@@ -98,6 +103,8 @@ impl InputHub {
             last_menu_y: 0,
             menu_repeat_x: 0.0,
             menu_repeat_y: 0.0,
+            l2_combo_used: false,
+            rstick_latched: false,
         }
     }
 
@@ -122,6 +129,8 @@ impl InputHub {
         let mut exit = false;
         let mut toggle_stats = false;
         let mut toggle_record = false;
+        let mut micro_cmd: Option<MicroCommandKind> = None;
+        let mut slider_delta = [0i8; 4];
 
         ctx.input(|i| {
             if i.key_down(Key::ArrowLeft) {
@@ -149,6 +158,28 @@ impl InputHub {
             exit = i.key_pressed(Key::Escape) || i.pointer.secondary_clicked();
             toggle_stats = i.key_pressed(Key::F3);
             toggle_record = i.key_pressed(Key::F9);
+            // M4.2: 键盘直达局部微操指令（1/2/3/4）与全局战术滑块循环（5/6/7/8）
+            if i.key_pressed(Key::Num1) {
+                micro_cmd = Some(MicroCommandKind::RunInBehind);
+            } else if i.key_pressed(Key::Num2) {
+                micro_cmd = Some(MicroCommandKind::DropSupport);
+            } else if i.key_pressed(Key::Num3) {
+                micro_cmd = Some(MicroCommandKind::PressTarget);
+            } else if i.key_pressed(Key::Num4) {
+                micro_cmd = Some(MicroCommandKind::CallForPass);
+            }
+            if i.key_pressed(Key::Num5) {
+                slider_delta[0] = 1;
+            }
+            if i.key_pressed(Key::Num6) {
+                slider_delta[1] = 1;
+            }
+            if i.key_pressed(Key::Num7) {
+                slider_delta[2] = 1;
+            }
+            if i.key_pressed(Key::Num8) {
+                slider_delta[3] = 1;
+            }
         });
 
         let mut gamepads = 0usize;
@@ -191,6 +222,28 @@ impl InputHub {
                     let k = ((stick_len - 0.22) / 0.78).clamp(0.0, 1.0);
                     mx += (sx / stick_len) * k;
                     my -= (sy / stick_len) * k;
+                }
+                // 右摇杆轻拨四向微操指令（回中解锁防连发）
+                let rx = gp.value(Axis::RightStickX);
+                let ry = gp.value(Axis::RightStickY);
+                let rlen = (rx * rx + ry * ry).sqrt();
+                if rlen < 0.30 {
+                    self.rstick_latched = false;
+                } else if !self.rstick_latched && rlen > 0.68 {
+                    self.rstick_latched = true;
+                    micro_cmd = if ry.abs() >= rx.abs() {
+                        Some(if ry > 0.0 {
+                            MicroCommandKind::RunInBehind
+                        } else {
+                            MicroCommandKind::DropSupport
+                        })
+                    } else {
+                        Some(if rx < 0.0 {
+                            MicroCommandKind::PressTarget
+                        } else {
+                            MicroCommandKind::CallForPass
+                        })
+                    };
                 }
             }
         }
@@ -244,15 +297,50 @@ impl InputHub {
         self.last_menu_y = raw_my;
 
         let now = self.time;
+        let mut st_pass = self.pass.update(b_pass, dt, now);
+        let mut st_long = self.long_pass.update(b_long, dt, now);
+        let mut st_shoot = self.shoot.update(b_shoot, dt, now);
+        let mut st_through = self.through.update(b_through, dt, now);
+        let mut st_tactics = self.tactics.update(b_tactics, dt, now);
+
+        // L2（W）短按循环心态；L2 + △/×/□/○ 组合下发局部微操指令（不冲突原有按键手感）
+        if st_tactics.pressed {
+            self.l2_combo_used = false;
+        }
+        if st_tactics.held {
+            if st_through.pressed {
+                micro_cmd = Some(MicroCommandKind::RunInBehind);
+                st_through.pressed = false;
+                st_through.held = false;
+                self.l2_combo_used = true;
+            } else if st_pass.pressed {
+                micro_cmd = Some(MicroCommandKind::DropSupport);
+                st_pass.pressed = false;
+                st_pass.held = false;
+                self.l2_combo_used = true;
+            } else if st_shoot.pressed {
+                micro_cmd = Some(MicroCommandKind::PressTarget);
+                st_shoot.pressed = false;
+                st_shoot.held = false;
+                self.l2_combo_used = true;
+            } else if st_long.pressed {
+                micro_cmd = Some(MicroCommandKind::CallForPass);
+                st_long.pressed = false;
+                st_long.held = false;
+                self.l2_combo_used = true;
+            }
+        }
+        st_tactics.pressed = st_tactics.released && !self.l2_combo_used;
+
         FrameInput {
             move_vec,
-            pass: self.pass.update(b_pass, dt, now),
-            long_pass: self.long_pass.update(b_long, dt, now),
-            shoot: self.shoot.update(b_shoot, dt, now),
-            through: self.through.update(b_through, dt, now),
+            pass: st_pass,
+            long_pass: st_long,
+            shoot: st_shoot,
+            through: st_through,
             switch: self.switch.update(b_switch, dt, now),
             sprint: self.sprint.update(b_sprint, dt, now),
-            tactics: self.tactics.update(b_tactics, dt, now),
+            tactics: st_tactics,
             finesse: self.finesse.update(b_finesse, dt, now),
             start: self.start.update(b_start, dt, now),
             select: self.select.update(b_select, dt, now),
@@ -261,6 +349,8 @@ impl InputHub {
             toggle_record,
             menu_dir: (menu_x, menu_y),
             gamepads,
+            micro_cmd,
+            slider_delta,
         }
     }
 }

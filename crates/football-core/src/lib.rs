@@ -1,7 +1,10 @@
 pub mod action_exec;
 pub mod ai;
+pub mod command;
 pub mod events;
 pub mod input;
+pub mod league;
+pub mod league_data;
 pub mod math;
 pub mod obs;
 pub mod physics;

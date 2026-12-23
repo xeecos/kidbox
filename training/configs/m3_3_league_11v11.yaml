@@ -1,0 +1,43 @@
+arch: "attn_gru"
+scenario: "11v11"
+num_envs: 64
+decision_interval: 6
+max_steps: 500
+horizon: 64
+chunk_len: 16
+total_updates: 45
+ppo_epochs: 3
+minibatch_size: 1024
+lr: 2.0e-4
+lr_end: 5.0e-5
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.2
+vf_coef: 0.5
+ent_coef: 0.006
+max_grad_norm: 0.5
+shaping_start: 0.8
+shaping_end: 0.2
+shaping_decay_updates: 45
+team_spirit: 0.5
+randomize_positions: true
+attr_jitter: 0.08
+mid_swap_prob: 0.35
+randomize_teams: true
+pfsp_frac: 0.55
+crossplay_hist_frac: 0.25
+crossplay_scripted_frac: 0.20
+crossplay_partner_slot_frac: 0.40
+matchup_refresh_updates: 3
+snapshot_interval: 15
+eval_games_per_opponent: 8
+eval_max_steps: 400
+max_cached_models: 6
+initial_learner_elo: 1050.0
+seed_pool_ckpts:
+  - "training/out/bc/bc_11v11_attn_gru.pt"
+  - "training/out/m3_2_11v11_crosspos/best.pt"
+scripted_partner_difficulty: "professional"
+seed: 20261223
+out_dir: "training/out/m3_3_league_11v11"
+device: "cuda"

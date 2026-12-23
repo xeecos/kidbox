@@ -253,11 +253,26 @@ pub fn apply_semantic_actions(
     substep_idx: u32,
     dt: f32,
 ) {
-    let gk_holding = sim.gk_holding_ball();
+    apply_semantic_actions_team(sim, actions, 0, substep_idx, dt);
+    apply_semantic_actions_team(sim, actions, 1, substep_idx, dt);
+}
 
-    for i in 0..22 {
-        let team = i / 11;
-        if !sim.cfg.external_outfield_ai[team] {
+/// 在单个 60Hz 物理子步中仅对指定队伍应用外部语义动作（支持主客错峰 10Hz 推理各自拥有 `substep_idx == 0`）。
+pub fn apply_semantic_actions_team(
+    sim: &mut MatchSim,
+    actions: &[SemanticAction; 22],
+    team: usize,
+    substep_idx: u32,
+    dt: f32,
+) {
+    if team >= 2 {
+        return;
+    }
+    let gk_holding = sim.gk_holding_ball();
+    let start = team * 11;
+
+    for i in start..(start + 11) {
+        if !sim.is_external_outfield(i) {
             continue;
         }
         if !sim.players[i].is_available() || sim.players[i].role == PlayerRole::Gk {
@@ -377,7 +392,7 @@ pub fn apply_semantic_actions(
                     let to_ball = Vec3::new(sim.ball.pos.x - p_pos.x, 0.0, sim.ball.pos.z - p_pos.z);
                     let ball_d = to_ball.xz_len();
                     if let Some(owner) = sim.ball.owner {
-                        if owner / 11 != team && ball_d < 1.65 && sim.players[i].kick_cd <= 0.0 {
+                        if owner / 11 != team && ball_d < 1.02 && sim.players[i].kick_cd <= 0.0 {
                             sim.attempt_standing_tackle(i);
                         }
                     }
@@ -492,6 +507,8 @@ mod tests {
         sim.players[10].has_ball = true;
         sim.players[10].pos = Vec3::new(10.0, 0.0, 0.0);
         sim.players[9].pos = Vec3::new(20.0, 0.0, 0.0);
+        // 移开中圈开球站位的客队前锋 21（默认在 x=11.2），避免带球直接撞上对方身体
+        sim.players[21].pos = Vec3::new(-10.0, 0.0, 12.0);
         sim.ball.pos = Vec3::new(10.5, BALL_RADIUS, 0.0);
         let start_x = sim.players[10].pos.x;
 

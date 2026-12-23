@@ -7,6 +7,7 @@
 mod audio;
 mod hud;
 mod input;
+mod league_ui;
 mod neural;
 mod record;
 mod renderer;
@@ -17,6 +18,8 @@ pub(crate) use football_core::ai;
 use audio::{AudioOut, Sfx};
 use eframe::egui;
 use eframe::egui_glow::CallbackFn;
+use football_core::league::LeagueState;
+use football_core::league_data::LEAGUES;
 use hud::{CupState, ScreenState};
 use input::{FrameInput, InputHub};
 use neural::NeuralHub;
@@ -33,6 +36,28 @@ use teams::TEAMS;
 
 /// 主界面无操作超过该秒数后自动进入 CPU vs CPU 自动比赛模式。
 const TITLE_IDLE_AUTO_SECS: f32 = 30.0;
+
+/// 自动比赛倍速档位（L1/Q 减速，R1/E 加速；默认 4×）。
+const AUTO_SPEED_STEPS: [u32; 6] = [1, 2, 4, 8, 16, 32];
+const DEFAULT_AUTO_SPEED_IDX: usize = 2;
+
+#[inline]
+fn cycle_auto_speed_idx(idx: usize, delta: i32) -> usize {
+    let n = AUTO_SPEED_STEPS.len() as i32;
+    (idx as i32 + delta).rem_euclid(n) as usize
+}
+
+/// 联赛键解析：`pl` 英超(0) / `ll` 西甲(1) / `sa` 意甲(2) / `bl` 德甲(3) / `l1` 法甲(4)，也支持数字 `0..4`。
+fn league_index_from_key(key: &str) -> Option<usize> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "pl" | "epl" | "0" => Some(0),
+        "ll" | "laliga" | "1" => Some(1),
+        "sa" | "seriea" | "2" => Some(2),
+        "bl" | "bundesliga" | "3" => Some(3),
+        "l1" | "ligue1" | "4" => Some(4),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 struct Cli {
@@ -65,6 +90,32 @@ struct Cli {
     ai_model_away: Option<PathBuf>,
     /// 小场/课程场景（1v0/2v1/2v2/3v3/5v5/11v11；默认常规 11v11）
     scenario: Option<ScenarioKind>,
+    /// 强制回退经典规则脚本 AI（禁用默认内嵌神经 AI）
+    ai_scripted: bool,
+    /// 关闭局间端侧自学习
+    no_self_learn: bool,
+    /// 在 `--headless --auto` 下也启用局间同步自学习（用于验证进化链路）
+    self_learn: bool,
+    /// 覆盖进化权重 `evolved.kbm` 落盘/加载路径
+    evolved_path: Option<PathBuf>,
+    /// M4.2: 玩家操控主队时由神经策略接管无光标队友并响应微操指令/战术滑块
+    ai_teammates: bool,
+    /// M4.3: 指定内嵌权重包配置（`auto` 按球队流派×难度切换，或直接指定 profile ID）
+    ai_roster: Option<String>,
+    /// M4.4: 关闭局内后台 CMA-ES 自适应战术演化
+    no_cmaes: bool,
+    /// M4.4: 在 `--headless` 下也启用同步 CMA-ES 局内自适应验证
+    cmaes: bool,
+    /// 自动比赛默认倍速（1 / 2 / 4 / 8 / 16 / 32；未指定时非录像模式默认 4×）
+    auto_speed: Option<u32>,
+    /// 联赛模式演示/冒烟：直接进入指定联赛（pl/ll/sa/bl/l1 或 0..4）
+    league: Option<String>,
+    /// 联赛模式演示：默认高亮的俱乐部下标（联赛内，默认 0）
+    league_club: Option<usize>,
+    /// 联赛模式演示：直达界面 select / clubs / hub（默认 hub）
+    league_screen: Option<String>,
+    /// 联赛模式演示：进入联赛中心前先用固定种子快进模拟 N 轮
+    league_sim: Option<u32>,
     shot: Option<PathBuf>,
     stats: bool,
 }
@@ -189,6 +240,69 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
                 })?;
                 cli.scenario = Some(kind);
             }
+            "--ai-scripted" | "--no-neural" => cli.ai_scripted = true,
+            "--ai-teammates" => cli.ai_teammates = true,
+            "--ai-roster" => {
+                cli.ai_roster = Some(
+                    args.next()
+                        .ok_or("--ai-roster 需要配置 ID（auto / beginner_rookie / amateur_balanced / pro_balanced / pro_high_press / pro_possession_cmd / top_counter）")?,
+                );
+            }
+            "--no-self-learn" => cli.no_self_learn = true,
+            "--self-learn" => cli.self_learn = true,
+            "--no-cmaes" => cli.no_cmaes = true,
+            "--cmaes" => cli.cmaes = true,
+            "--evolved-path" => {
+                cli.evolved_path = Some(PathBuf::from(
+                    args.next().ok_or("--evolved-path 需要 .kbm 文件路径")?,
+                ));
+            }
+            "--auto-speed" => {
+                let raw = args.next().ok_or("--auto-speed 需要倍速值（1/2/4/8/16/32）")?;
+                let v: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("--auto-speed 倍速无效: {raw}（可选 1/2/4/8/16/32）"))?;
+                if !AUTO_SPEED_STEPS.contains(&v) {
+                    return Err(format!("--auto-speed 仅支持 1/2/4/8/16/32，收到 {v}"));
+                }
+                cli.auto_speed = Some(v);
+            }
+            "--league" => {
+                let raw = args.next().ok_or("--league 需要联赛键（pl/ll/sa/bl/l1 或 0..4）")?;
+                if league_index_from_key(&raw).is_none() {
+                    return Err(format!("未知联赛 '{raw}'（可选 pl/ll/sa/bl/l1 或 0..4）"));
+                }
+                cli.league = Some(raw);
+            }
+            "--league-club" => {
+                let v: usize = args
+                    .next()
+                    .ok_or("--league-club 需要俱乐部下标（0..19）")?
+                    .parse()
+                    .map_err(|_| "--league-club 下标无效")?;
+                if v >= 20 {
+                    return Err(format!("--league-club 需在 0..19: {v}"));
+                }
+                cli.league_club = Some(v);
+            }
+            "--league-screen" => {
+                let raw = args.next().ok_or("--league-screen 需要界面名（select/clubs/hub）")?;
+                match raw.as_str() {
+                    "select" | "clubs" | "hub" => cli.league_screen = Some(raw),
+                    other => return Err(format!("未知界面 '{other}'（可选 select/clubs/hub）")),
+                }
+            }
+            "--league-sim" => {
+                let v: u32 = args
+                    .next()
+                    .ok_or("--league-sim 需要轮数（0..38）")?
+                    .parse()
+                    .map_err(|_| "--league-sim 轮数无效")?;
+                if v > 38 {
+                    return Err(format!("--league-sim 需在 0..38: {v}"));
+                }
+                cli.league_sim = Some(v);
+            }
             "--shot" => cli.shot = Some(PathBuf::from(args.next().ok_or("--shot 需要路径")?)),
             "-h" | "--help" => {
                 println!(
@@ -196,7 +310,14 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
          [--ai-model <主队.kbm>] [--ai-model-away <客队.kbm>] [--scenario <1v0|2v1|2v2|3v3|5v5|11v11>]\n\n说明:\n  --auto              CPU vs CPU 自动比赛（CPU 双方 AI，半场/加时自动推进，点球双方 AI 主罚）\n  --seed <n>          指定首场比赛的模拟随机种子（复现同一场比赛/录像；后续场次按 LCG 递推）\n  --difficulty <d>    覆盖 AI 难度：beginner / amateur / professional / top（默认 amateur）\n  --window <WxH>      桌面窗口内尺寸（默认 1280x720；录屏低配机可调小提帧率）\n  --record <path>     本地录像（MJPEG AVI，含 3D 画面与 HUD；F9 可随时开始/停止）\n  --replay <path>     回放 .kbrep 确定性录像（可与 --headless 或 --record/--quit-after-match 同用）
   --ai-model <path>   主队纯 Rust 神经策略权重（.kbm；在 --auto/--headless 下接管主队外场，门将仍走规则 AI）
   --ai-model-away <p> 客队神经策略权重（.kbm；任意模式下接管客队外场，可供玩家操控主队对抗）
-  --scenario <name>   小场场景（1v0/2v1/2v2/3v3/5v5/11v11；自动比赛/headless 下可用于验证 3v3 模型）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
+  --ai-teammates      玩家操控主队时由神经策略接管无光标队友（响应 1/2/3/4 或 L2+△×□○ 指令）
+  --ai-roster <id>    M4.3 内嵌 6 套权重包（auto 或指定 profile ID）
+  --scenario <name>   小场场景（1v0/2v1/2v2/3v3/5v5/11v11；自动比赛/headless 下可用于验证 3v3 模型）
+  --ai-scripted       禁用默认内嵌神经 AI，回退经典规则 AI
+  --no-self-learn     关闭局间端侧自学习
+  --self-learn        在 --headless --auto 下启用局间同步自学习（验证进化落盘）
+  --evolved-path <p>  指定 evolved.kbm 读写路径
+  --auto-speed <n>    自动比赛初始倍速：1/2/4/8/16/32（默认 4；比赛中 L1/R1 实时切换）\n  --league <key>      联赛模式直达：pl/ll/sa/bl/l1 或 0..4（默认进入联赛中心；可配合 --league-club <0..19>）\n  --league-screen <s> 联赛模式直达界面：select / clubs / hub（默认 hub）\n  --league-sim <n>    联赛中心进入前先用固定种子快进模拟 n 轮（0..38，用于预览中后期/赛季结束画面）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
                 );
                 std::process::exit(0);
             }
@@ -261,6 +382,16 @@ struct SoccerApp {
     setup_cfg: MatchConfig,
     cup: Option<CupState>,
     in_cup_match: bool,
+    /// 联赛模式：当前联赛状态（None = 未进入联赛模式）
+    league: Option<LeagueState>,
+    /// 当前比赛是否为联赛模式比赛（终场回写联赛积分榜）
+    in_league_match: bool,
+    /// 联赛选择界面当前高亮的联赛下标（进入俱乐部选择后沿用）
+    league_pick: usize,
+    /// 联赛中心操作菜单高亮项
+    league_cursor: usize,
+    /// 联赛中心提示文本（上轮结果 / 模拟结果）
+    league_toast: Option<String>,
     penalty_mode: bool,
     accum: f32,
     show_stats: bool,
@@ -271,6 +402,14 @@ struct SoccerApp {
     /// 是否处于 CPU vs CPU 自动比赛模式（终场后自动开下一场）
     auto_mode: bool,
     auto_restart_timer: f32,
+    /// 用户是否显式指定/调整过难度（未指定时自动比赛默认使用 `Professional` 多流派）
+    user_set_difficulty: bool,
+    /// 已启动的自动比赛场次（用于跨 16 支球队轮换）
+    auto_match_count: usize,
+    /// 当前自动比赛倍速档位索引（对应 `AUTO_SPEED_STEPS`）
+    auto_speed_idx: usize,
+    /// 终场已停留的真实秒数（先展示活体庆祝/离场画面，再浮现统计卡）
+    fulltime_elapsed: f32,
     /// 主界面连续无操作时长（秒）：达到 `TITLE_IDLE_AUTO_SECS` 自动进入自动比赛
     title_idle_secs: f32,
     /// 当前录像会话（None = 未在录）
@@ -307,6 +446,11 @@ struct RunOptions {
     replay: Option<PathBuf>,
     neural: Option<NeuralHub>,
     scenario: Option<ScenarioKind>,
+    auto_speed: Option<u32>,
+    league: Option<String>,
+    league_club: Option<usize>,
+    league_screen: Option<String>,
+    league_sim: Option<u32>,
 }
 
 impl Default for RunOptions {
@@ -323,6 +467,11 @@ impl Default for RunOptions {
             replay: None,
             neural: None,
             scenario: None,
+            auto_speed: None,
+            league: None,
+            league_club: None,
+            league_screen: None,
+            league_sim: None,
         }
     }
 }
@@ -346,10 +495,15 @@ impl SoccerApp {
         demo_cfg.away_team = 1;
         demo_cfg.ai_home = true;
         demo_cfg.time_of_day = TimeOfDay::Night;
+        let mut neural = run.neural;
+        if let Some(h) = &mut neural {
+            h.configure_match(&mut demo_cfg, true);
+            h.set_match_learning(false);
+            h.reset();
+        }
         let mut sim = MatchSim::new(demo_cfg, 200206);
         sim.title_demo = true;
         let mut setup_cfg = MatchConfig::default();
-        let mut neural = run.neural;
         if let Some(m) = run.match_mins {
             setup_cfg.match_mins_real = m;
         }
@@ -361,6 +515,16 @@ impl SoccerApp {
             .as_ref()
             .map(|r| (r.fps, r.max_width))
             .unwrap_or((DEFAULT_RECORD_FPS, DEFAULT_RECORD_MAX_WIDTH));
+        let auto_speed_idx = if let Some(spd) = run.auto_speed {
+            AUTO_SPEED_STEPS
+                .iter()
+                .position(|&s| s == spd)
+                .unwrap_or(DEFAULT_AUTO_SPEED_IDX)
+        } else if run.record.is_some() || run.record_seconds.is_some() {
+            0
+        } else {
+            DEFAULT_AUTO_SPEED_IDX
+        };
         let mut app = Self {
             gl,
             gl_error,
@@ -372,6 +536,11 @@ impl SoccerApp {
             setup_cfg,
             cup: None,
             in_cup_match: false,
+            league: None,
+            in_league_match: false,
+            league_pick: 0,
+            league_cursor: 0,
+            league_toast: None,
             penalty_mode: false,
             accum: 0.0,
             show_stats: run.show_stats,
@@ -381,6 +550,10 @@ impl SoccerApp {
             seed: 20020630,
             auto_mode: false,
             auto_restart_timer: 0.0,
+            user_set_difficulty: run.difficulty.is_some(),
+            auto_match_count: 0,
+            auto_speed_idx,
+            fulltime_elapsed: 0.0,
             title_idle_secs: 0.0,
             recorder: None,
             rec_fps: rec_features.0,
@@ -393,6 +566,57 @@ impl SoccerApp {
             neural: neural.take(),
             scenario: run.scenario,
         };
+        // 联赛模式演示/冒烟入口：直接定位到联赛选择 / 俱乐部选择 / 联赛中心
+        if let Some(raw) = &run.league {
+            if let Some(li) = league_index_from_key(raw) {
+                app.league_pick = li;
+                let max_club = LEAGUES[li].club_count - 1;
+                let club = run.league_club.unwrap_or(0).min(max_club);
+                match run.league_screen.as_deref().unwrap_or("hub") {
+                    "select" => {
+                        app.screen = ScreenState::LeagueSelect;
+                        app.cursor = li;
+                    }
+                    "clubs" => {
+                        app.screen = ScreenState::LeagueClubSelect;
+                        app.cursor = club;
+                    }
+                    _ => {
+                        app.league = Some(LeagueState::new(li, club));
+                        if let Some(n) = run.league_sim {
+                            if let Some(st) = &mut app.league {
+                                let mut seed = 20261223u32;
+                                let mut done = 0u32;
+                                for _ in 0..n {
+                                    if st.is_finished() {
+                                        break;
+                                    }
+                                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                                    if st.simulate_round(seed) > 0 {
+                                        done += 1;
+                                    }
+                                }
+                                app.league_toast = Some(if st.is_finished() {
+                                    let champ = st.champion.unwrap_or(0);
+                                    let ct = st.club_def(champ);
+                                    format!("演示快进：模拟 {} 轮至赛季结束，冠军 {} {}（{} 分）", done, ct.code, ct.name_zh, st.table[champ].points)
+                                } else {
+                                    format!("演示快进：已模拟 {} 轮，当前第 {} 轮", done, st.round)
+                                });
+                            }
+                        } else {
+                            app.league_toast = Some(format!(
+                                "已接手 {} · 从第 {} 轮开始 2026-27 赛季",
+                                LEAGUES[li].name_zh, LEAGUES[li].first_round
+                            ));
+                        }
+                        app.screen = ScreenState::LeagueHub;
+                        app.cursor = 0;
+                        app.league_cursor = 0;
+                    }
+                }
+            }
+        }
         // 先启动录像再开自动比赛/回放，保证开场哨也在视频里
         if let Some(opts) = run.record {
             app.start_recording(opts, run.record_seconds);
@@ -470,10 +694,33 @@ impl SoccerApp {
         }
     }
 
-    /// 启动一场 CPU vs CPU 自动比赛（沿用友谊赛设置里的球队、阵型、难度、时段）。
+    /// 启动一场 CPU vs CPU 自动比赛（首场沿用设置球队，后续跨 16 队轮换；未显式改难度时默认职业级多流派）。
     fn launch_auto_match(&mut self) {
-        let cfg = self.setup_cfg;
+        let mut cfg = self.setup_cfg;
+        if !self.user_set_difficulty {
+            cfg.difficulty = Difficulty::Professional;
+        }
+        if self.auto_match_count > 0 {
+            let n = self.auto_match_count;
+            cfg.home_team = (n * 3 + 1) % TEAMS.len();
+            cfg.away_team = (n * 5 + 2) % TEAMS.len();
+            if cfg.home_team == cfg.away_team {
+                cfg.away_team = (cfg.away_team + 1) % TEAMS.len();
+            }
+            cfg.home_formation = TEAMS[cfg.home_team].default_formation;
+            cfg.away_formation = TEAMS[cfg.away_team].default_formation;
+        }
+        self.auto_match_count = self.auto_match_count.wrapping_add(1);
         self.launch_auto_with(cfg);
+    }
+
+    #[inline]
+    fn current_auto_speed(&self) -> u32 {
+        if self.auto_mode {
+            AUTO_SPEED_STEPS[self.auto_speed_idx]
+        } else {
+            1
+        }
     }
 
     fn launch_auto_with(&mut self, mut cfg: MatchConfig) {
@@ -481,24 +728,26 @@ impl SoccerApp {
         cfg.auto_play = true;
         cfg.practice_mode = false;
         cfg.penalty_shootout_only = false;
+        cfg.skip_replays = AUTO_SPEED_STEPS[self.auto_speed_idx] >= 4;
         if let Some(h) = &mut self.neural {
             h.configure_match(&mut cfg, true);
+            h.set_match_learning(true);
+            h.reset();
         }
         let seed = match self.first_seed.take() {
             Some(s) => s,
             None => self.next_seed(),
         };
-        if let Some(h) = &mut self.neural {
-            h.reset();
-        }
         self.sim = MatchSim::new(cfg, seed);
         apply_client_scenario(&mut self.sim, self.scenario);
         self.sim.title_demo = false;
         self.screen = ScreenState::InMatch;
         self.cursor = 0;
         self.in_cup_match = false;
+        self.in_league_match = false;
         self.auto_mode = true;
         self.auto_restart_timer = 0.0;
+        self.fulltime_elapsed = 0.0;
         self.title_idle_secs = 0.0;
         self.audio.play(Sfx::WhistleShort);
     }
@@ -509,18 +758,31 @@ impl SoccerApp {
     }
 
     fn start_title_demo(&mut self) {
+        if let Some(h) = &mut self.neural {
+            h.trigger_match_learning(&self.sim);
+        }
         let mut cfg = MatchConfig::default();
         cfg.home_team = 0;
         cfg.away_team = 1;
         cfg.ai_home = true;
+        if let Some(h) = &mut self.neural {
+            h.configure_match(&mut cfg, true);
+            h.set_match_learning(false);
+            h.reset();
+        }
         let seed = self.next_seed();
         self.sim = MatchSim::new(cfg, seed);
         self.sim.title_demo = true;
         self.screen = ScreenState::Title;
         self.cursor = 0;
         self.in_cup_match = false;
+        self.in_league_match = false;
+        self.league = None;
+        self.league_toast = None;
+        self.league_cursor = 0;
         self.auto_mode = false;
         self.auto_restart_timer = 0.0;
+        self.fulltime_elapsed = 0.0;
         self.title_idle_secs = 0.0;
         self.replay_player = None;
     }
@@ -532,8 +794,11 @@ impl SoccerApp {
         }
         cfg.ai_home = false;
         cfg.practice_mode = false;
+        self.in_cup_match = false;
+        self.in_league_match = false;
         if let Some(h) = &mut self.neural {
             h.configure_match(&mut cfg, false);
+            h.set_match_learning(true);
             h.reset();
         }
         let seed = self.next_seed();
@@ -557,11 +822,109 @@ impl SoccerApp {
         self.sim = MatchSim::new(cfg, seed);
         self.sim.title_demo = false;
         self.in_cup_match = false;
+        self.in_league_match = false;
         self.screen = ScreenState::InMatch;
         self.cursor = 0;
         self.auto_mode = false;
         self.auto_restart_timer = 0.0;
         self.audio.play(Sfx::MenuConfirm);
+    }
+
+    /// 联赛模式：开始玩家本轮的真实比赛。
+    /// 玩家始终作为模拟主队（`cfg.home_team`）操控；录入结果时 `LeagueState::record_player_result` 会按真实主客场自动换算。
+    fn start_league_round_match(&mut self) {
+        let Some(st) = &self.league else { return; };
+        let Some((opp, _is_home)) = st.player_next_opponent() else { return; };
+        let mut cfg = self.setup_cfg;
+        cfg.home_team = st.player_team_id();
+        cfg.away_team = st.club_team_id(opp);
+        cfg.home_formation = st.club_def(st.player_club).default_formation;
+        cfg.away_formation = st.club_def(opp).default_formation;
+        // 联赛允许平局：关闭加时与点球
+        cfg.extra_time_enabled = false;
+        cfg.penalties_enabled = false;
+        cfg.penalty_shootout_only = false;
+        cfg.practice_mode = false;
+        cfg.auto_play = false;
+        self.league_toast = None;
+        self.launch_match(cfg);
+        self.in_league_match = true;
+    }
+
+    /// 联赛模式：CPU 完整模拟当前轮次（含玩家球队），更新积分榜并推进到下一轮。
+    fn simulate_league_round(&mut self) {
+        let seed = self.next_seed();
+        let Some(st) = &mut self.league else { return; };
+        let round = st.round;
+        let simulated = st.simulate_round(seed);
+        if simulated == 0 {
+            return;
+        }
+        let finished = st.is_finished();
+        let summary = if finished {
+            let champ = st.champion.unwrap_or(st.player_club);
+            let ct = st.club_def(champ);
+            format!("第 {} 轮已模拟 · 赛季结束，冠军：{} {}（{} 分）", round, ct.code, ct.name_zh, st.table[champ].points)
+        } else {
+            format!(
+                "第 {} 轮已全部模拟（{} 场），积分榜已更新 · 下一轮：第 {} 轮",
+                round,
+                st.def().club_count / 2,
+                st.round
+            )
+        };
+        self.league_toast = Some(summary);
+        self.league_cursor = 0;
+        self.audio.play(Sfx::WhistleShort);
+    }
+
+    /// 联赛模式：玩家实踢比赛终场，录入比分 + 模拟同轮其余比赛，回到联赛中心。
+    fn settle_league_match(&mut self) {
+        let pg = self.sim.score[0].min(9) as u8;
+        let og = self.sim.score[1].min(9) as u8;
+        let home_name = format!("{} {}", self.sim.home_def().code, self.sim.home_def().name_zh);
+        let away_name = format!("{} {}", self.sim.away_def().code, self.sim.away_def().name_zh);
+        let seed = self.next_seed();
+        self.in_league_match = false;
+        let Some(st) = &mut self.league else {
+            self.screen = ScreenState::Title;
+            return;
+        };
+        let round = st.round;
+        let ok = st.record_player_result(pg, og, seed);
+        let finished = st.is_finished();
+        if ok {
+            eprintln!(
+                "[soccer] 联赛 {} 第 {} 轮结算: {} {} - {} {} · 下一轮 {} · 玩家当前第 {} 名",
+                st.def().name_zh,
+                round,
+                home_name,
+                pg,
+                og,
+                away_name,
+                st.round,
+                st.player_rank()
+            );
+        }
+        self.league_toast = Some(if ok {
+            if finished {
+                let champ = st.champion.unwrap_or(st.player_club);
+                let ct = st.club_def(champ);
+                format!(
+                    "第 {} 轮：{} {} - {} {} · 赛季结束，冠军：{} {}（{} 分）",
+                    round, home_name, pg, og, away_name, ct.code, ct.name_zh, st.table[champ].points
+                )
+            } else {
+                format!(
+                    "第 {} 轮：{} {} - {} {} · 同轮其余比赛已模拟，积分榜已更新",
+                    round, home_name, pg, og, away_name
+                )
+            }
+        } else {
+            "本轮无你的比赛".to_string()
+        });
+        self.league_cursor = 0;
+        self.screen = ScreenState::LeagueHub;
     }
 
     fn handle_menus(&mut self, inp: &FrameInput, ctx: &egui::Context) {
@@ -572,7 +935,7 @@ impl SoccerApp {
         match self.screen {
             ScreenState::Title => {
                 if dy != 0 {
-                    self.cursor = (self.cursor as i32 + dy as i32).rem_euclid(7) as usize;
+                    self.cursor = (self.cursor as i32 + dy as i32).rem_euclid(8) as usize;
                     self.audio.play(Sfx::MenuMove);
                 }
                 if confirm {
@@ -585,18 +948,27 @@ impl SoccerApp {
                             self.cursor = 0;
                         }
                         1 => {
+                            // 联赛模式：先选择五大联赛之一
+                            self.league = None;
+                            self.in_league_match = false;
+                            self.league_toast = None;
+                            self.league_cursor = 0;
+                            self.screen = ScreenState::LeagueSelect;
+                            self.cursor = 0;
+                        }
+                        2 => {
                             self.screen = ScreenState::CupSelect;
                             self.cursor = 11; // 默认高亮中国队
                         }
-                        2 => {
+                        3 => {
                             self.penalty_mode = true;
                             self.setup_cfg.penalty_shootout_only = true;
                             self.screen = ScreenState::PenaltySetup;
                             self.cursor = 0;
                         }
-                        3 => self.launch_auto_match(),
-                        4 => self.launch_practice(),
-                        5 => self.screen = ScreenState::ControlsHelp,
+                        4 => self.launch_auto_match(),
+                        5 => self.launch_practice(),
+                        6 => self.screen = ScreenState::ControlsHelp,
                         _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                     }
                 }
@@ -622,7 +994,10 @@ impl SoccerApp {
                                 self.setup_cfg.away_team = (self.setup_cfg.away_team as i32 + dx as i32).rem_euclid(TEAMS.len() as i32) as usize;
                                 self.setup_cfg.away_formation = TEAMS[self.setup_cfg.away_team].default_formation;
                             }
-                            2 => self.setup_cfg.difficulty = self.setup_cfg.difficulty.next(),
+                            2 => {
+                                self.setup_cfg.difficulty = self.setup_cfg.difficulty.next();
+                                self.user_set_difficulty = true;
+                            }
                             3 => self.setup_cfg.time_of_day = self.setup_cfg.time_of_day.next(),
                             _ => {}
                         }
@@ -644,7 +1019,10 @@ impl SoccerApp {
                                     self.setup_cfg.pass_mode.prev()
                                 };
                             }
-                            4 => self.setup_cfg.difficulty = self.setup_cfg.difficulty.next(),
+                            4 => {
+                                self.setup_cfg.difficulty = self.setup_cfg.difficulty.next();
+                                self.user_set_difficulty = true;
+                            }
                             5 => {
                                 let opts = [3.0f32, 4.0, 6.0, 10.0];
                                 let cur = opts.iter().position(|&v| (v - self.setup_cfg.match_mins_real).abs() < 0.1).unwrap_or(1);
@@ -717,6 +1095,107 @@ impl SoccerApp {
                     self.screen = ScreenState::Title;
                 }
             }
+            ScreenState::LeagueSelect => {
+                let n = LEAGUES.len() as i32;
+                if dx != 0 || dy != 0 {
+                    let delta = if dx != 0 { dx as i32 } else { dy as i32 };
+                    self.cursor = (self.cursor as i32 + delta).rem_euclid(n) as usize;
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if confirm {
+                    self.audio.play(Sfx::MenuConfirm);
+                    self.league_pick = self.cursor;
+                    self.screen = ScreenState::LeagueClubSelect;
+                    self.cursor = 0;
+                }
+                if back || inp.exit {
+                    self.audio.play(Sfx::MenuBack);
+                    self.screen = ScreenState::Title;
+                    self.cursor = 1; // 回到主菜单「联赛模式」
+                }
+            }
+            ScreenState::LeagueClubSelect => {
+                let li = self.league_pick.min(LEAGUES.len() - 1);
+                let n = LEAGUES[li].club_count as i32;
+                let cols = 4i32;
+                if dx != 0 {
+                    self.cursor = (self.cursor as i32 + dx as i32).rem_euclid(n) as usize;
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if dy != 0 {
+                    // 4 列网格上下移动：按列循环，末行不满时跳到同列上一个有效行
+                    let nn = n as usize;
+                    let rows = (nn + cols as usize - 1) / cols as usize;
+                    let col = self.cursor % cols as usize;
+                    let mut row = self.cursor / cols as usize;
+                    for _ in 0..rows {
+                        row = (row as i32 + dy as i32).rem_euclid(rows as i32) as usize;
+                        let idx = row * cols as usize + col;
+                        if idx < nn {
+                            self.cursor = idx;
+                            break;
+                        }
+                    }
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if confirm {
+                    self.audio.play(Sfx::MenuConfirm);
+                    let seed = self.next_seed();
+                    let _ = seed;
+                    self.league = Some(LeagueState::new(li, self.cursor));
+                    self.league_cursor = 0;
+                    self.league_toast = Some(format!("已接手 {} · 从第 {} 轮开始 2026-27 赛季", LEAGUES[li].name_zh, LEAGUES[li].first_round));
+                    self.screen = ScreenState::LeagueHub;
+                    self.cursor = 0;
+                }
+                if back || inp.exit {
+                    self.audio.play(Sfx::MenuBack);
+                    self.screen = ScreenState::LeagueSelect;
+                    self.cursor = li;
+                }
+            }
+            ScreenState::LeagueHub => {
+                let menu_len = self.league.as_ref().map(|st| if st.is_finished() { 1 } else { 3 }).unwrap_or(1);
+                if dy != 0 {
+                    self.league_cursor = (self.league_cursor as i32 + dy as i32).rem_euclid(menu_len as i32) as usize;
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if confirm {
+                    let finished = self.league.as_ref().map(|st| st.is_finished()).unwrap_or(true);
+                    if finished {
+                        self.audio.play(Sfx::MenuBack);
+                        self.start_title_demo();
+                        self.cursor = 1;
+                    } else {
+                        match self.league_cursor {
+                            0 => {
+                                let has_fixture = self.league.as_ref().and_then(|st| st.player_next_opponent()).is_some();
+                                if has_fixture {
+                                    self.audio.play(Sfx::MenuConfirm);
+                                    self.start_league_round_match();
+                                } else {
+                                    self.audio.play(Sfx::MenuConfirm);
+                                    self.simulate_league_round();
+                                }
+                            }
+                            1 => {
+                                self.audio.play(Sfx::MenuConfirm);
+                                self.simulate_league_round();
+                            }
+                            _ => {
+                                self.audio.play(Sfx::MenuBack);
+                                self.start_title_demo();
+                                self.cursor = 1;
+                            }
+                        }
+                    }
+                }
+                if back || inp.exit {
+                    self.audio.play(Sfx::MenuBack);
+                    self.start_title_demo();
+                    self.cursor = 1;
+                }
+            }
             ScreenState::ControlsHelp => {
                 if confirm || back || inp.exit {
                     self.audio.play(Sfx::MenuBack);
@@ -725,9 +1204,13 @@ impl SoccerApp {
             }
             ScreenState::PauseOverlay => {
                 let is_practice = self.sim.cfg.practice_mode;
-                let row_count = if is_practice { 6 } else { 8 };
+                let row_count = if is_practice { 6 } else { 12 };
                 if dy != 0 {
                     self.cursor = (self.cursor as i32 + dy as i32).rem_euclid(row_count) as usize;
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if !is_practice && dx != 0 && (4..=7).contains(&self.cursor) {
+                    self.sim.cmd_state.sliders[0].adjust_clamped(self.cursor - 4, dx);
                     self.audio.play(Sfx::MenuMove);
                 }
                 if confirm {
@@ -763,10 +1246,19 @@ impl SoccerApp {
                                 let nf = self.sim.cfg.home_formation.next();
                                 self.sim.apply_formation(0, nf);
                             }
-                            3 => self.sim.home_mentality = self.sim.home_mentality.cycle(),
-                            4 => self.sim.camera.mode = self.sim.camera.mode.next(),
-                            5 => self.screen = ScreenState::MatchStatsOverlay,
-                            6 => self.launch_match(self.sim.cfg),
+                            3 => {
+                                self.sim.home_mentality = self.sim.home_mentality.cycle();
+                                self.sim.cmd_state.sliders[0] =
+                                    football_core::command::TacticalSliders::from_mentality(
+                                        self.sim.home_mentality,
+                                    );
+                            }
+                            4..=7 => {
+                                self.sim.cmd_state.sliders[0].cycle_step(self.cursor - 4, 1);
+                            }
+                            8 => self.sim.camera.mode = self.sim.camera.mode.next(),
+                            9 => self.screen = ScreenState::MatchStatsOverlay,
+                            10 => self.launch_match(self.sim.cfg),
                             _ => self.start_title_demo(),
                         }
                     }
@@ -883,8 +1375,50 @@ impl eframe::App for SoccerApp {
                 self.cursor = 0;
                 self.audio.play(Sfx::MenuConfirm);
             } else {
-                self.accum = (self.accum + raw_dt).min(0.06);
-                while self.accum >= FIXED_DT {
+                if self.auto_mode {
+                    let delta = if inp.sprint.pressed {
+                        1
+                    } else if inp.switch.pressed {
+                        -1
+                    } else {
+                        0
+                    };
+                    if delta != 0 {
+                        self.auto_speed_idx = cycle_auto_speed_idx(self.auto_speed_idx, delta);
+                        let spd = AUTO_SPEED_STEPS[self.auto_speed_idx];
+                        self.sim.cfg.skip_replays = spd >= 4;
+                        self.audio.play(Sfx::MenuMove);
+                        let sub = if spd >= 4 {
+                            format!("当前速度: {spd}×（跳过回放 · L1 减速 / R1 加速）")
+                        } else {
+                            format!("当前速度: {spd}×（L1 减速 / R1 加速）")
+                        };
+                        self.sim
+                            .push_banner("自动比赛倍速", sub, [255, 224, 108], 1.3);
+                    }
+                }
+                let sim_speed = self.current_auto_speed();
+                let max_steps: usize = match sim_speed {
+                    1 => 4,
+                    2 => 4,
+                    4 => 8,
+                    8 => 14,
+                    16 => 28,
+                    _ => 60,
+                };
+                let step_budget = match sim_speed {
+                    1 => Duration::from_millis(22),
+                    2..=4 => Duration::from_millis(14),
+                    8 => Duration::from_millis(22),
+                    16 => Duration::from_millis(32),
+                    _ => Duration::from_millis(48),
+                };
+                self.accum =
+                    (self.accum + raw_dt * sim_speed as f32).min(FIXED_DT * max_steps as f32 + 0.002);
+                let mut step_inp = inp;
+                let mut steps = 0usize;
+                let step_t0 = Instant::now();
+                while self.accum >= FIXED_DT && steps < max_steps {
                     let use_neural = self
                         .neural
                         .as_ref()
@@ -893,19 +1427,73 @@ impl eframe::App for SoccerApp {
                     if use_neural {
                         if let Some(h) = &mut self.neural {
                             let sim = &mut self.sim;
-                            sim.step_with_hook(FIXED_DT, &inp, |s, dt| h.on_frame(s, dt));
+                            sim.step_with_hook(FIXED_DT, &step_inp, |s, dt| h.on_frame(s, dt));
                         }
                     } else {
-                        self.sim.step(FIXED_DT, &inp);
+                        self.sim.step(FIXED_DT, &step_inp);
                     }
+                    if steps == 0 {
+                        step_inp.select.pressed = false;
+                        step_inp.pass.pressed = false;
+                        step_inp.start.pressed = false;
+                    }
+                    steps += 1;
                     self.accum -= FIXED_DT;
+                    if steps >= 1 && step_t0.elapsed() >= step_budget {
+                        if sim_speed == 1 {
+                            self.accum = self.accum.min(FIXED_DT * 2.0);
+                        } else {
+                            self.accum = 0.0;
+                        }
+                        break;
+                    }
                 }
+                if steps >= max_steps {
+                    self.accum = 0.0;
+                }
+                let mut last_sfx: Option<Sfx> = None;
                 for sfx in self.sim.take_sfx() {
+                    if sim_speed >= 8
+                        && !matches!(
+                            sfx,
+                            Sfx::CrowdCheer
+                                | Sfx::WhistleLong
+                                | Sfx::WhistleDouble
+                                | Sfx::PostHit
+                                | Sfx::NetSwish
+                        )
+                    {
+                        continue;
+                    }
+                    if sim_speed >= 2 && last_sfx == Some(sfx) {
+                        continue;
+                    }
                     self.audio.play(sfx);
+                    last_sfx = Some(sfx);
                 }
                 self.audio.set_excitement(self.sim.crowd_excitement);
 
-                // 自动比赛（CPU vs CPU）：终场统计停留 8 秒后自动开下一场（× / Start 立即开始）；
+                // 先回收可能已完成的后台进化结果，再按中场/终场阶段触发新一轮学习
+                if let Some((label, out)) = self.neural.as_mut().and_then(|h| h.poll_learning_result()) {
+                    let sub = format!(
+                        "{label} 升至第 {} 代（累计 {} 场 · 漂移 {:.3}）",
+                        out.generation, out.matches_learned, out.max_drift
+                    );
+                    self.sim.push_banner("AI 自学习进化完成", sub, [120, 245, 175], 3.2);
+                }
+
+                // 中场阶段进化（不额外计入完赛场次）与终场正式进化（均零阻塞后台运行）
+                if self.sim.phase == MatchPhase::HalfTime {
+                    if let Some(h) = &mut self.neural {
+                        h.trigger_halftime_learning(&self.sim);
+                    }
+                } else if self.sim.phase == MatchPhase::FullTime {
+                    if let Some(h) = &mut self.neural {
+                        h.trigger_match_learning(&self.sim);
+                    }
+                }
+
+                // 自动比赛（CPU vs CPU）：终场按倍速缩短等待并尽量等后台进化完成后开下一场；
                 // --quit-after-match 时改为统计停留 4 秒后退出，专供录完整场视频。
                 if self.auto_mode && self.sim.phase == MatchPhase::FullTime {
                     self.auto_restart_timer += raw_dt;
@@ -913,19 +1501,40 @@ impl eframe::App for SoccerApp {
                         if self.auto_restart_timer >= 4.0 {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                    } else if (inp.pass.pressed || inp.start.pressed) || self.auto_restart_timer >= 8.0 {
-                        self.launch_auto_match();
+                    } else {
+                        let restart_wait = (8.0 / sim_speed as f32).max(0.6);
+                        let learning_busy = self
+                            .neural
+                            .as_ref()
+                            .map(|h| h.is_learning_busy())
+                            .unwrap_or(false);
+                        if (inp.pass.pressed || inp.start.pressed)
+                            || (self.auto_restart_timer >= restart_wait && !learning_busy)
+                            || self.auto_restart_timer >= 15.0
+                        {
+                            self.launch_auto_match();
+                        }
                     }
                 } else {
                     self.auto_restart_timer = 0.0;
                 }
 
-                // 终场结算（若在国际杯中自动更新对阵表）
+                if self.sim.phase == MatchPhase::FullTime {
+                    self.fulltime_elapsed += raw_dt;
+                } else {
+                    self.fulltime_elapsed = 0.0;
+                }
+
+                // 终场结算（先留出活体画面再弹统计卡；第一次按 ×/Start 立即显出统计卡，第二次继续）
                 if !self.auto_mode
                     && self.sim.phase == MatchPhase::FullTime
                     && (inp.pass.pressed || inp.start.pressed)
                 {
-                    if self.in_cup_match {
+                    if self.fulltime_elapsed < 2.6 {
+                        self.fulltime_elapsed = 3.0;
+                    } else if self.in_league_match {
+                        self.settle_league_match();
+                    } else if self.in_cup_match {
                         let hs = self.sim.score[0];
                         let as_ = self.sim.score[1];
                         let won = self.sim.winner.map(|w| w == 0).unwrap_or(hs >= as_);
@@ -946,7 +1555,19 @@ impl eframe::App for SoccerApp {
                 self.accum = (self.accum + raw_dt).min(0.05);
                 let empty = FrameInput::default();
                 while self.accum >= FIXED_DT {
-                    self.sim.step(FIXED_DT, &empty);
+                    let use_neural = self
+                        .neural
+                        .as_ref()
+                        .map(|h| h.controls(&self.sim))
+                        .unwrap_or(false);
+                    if use_neural {
+                        if let Some(h) = &mut self.neural {
+                            let sim = &mut self.sim;
+                            sim.step_with_hook(FIXED_DT, &empty, |s, dt| h.on_frame(s, dt));
+                        }
+                    } else {
+                        self.sim.step(FIXED_DT, &empty);
+                    }
                     self.accum -= FIXED_DT;
                 }
                 let _ = self.sim.take_sfx();
@@ -996,6 +1617,16 @@ impl eframe::App for SoccerApp {
             }
         }
 
+        // 非阻塞轮询后台自学习线程结果，就绪即热替换并提示用户
+        if let Some((label, out)) = self.neural.as_mut().and_then(|h| h.poll_learning_result()) {
+            let sub = format!(
+                "{label} 升至第 {} 代（累计 {} 场 · 漂移 {:.3}）",
+                out.generation, out.matches_learned, out.max_drift
+            );
+            self.sim.push_banner("AI 自学习进化完成", sub, [120, 245, 175], 3.2);
+        }
+        let ai_badge = self.neural.as_ref().map(|h| h.status_badge());
+
         // 覆盖对应屏幕的 UI
         match self.screen {
             ScreenState::Title => hud::draw_title_screen(
@@ -1003,6 +1634,7 @@ impl eframe::App for SoccerApp {
                 full,
                 self.cursor,
                 (TITLE_IDLE_AUTO_SECS - self.title_idle_secs).max(0.0),
+                ai_badge.as_deref(),
             ),
             ScreenState::ExhibitionSetup => hud::draw_exhibition_setup(
                 ui,
@@ -1038,22 +1670,54 @@ impl eframe::App for SoccerApp {
                     hud::draw_cup_bracket(ui, full, cup);
                 }
             }
+            ScreenState::LeagueSelect => league_ui::draw_league_select(ui, full, self.cursor),
+            ScreenState::LeagueClubSelect => league_ui::draw_league_club_select(ui, full, self.league_pick.min(LEAGUES.len() - 1), self.cursor),
+            ScreenState::LeagueHub => {
+                if let Some(st) = &self.league {
+                    league_ui::draw_league_hub(ui, full, st, self.league_cursor, self.league_toast.as_deref());
+                }
+            }
             ScreenState::ControlsHelp => hud::draw_controls_help(ui, full),
             ScreenState::InMatch => {
-                hud::draw_match_hud(ui, full, &self.sim, vp, self.show_stats, self.fps);
+                hud::draw_match_hud(
+                    ui,
+                    full,
+                    &self.sim,
+                    vp,
+                    self.show_stats,
+                    self.fps,
+                    ai_badge.as_deref(),
+                    self.current_auto_speed(),
+                );
                 if self.sim.phase == MatchPhase::FullTime {
-                    let hint = if self.auto_mode && self.quit_after_match {
-                        "自动比赛 · 录像结束，即将退出"
-                    } else if self.auto_mode {
-                        "自动比赛 · 下一场即将开始（× / Start 立即开始）"
+                    let stats_delay = if self.auto_mode {
+                        (2.4 / self.current_auto_speed() as f32).max(0.5)
                     } else {
-                        "× / Start 继续"
+                        2.6
                     };
-                    hud::draw_match_stats(ui, full, &self.sim, "全场结束 FULL TIME", hint);
+                    if self.fulltime_elapsed >= stats_delay {
+                        let hint = if self.auto_mode && self.quit_after_match {
+                            "自动比赛 · 录像结束，即将退出"
+                        } else if self.auto_mode {
+                            "自动比赛 · 下一场即将开始（× / Start 立即开始）"
+                        } else {
+                            "× / Start 继续"
+                        };
+                        hud::draw_match_stats(ui, full, &self.sim, "全场结束 FULL TIME", hint);
+                    }
                 }
             }
             ScreenState::PauseOverlay => {
-                hud::draw_match_hud(ui, full, &self.sim, vp, self.show_stats, self.fps);
+                hud::draw_match_hud(
+                    ui,
+                    full,
+                    &self.sim,
+                    vp,
+                    self.show_stats,
+                    self.fps,
+                    ai_badge.as_deref(),
+                    self.current_auto_speed(),
+                );
                 hud::draw_pause_overlay(ui, full, self.cursor, &self.sim);
             }
             ScreenState::MatchStatsOverlay => {
@@ -1140,7 +1804,7 @@ fn run_headless(cli: &Cli, frames: u32, mut neural: Option<NeuralHub>) -> Result
     if let Some(m) = cli.match_mins {
         cfg.match_mins_real = m;
     }
-    if let Some(h) = &neural {
+    if let Some(h) = &mut neural {
         h.configure_match(&mut cfg, true);
     }
     let mut seed = cli.seed.unwrap_or(20020630);
@@ -1167,6 +1831,25 @@ fn run_headless(cli: &Cli, frames: u32, mut neural: Option<NeuralHub>) -> Result
             sim.step(FIXED_DT, &empty);
         }
         done_frames += 1;
+        if cli.cmaes && done_frames == 900 {
+            if let Some(h) = &mut neural {
+                if let Some(rep) = h.trigger_cmaes_sync_if_ready(&mut sim) {
+                    println!(
+                        "[soccer] CMA-ES 局内自适应: gen={} tag={} fit={:.3}->{:.3} ({:.1} ms) def_line={:+.2}m compact={:+.2}m width={:+.2} flank_z={:+.2}m press_r={:+.2}m",
+                        rep.generation,
+                        rep.tag_zh,
+                        rep.base_fitness,
+                        rep.best_fitness,
+                        rep.elapsed_ms,
+                        rep.params.def_line_offset_m,
+                        rep.params.compactness_offset_m,
+                        rep.params.width_bias,
+                        rep.params.flank_shift_z,
+                        rep.params.press_radius_offset_m,
+                    );
+                }
+            }
+        }
         if !sim.ball.pos.is_finite() || !sim.ball.vel.is_finite() {
             return Err("球物理出现 NaN/Inf".to_string());
         }
@@ -1175,7 +1858,24 @@ fn run_headless(cli: &Cli, frames: u32, mut neural: Option<NeuralHub>) -> Result
                 return Err(format!("球员 {} 位置/速度出现 NaN/Inf", p.name));
             }
         }
-        // 自动比赛验证：终场即结算并自动开下一场（换对手、换种子），把整套规则/物理/AI 连跑多场
+        // 自动比赛验证：中场阶段进化 + 终场结算并自动开下一场（换对手、换种子、重载对应进化权重）
+        if cli.auto_play && cli.self_learn && sim.phase == MatchPhase::HalfTime {
+            if let Some(h) = &mut neural {
+                for (pid, out) in h.trigger_halftime_learning_sync(&sim) {
+                    println!(
+                        "[soccer] 中场自学习进化({pid}): 第 {} 代 | 累计 {} 场 / {} 步 | n={} r={:+.4} ent={:.3} drift={:.4} ({:.1} ms)",
+                        out.generation,
+                        out.matches_learned,
+                        out.total_steps,
+                        out.transitions_used,
+                        out.mean_reward,
+                        out.avg_entropy,
+                        out.max_drift,
+                        out.elapsed_ms
+                    );
+                }
+            }
+        }
         if cli.auto_play && sim.phase == MatchPhase::FullTime {
             played += 1;
             total_goals += sim.score[0] + sim.score[1];
@@ -1205,6 +1905,21 @@ fn run_headless(cli: &Cli, frames: u32, mut neural: Option<NeuralHub>) -> Result
                 sim.stats[1].yellow_cards,
                 sim.winner,
             );
+            if let Some(h) = &mut neural {
+                if let Some(out) = h.trigger_match_learning_sync(&sim) {
+                    println!(
+                        "[soccer] 自学习进化: 第 {} 代 | 累计 {} 场 / {} 步 | n={} r={:+.4} ent={:.3} drift={:.4} ({:.1} ms)",
+                        out.generation,
+                        out.matches_learned,
+                        out.total_steps,
+                        out.transitions_used,
+                        out.mean_reward,
+                        out.avg_entropy,
+                        out.max_drift,
+                        out.elapsed_ms
+                    );
+                }
+            }
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_903_223);
             cfg.home_team = (played as usize * 3 + 1) % team_count;
             cfg.away_team = (played as usize * 5 + 2) % team_count;
@@ -1214,6 +1929,7 @@ fn run_headless(cli: &Cli, frames: u32, mut neural: Option<NeuralHub>) -> Result
             cfg.home_formation = crate::teams::TEAMS[cfg.home_team].default_formation;
             cfg.away_formation = crate::teams::TEAMS[cfg.away_team].default_formation;
             if let Some(h) = &mut neural {
+                h.configure_match(&mut cfg, true);
                 h.reset();
             }
             sim = MatchSim::new(cfg, seed);
@@ -1333,13 +2049,44 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let neural = match NeuralHub::load(cli.ai_model.as_deref(), cli.ai_model_away.as_deref()) {
+    let is_headless = cli.headless.is_some();
+    let self_learn = if is_headless {
+        cli.self_learn && !cli.no_self_learn
+    } else {
+        !cli.no_self_learn
+    };
+    let mut neural = match NeuralHub::load_with_roster(
+        cli.ai_model.as_deref(),
+        cli.ai_model_away.as_deref(),
+        cli.ai_roster.as_deref(),
+        cli.ai_scripted
+            || (is_headless
+                && cli.ai_model.is_none()
+                && cli.ai_model_away.is_none()
+                && cli.ai_roster.is_none()
+                && !cli.self_learn),
+        self_learn,
+        cli.evolved_path.clone(),
+    ) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("[soccer] {e}");
             std::process::exit(2);
         }
     };
+    if cli.ai_teammates {
+        if let Some(h) = &mut neural {
+            h.set_human_teammates(true);
+        }
+    }
+    if let Some(h) = &mut neural {
+        let enable_cmaes = if is_headless {
+            cli.cmaes && !cli.no_cmaes
+        } else {
+            !cli.no_cmaes
+        };
+        h.set_cmaes_enabled(enable_cmaes);
+    }
     if let Some(frames) = cli.headless {
         if cli.record.is_some() {
             eprintln!("[soccer] --record 需要图形界面渲染，不能与 --headless 同用");
@@ -1407,6 +2154,11 @@ fn main() {
         replay: cli.replay.clone(),
         neural,
         scenario: cli.scenario,
+        auto_speed: cli.auto_speed,
+        league: cli.league.clone(),
+        league_club: cli.league_club,
+        league_screen: cli.league_screen.clone(),
+        league_sim: cli.league_sim,
     };
     if let Err(e) = eframe::run_native(
         "实况足球 3D",
@@ -3165,6 +3917,7 @@ mod tests {
         let mut sim = MatchSim::new(MatchConfig::default(), 1005);
         sim.phase = MatchPhase::Playing;
         for i in 0..22 {
+            sim.players[i].active = i == 0;
             sim.players[i].red_card = i != 0;
         }
         sim.ref_pos = Vec3::new(-40.0, 0.0, -30.0);
@@ -5226,6 +5979,7 @@ mod tests {
         sim.players[heavy].header = 1.10;
         sim.players[heavy].speed = 1.00;
         sim.ball.owner = None;
+        sim.phase = MatchPhase::Playing;
         let mi = sim.players[light].mass_index();
         let mj = sim.players[heavy].mass_index();
         assert!(mj > mi + 0.15, "质量指数应有显著差异: light={mi:.3} heavy={mj:.3}");
@@ -6240,10 +6994,79 @@ mod tests {
     }
 
     #[test]
+    fn league_cli_flags_and_sim_club_teams() {
+        assert_eq!(league_index_from_key("pl"), Some(0));
+        assert_eq!(league_index_from_key("LL"), Some(1));
+        assert_eq!(league_index_from_key("sa"), Some(2));
+        assert_eq!(league_index_from_key("bl"), Some(3));
+        assert_eq!(league_index_from_key("l1"), Some(4));
+        assert_eq!(league_index_from_key("4"), Some(4));
+        assert_eq!(league_index_from_key("xx"), None);
+
+        let cli = parse_cli_args(["--league", "ll", "--league-club", "3", "--league-screen", "clubs"].map(String::from)).unwrap();
+        assert_eq!(cli.league.as_deref(), Some("ll"));
+        assert_eq!(cli.league_club, Some(3));
+        assert_eq!(cli.league_screen.as_deref(), Some("clubs"));
+        assert!(parse_cli_args(["--league", "xx"].map(String::from)).is_err());
+        assert!(parse_cli_args(["--league-club", "20"].map(String::from)).is_err());
+        assert!(parse_cli_args(["--league-screen", "foo"].map(String::from)).is_err());
+
+        // 俱乐部球队可直接进入 11v11 仿真：阿森纳(16) vs 巴塞罗那(36)
+        use football_core::league::club_team_id;
+        let mut cfg = MatchConfig::default();
+        cfg.home_team = club_team_id(0, 0);
+        cfg.away_team = club_team_id(1, 0);
+        cfg.home_formation = crate::teams::team_def(cfg.home_team).default_formation;
+        cfg.away_formation = crate::teams::team_def(cfg.away_team).default_formation;
+        cfg.extra_time_enabled = false;
+        cfg.penalties_enabled = false;
+        let mut sim = MatchSim::new(cfg, 20261223);
+        assert_eq!(sim.home_def().code, "ARS");
+        assert_eq!(sim.away_def().code, "BAR");
+        assert_eq!(sim.players.len(), 22);
+        assert!(sim.players.iter().all(|p| p.name.is_ascii() && !p.name.is_empty()));
+        sim.title_demo = false;
+        let empty = FrameInput::default();
+        for _ in 0..180 {
+            sim.step(FIXED_DT, &empty);
+            assert!(sim.ball.pos.x.is_finite() && sim.ball.pos.y.is_finite() && sim.ball.pos.z.is_finite());
+        }
+        let _ = sim.phase;
+    }
+
+    #[test]
     fn cli_parses_replay_flag() {
         let cli = parse_cli_args(["--headless", "0", "--replay", "demo.kbrep"].map(String::from)).unwrap();
         assert_eq!(cli.headless, Some(0));
         assert_eq!(cli.replay, Some(PathBuf::from("demo.kbrep")));
         assert!(parse_cli_args(["--replay"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn auto_speed_cycles_and_cli_parses_auto_speed() {
+        // 默认 4× (idx=2) -> R1 加速: 8× -> 16× -> 32× -> 1× -> 2× -> 4×
+        let mut idx = DEFAULT_AUTO_SPEED_IDX;
+        assert_eq!(AUTO_SPEED_STEPS[idx], 4);
+        idx = cycle_auto_speed_idx(idx, 1);
+        assert_eq!(AUTO_SPEED_STEPS[idx], 8);
+        idx = cycle_auto_speed_idx(idx, 1);
+        assert_eq!(AUTO_SPEED_STEPS[idx], 16);
+        idx = cycle_auto_speed_idx(idx, 1);
+        assert_eq!(AUTO_SPEED_STEPS[idx], 32);
+        idx = cycle_auto_speed_idx(idx, 1);
+        assert_eq!(AUTO_SPEED_STEPS[idx], 1);
+        idx = cycle_auto_speed_idx(idx, -1);
+        assert_eq!(AUTO_SPEED_STEPS[idx], 32);
+        idx = cycle_auto_speed_idx(idx, -1);
+        assert_eq!(AUTO_SPEED_STEPS[idx], 16);
+
+        for spd in AUTO_SPEED_STEPS {
+            let cli = parse_cli_args(["--auto-speed", &spd.to_string()].map(String::from)).unwrap();
+            assert_eq!(cli.auto_speed, Some(spd));
+        }
+        assert!(parse_cli_args(["--auto-speed"].map(String::from)).is_err());
+        assert!(parse_cli_args(["--auto-speed", "3"].map(String::from)).is_err());
+        assert!(parse_cli_args(["--auto-speed", "0"].map(String::from)).is_err());
+        assert!(parse_cli_args(["--auto-speed", "64"].map(String::from)).is_err());
     }
 }
