@@ -21,6 +21,16 @@ fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
+/// 赛程日期显示：`YYYY-MM-DD` → `MM-DD`；虚拟后续赛季日期为空时显示 `—`。
+#[inline]
+fn date_short(date: &str) -> &str {
+    if date.is_empty() {
+        "—"
+    } else {
+        date.get(5..).unwrap_or(date)
+    }
+}
+
 fn club_color_bar(p: &egui::Painter, rect: Rect, team: &TeamDef) {
     let p_col = kit_color(team.home_kit.primary);
     let s_col = kit_color(team.home_kit.secondary);
@@ -162,7 +172,8 @@ pub fn draw_league_club_select(ui: &mut egui::Ui, full: Rect, league_idx: usize,
     draw_bottom_pill(ui, full, "方向键 选择俱乐部   ·   × / Enter 进入联赛   ·   ○ / Esc 返回联赛选择");
 }
 
-fn draw_table_row(p: &egui::Painter, x0: f32, y: f32, width: f32, rank: usize, team: &TeamDef, row: &football_core::league::TableRow, is_player: bool, zone: i8, row_h: f32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_table_row(p: &egui::Painter, x0: f32, y: f32, width: f32, rank: usize, team: &TeamDef, row: &football_core::league::TableRow, is_player: bool, zone: i8, row_h: f32, pulse: f32, champion: bool) {
     let rect = Rect::from_min_size(pos2(x0, y - row_h * 0.5), vec2(width, row_h - 1.0));
     let bg = if is_player {
         Color32::from_rgba_unmultiplied(26, 92, 190, 225)
@@ -175,14 +186,19 @@ fn draw_table_row(p: &egui::Painter, x0: f32, y: f32, width: f32, rank: usize, t
     if is_player {
         p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.6, Color32::from_rgb(255, 220, 74)), StrokeKind::Inside);
     }
-    // 欧战区 / 降级区左侧色条
+    // 欧战区 / 降级区左侧色条（赛季结束后随 pulse 呼吸高亮）
+    let a = (150.0 + 105.0 * pulse).clamp(0.0, 255.0) as u8;
     let zone_col = match zone {
-        1 => Some(Color32::from_rgb(72, 214, 126)),
-        -1 => Some(Color32::from_rgb(240, 86, 86)),
+        1 => Some(Color32::from_rgba_unmultiplied(72, 214, 126, a)),
+        -1 => Some(Color32::from_rgba_unmultiplied(240, 86, 86, a)),
         _ => None,
     };
     if let Some(zc) = zone_col {
         p.rect_filled(Rect::from_min_size(pos2(rect.left(), rect.top() + 1.0), vec2(4.0, rect.height() - 2.0)), CornerRadius::same(2), zc);
+    }
+    if champion {
+        let ga = (90.0 + 150.0 * pulse).clamp(0.0, 255.0) as u8;
+        p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.8, Color32::from_rgba_unmultiplied(255, 220, 74, ga)), StrokeKind::Inside);
     }
     let base = if is_player { Color32::from_rgb(255, 240, 160) } else { Color32::from_rgb(226, 236, 250) };
     let muted = Color32::from_rgba_unmultiplied(196, 212, 236, 220);
@@ -209,25 +225,35 @@ fn draw_table_row(p: &egui::Painter, x0: f32, y: f32, width: f32, rank: usize, t
 
 /// 联赛中心：左侧完整积分榜，右侧玩家卡片 + 当前轮次赛程 + 操作菜单。
 ///
-/// `cursor` 为操作菜单高亮项（0=开始/模拟本轮，1=模拟本轮，2=返回主菜单；赛季结束后仅 1 项=返回主菜单）。
+/// 菜单项顺序：进行中 `[开始本轮比赛/本轮轮空, 模拟本轮, 数据榜, 返回主菜单]`；赛季结束 `[数据榜/赛季奖项, 返回主菜单]`。
 pub fn draw_league_hub(ui: &mut egui::Ui, full: Rect, st: &LeagueState, cursor: usize, toast: Option<&str>) {
     let p = ui.painter();
     let lg = st.def();
     let finished = st.is_finished();
+    let pulse = if finished {
+        0.5 + 0.5 * (((ui.input(|i| i.time) as f32) * 3.2).sin() * 0.5 + 0.5)
+    } else {
+        0.5
+    };
     p.rect_filled(full, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 10, 22, 236));
 
     // 顶部标题栏
     p.text(
         pos2(full.left() + 26.0, full.top() + 34.0),
         Align2::LEFT_CENTER,
-        format!("{} 2026-27  LEAGUE", lg.name_zh),
+        format!("{} {}  LEAGUE", lg.name_zh, st.season_label()),
         FontId::proportional(28.0),
         Color32::from_rgb(255, 220, 74),
     );
+    let sub_line = if st.season_no <= 1 {
+        format!("{} · 现实积分榜快照 2026-12-23 · 从第 {} 轮接手", lg.full_zh, lg.first_round)
+    } else {
+        format!("{} · 第 {} 季（{} 队同级别双循环 · 升降级待二线联赛数据）", lg.full_zh, st.season_no, lg.club_count)
+    };
     p.text(
         pos2(full.left() + 26.0, full.top() + 62.0),
         Align2::LEFT_CENTER,
-        format!("{} · 现实积分榜快照 2026-12-23 · 从第 {} 轮接手", lg.full_zh, lg.first_round),
+        sub_line,
         FontId::proportional(13.5),
         Color32::from_rgb(186, 206, 234),
     );
@@ -270,7 +296,7 @@ pub fn draw_league_hub(ui: &mut egui::Ui, full: Rect, st: &LeagueState, cursor: 
         } else {
             0
         };
-        draw_table_row(p, table_x, y, table_w, rank, st.club_def(club), &st.table[club], club == st.player_club, zone, row_h);
+        draw_table_row(p, table_x, y, table_w, rank, st.club_def(club), &st.table[club], club == st.player_club, zone, row_h, pulse, finished && rank == 1);
     }
     let legend_y = header_y + 26.0 + lg.club_count as f32 * row_h;
     p.text(pos2(table_x + 8.0, legend_y), Align2::LEFT_CENTER, format!("▎绿色 = 欧冠区（前 {}）", lg.europe), FontId::proportional(12.0), Color32::from_rgb(110, 214, 150));
@@ -291,7 +317,13 @@ pub fn draw_league_hub(ui: &mut egui::Ui, full: Rect, st: &LeagueState, cursor: 
     p.text(
         pos2(card.right() - 16.0, card.top() + 22.0),
         Align2::RIGHT_CENTER,
-        format!("现实第 {} · {} 分 · ★{}", order.iter().position(|&c| c == st.player_club).map(|i| i + 1).unwrap_or(0), st.table[st.player_club].points, my.rating),
+        format!(
+            "{}{} · {} 分 · ★{}",
+            if st.season_no <= 1 { "现实第 " } else { "第 " },
+            order.iter().position(|&c| c == st.player_club).map(|i| i + 1).unwrap_or(0),
+            st.table[st.player_club].points,
+            my.rating
+        ),
         FontId::proportional(14.5),
         Color32::from_rgb(255, 226, 132),
     );
@@ -306,7 +338,7 @@ pub fn draw_league_hub(ui: &mut egui::Ui, full: Rect, st: &LeagueState, cursor: 
     } else if let Some((opp, is_home)) = st.player_next_opponent() {
         let ot = st.club_def(opp);
         let fx = st.player_fixture_index().map(|i| st.fixtures[i]);
-        let date = fx.map(|f| f.date.get(5..).unwrap_or(f.date)).unwrap_or("");
+        let date = fx.map(|f| date_short(f.date)).unwrap_or("");
         format!("下一场：{} {}（{}）· {}", if is_home { "主场 vs" } else { "客场 @" }, ot.name_zh, ot.code, date)
     } else {
         "本轮无比赛（补赛轮空）".to_string()
@@ -348,7 +380,7 @@ pub fn draw_league_hub(ui: &mut egui::Ui, full: Rect, st: &LeagueState, cursor: 
         p.text(pos2(mid_x - 50.0, y), Align2::RIGHT_CENTER, format!("{} {}", ht.code, ht.name_zh), FontId::proportional(12.5), col);
         match f.score {
             Some((hg, ag)) => p.text(pos2(mid_x, y), Align2::CENTER_CENTER, format!("{hg}-{ag}"), FontId::proportional(13.5), Color32::WHITE),
-            None => p.text(pos2(mid_x, y), Align2::CENTER_CENTER, f.date.get(5..).unwrap_or(f.date), FontId::proportional(10.5), Color32::from_rgba_unmultiplied(184, 204, 234, 210)),
+            None => p.text(pos2(mid_x, y), Align2::CENTER_CENTER, date_short(f.date), FontId::proportional(10.5), Color32::from_rgba_unmultiplied(184, 204, 234, 210)),
         };
         p.text(pos2(mid_x + 50.0, y), Align2::LEFT_CENTER, format!("{} {}", at.name_zh, at.code), FontId::proportional(12.5), col);
     }
@@ -356,18 +388,26 @@ pub fn draw_league_hub(ui: &mut egui::Ui, full: Rect, st: &LeagueState, cursor: 
     // 3) 操作菜单
     let menu_top = fx_top + 244.0;
     let items: Vec<(&str, String)> = if finished {
-        vec![("返回主菜单", "BACK TO TITLE".to_string())]
+        let next_start = 2025u32 + st.season_no as u32 + 1;
+        let next_label = format!("{next_start}-{:02}", (next_start + 1) % 100);
+        vec![
+            ("查看数据榜 / 赛季奖项", "射手榜 · 助攻榜 · 金靴 / 助攻王".to_string()),
+            ("开启下一赛季", format!("进入 {next_label} · 积分清零，重新生成双循环赛程")),
+            ("返回主菜单", "进度已自动保存".to_string()),
+        ]
     } else if let Some((opp, is_home)) = st.player_next_opponent() {
         let ot = st.club_def(opp);
         vec![
             ("开始本轮比赛", format!("{} {} · KICK OFF ▶", if is_home { "主场 vs" } else { "客场 @" }, ot.name_zh)),
             ("模拟本轮", format!("CPU 完成第 {} 轮全部 {} 场比赛", st.round, lg.club_count / 2)),
+            ("数据榜", "射手榜 · 助攻榜".to_string()),
             ("返回主菜单", "进度已自动保存".to_string()),
         ]
     } else {
         vec![
             ("本轮轮空 · 模拟本轮", "你的球队本轮无比赛，直接模拟".to_string()),
             ("模拟本轮", format!("CPU 完成第 {} 轮全部 {} 场比赛", st.round, lg.club_count / 2)),
+            ("数据榜", "射手榜 · 助攻榜".to_string()),
             ("返回主菜单", "进度已自动保存".to_string()),
         ]
     };
@@ -397,7 +437,7 @@ pub fn draw_league_hub(ui: &mut egui::Ui, full: Rect, st: &LeagueState, cursor: 
     // 4) 提示 / 上轮结果 toast
     let tip_y = menu_top + items.len() as f32 * 46.0 + 16.0;
     let tip = toast.unwrap_or(if finished {
-        "联赛已结束 · 按 × / Enter 返回主菜单"
+        "联赛已结束 · 查看数据榜，或开启下一赛季"
     } else {
         "↑↓ 选择操作 · × / Enter / 空格 确认 · ○ / Esc 返回主菜单"
     });
@@ -406,125 +446,311 @@ pub fn draw_league_hub(ui: &mut egui::Ui, full: Rect, st: &LeagueState, cursor: 
     draw_bottom_pill(ui, full, "联赛模式 · 真实积分榜随每轮结果实时更新");
 }
 
-/// 联赛存档继续界面：显示自动存档的联赛/俱乐部/轮次/排名，二选一「继续上次联赛 / 开始新联赛」。
-pub fn draw_league_resume(ui: &mut egui::Ui, full: Rect, cursor: usize, saved: &LeagueState) {
+/// 存档槽界面：列出全部存档槽（默认 3 个；`--league-save` 单槽模式下为 1 个）。
+///
+/// 占用槽：`×/Enter` 读取进入联赛中心，`□`（二次确认）删除存档；
+/// 空槽：`×/Enter` 进入联赛选择并在该槽开启新联赛。
+pub fn draw_league_slots(
+    ui: &mut egui::Ui,
+    full: Rect,
+    cursor: usize,
+    slots: &[Option<LeagueState>],
+    note: Option<&str>,
+    delete_armed: Option<usize>,
+) {
     let p = ui.painter();
-    let lg = saved.def();
-    let finished = saved.is_finished();
     p.rect_filled(full, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 10, 22, 232));
     p.text(
-        pos2(full.center().x, full.top() + 58.0),
+        pos2(full.center().x, full.top() + 54.0),
         Align2::CENTER_CENTER,
-        "联赛模式 · 继续存档  LEAGUE SAVE",
+        "联赛模式 · 存档槽  LEAGUE SAVE SLOTS",
         FontId::proportional(34.0),
         Color32::from_rgb(255, 220, 74),
     );
     p.text(
-        pos2(full.center().x, full.top() + 96.0),
+        pos2(full.center().x, full.top() + 92.0),
         Align2::CENTER_CENTER,
-        format!("检测到 2026-27 赛季自动存档 · {} · 每轮结算后自动保存", lg.full_zh),
-        FontId::proportional(16.0),
+        "每轮结算后自动存档 · 读取已有联赛，或在空槽开启 2026-27 新联赛",
+        FontId::proportional(15.5),
         Color32::from_rgb(196, 216, 244),
     );
 
-    let card = Rect::from_center_size(pos2(full.center().x, full.top() + 282.0), vec2(840.0, 262.0));
-    p.rect_filled(card, CornerRadius::same(14), Color32::from_rgba_unmultiplied(12, 22, 42, 236));
-    p.rect_stroke(
-        card,
-        CornerRadius::same(14),
-        Stroke::new(1.8, Color32::from_rgba_unmultiplied(255, 220, 74, 170)),
-        StrokeKind::Inside,
-    );
-
-    // 左侧：联赛 + 俱乐部
-    let my = saved.club_def(saved.player_club);
-    club_color_bar(p, Rect::from_min_size(pos2(card.left() + 28.0, card.top() + 30.0), vec2(20.0, 86.0)), my);
-    p.text(pos2(card.left() + 64.0, card.top() + 50.0), Align2::LEFT_CENTER, format!("{} 2026-27", lg.name_zh), FontId::proportional(30.0), Color32::from_rgb(255, 220, 74));
-    p.text(pos2(card.left() + 64.0, card.top() + 82.0), Align2::LEFT_CENTER, format!("{} · {}", lg.full_zh, lg.name_en), FontId::proportional(13.5), Color32::from_rgb(190, 208, 236));
-    p.text(pos2(card.left() + 64.0, card.top() + 116.0), Align2::LEFT_CENTER, format!("{}  {}", my.code, my.name_zh), FontId::proportional(22.0), Color32::WHITE);
-    p.text(pos2(card.left() + 28.0, card.top() + 160.0), Align2::LEFT_CENTER, format!("★{}  ·  {} 风", my.rating, football_ai_runtime::team_style(saved.player_team_id()).label_zh()), FontId::proportional(15.0), Color32::from_rgb(255, 226, 132));
-    // 分隔线
-    p.line_segment(
-        [pos2(card.left() + 400.0, card.top() + 28.0), pos2(card.left() + 400.0, card.bottom() - 28.0)],
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(150, 180, 225, 70)),
-    );
-
-    // 右侧：进度信息
-    let lx = card.left() + 428.0;
-    let vx = card.left() + 540.0;
-    let rank = saved.player_rank();
-    let row = saved.table[saved.player_club];
-    let lines: Vec<(&str, String, Color32)> = if finished {
-        let champ = saved.champion.unwrap_or(saved.player_club);
-        let ct = saved.club_def(champ);
-        let champ_txt = if champ == saved.player_club {
-            format!("你的球队夺冠！（{} 分）", saved.table[champ].points)
-        } else {
-            format!("{} {}（{} 分）", ct.code, ct.name_zh, saved.table[champ].points)
-        };
-        vec![
-            ("赛季进度", format!("已结束 · 共 {} 轮", lg.total_rounds), Color32::from_rgb(225, 236, 250)),
-            ("最终排名", format!("第 {} 名 · {} 赛 {} 分", rank, row.played, row.points), Color32::from_rgb(255, 232, 140)),
-            ("联赛冠军", champ_txt, Color32::from_rgb(255, 220, 96)),
-            ("赛果记录", format!("{} 胜 {} 平 {} 负 · 进 {} 失 {}", row.won, row.drawn, row.lost, row.gf, row.ga), Color32::from_rgb(200, 220, 246)),
-        ]
-    } else {
-        let next_txt = if let Some((opp, is_home)) = saved.player_next_opponent() {
-            let ot = saved.club_def(opp);
-            let date = saved.player_fixture_index().map(|i| saved.fixtures[i].date.get(5..).unwrap_or(saved.fixtures[i].date)).unwrap_or("");
-            format!("{} {}（{}）· {}", if is_home { "主场 vs" } else { "客场 @" }, ot.name_zh, ot.code, date)
-        } else {
-            "本轮无比赛（补赛轮空）".to_string()
-        };
-        let left = lg.total_rounds.saturating_sub(saved.round) + 1;
-        vec![
-            ("当前进度", format!("第 {} / {} 轮 · 剩余 {} 轮", saved.round, lg.total_rounds, left), Color32::from_rgb(225, 236, 250)),
-            ("你的排名", format!("第 {} 名 · {} 赛 {} 分", rank, row.played, row.points), Color32::from_rgb(255, 232, 140)),
-            ("下一场", next_txt, Color32::from_rgb(255, 240, 180)),
-            ("战绩", format!("{} 胜 {} 平 {} 负 · 进 {} 失 {}", row.won, row.drawn, row.lost, row.gf, row.ga), Color32::from_rgb(200, 220, 246)),
-        ]
-    };
-    for (i, (label, val, col)) in lines.iter().enumerate() {
-        let y = card.top() + 46.0 + i as f32 * 42.0;
-        p.text(pos2(lx, y), Align2::LEFT_CENTER, *label, FontId::proportional(15.0), Color32::from_rgb(170, 192, 224));
-        p.text(pos2(vx, y), Align2::LEFT_CENTER, val, FontId::proportional(17.0), *col);
-    }
-
-    // 操作按钮
-    let items: [(&str, String); 2] = if finished {
-        [
-            ("继续上次联赛", "查看赛季最终积分榜与赛果".to_string()),
-            ("开始新联赛（覆盖当前存档）", "重新选择联赛与俱乐部，旧存档将被覆盖".to_string()),
-        ]
-    } else {
-        let sub = match saved.player_next_opponent() {
-            Some((opp, is_home)) => format!("第 {} 轮 · {} {}（{}）", saved.round, if is_home { "主场 vs" } else { "客场 @" }, saved.club_def(opp).name_zh, saved.club_def(opp).code),
-            None => format!("第 {} 轮 · 本轮轮空", saved.round),
-        };
-        [
-            ("继续上次联赛", sub),
-            ("开始新联赛（覆盖当前存档）", "重新选择联赛与俱乐部，旧存档将被覆盖".to_string()),
-        ]
-    };
-    let btn_w = 620.0;
-    let y0 = card.bottom() + 28.0;
-    for (i, (label, sub)) in items.iter().enumerate() {
+    let n = slots.len().max(1);
+    let card_w = 880.0;
+    let card_h = 132.0;
+    let gap = 14.0;
+    let y0 = full.top() + 120.0;
+    let total_h = n as f32 * card_h + (n as f32 - 1.0) * gap;
+    for i in 0..n {
         let sel = i == cursor;
-        let rect = Rect::from_center_size(pos2(full.center().x, y0 + i as f32 * 58.0), vec2(btn_w, 48.0));
-        let bg = if sel {
-            if i == 0 { Color32::from_rgba_unmultiplied(26, 146, 68, 240) } else { Color32::from_rgba_unmultiplied(24, 92, 200, 232) }
-        } else {
-            Color32::from_rgba_unmultiplied(12, 20, 38, 210)
-        };
-        p.rect_filled(rect, CornerRadius::same(10), bg);
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(10),
-            if sel { Stroke::new(2.4, Color32::from_rgb(255, 220, 74)) } else { Stroke::new(1.0, Color32::from_rgba_unmultiplied(160, 190, 235, 65)) },
-            StrokeKind::Inside,
+        let armed = sel && delete_armed == Some(i);
+        let rect = Rect::from_center_size(
+            pos2(full.center().x, y0 + i as f32 * (card_h + gap) + card_h * 0.5),
+            vec2(card_w, card_h),
         );
-        p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(20.0), if sel { Color32::WHITE } else { Color32::from_rgb(220, 232, 248) });
-        p.text(pos2(rect.right() - 20.0, rect.center().y), Align2::RIGHT_CENTER, sub, FontId::proportional(12.5), Color32::from_rgba_unmultiplied(210, 228, 252, 225));
+        let bg = if sel {
+            Color32::from_rgba_unmultiplied(24, 92, 200, 238)
+        } else {
+            Color32::from_rgba_unmultiplied(12, 20, 38, 212)
+        };
+        let border = if armed {
+            Stroke::new(3.0, Color32::from_rgb(255, 96, 96))
+        } else if sel {
+            Stroke::new(3.0, Color32::from_rgb(255, 220, 74))
+        } else {
+            Stroke::new(1.2, Color32::from_rgba_unmultiplied(180, 205, 240, 70))
+        };
+        p.rect_filled(rect, CornerRadius::same(12), bg);
+        p.rect_stroke(rect, CornerRadius::same(12), border, StrokeKind::Inside);
+        p.text(
+            pos2(rect.left() + 22.0, rect.top() + 22.0),
+            Align2::LEFT_CENTER,
+            format!("存档槽 {}", i + 1),
+            FontId::proportional(14.0),
+            Color32::from_rgb(170, 194, 228),
+        );
+
+        match slots.get(i).and_then(|s| s.as_ref()) {
+            Some(st) => {
+                let lg = st.def();
+                let my = st.club_def(st.player_club);
+                let finished = st.is_finished();
+                p.text(
+                    pos2(rect.left() + 22.0, rect.top() + 54.0),
+                    Align2::LEFT_CENTER,
+                    format!("{} {}", lg.name_zh, st.season_label()),
+                    FontId::proportional(26.0),
+                    Color32::WHITE,
+                );
+                if st.season_no > 1 {
+                    p.text(
+                        pos2(rect.left() + 206.0, rect.top() + 56.0),
+                        Align2::LEFT_CENTER,
+                        format!("第 {} 季", st.season_no),
+                        FontId::proportional(13.0),
+                        Color32::from_rgb(190, 214, 245),
+                    );
+                }
+                club_color_bar(p, Rect::from_min_size(pos2(rect.left() + 22.0, rect.top() + 78.0), vec2(16.0, 38.0)), my);
+                p.text(
+                    pos2(rect.left() + 48.0, rect.top() + 88.0),
+                    Align2::LEFT_CENTER,
+                    format!("{} {}", my.code, my.name_zh),
+                    FontId::proportional(19.0),
+                    Color32::from_rgb(255, 240, 170),
+                );
+                p.text(
+                    pos2(rect.left() + 48.0, rect.top() + 110.0),
+                    Align2::LEFT_CENTER,
+                    my.name_en,
+                    FontId::proportional(11.5),
+                    Color32::from_rgba_unmultiplied(190, 208, 236, 210),
+                );
+
+                let rank = st.player_rank();
+                let row = st.table[st.player_club];
+                if finished {
+                    let champ = st.champion.unwrap_or(st.player_club);
+                    let ct = st.club_def(champ);
+                    let line1 = if champ == st.player_club {
+                        format!("赛季结束 · 你的球队夺得冠军！（{} 分）", st.table[champ].points)
+                    } else {
+                        format!("赛季结束 · 冠军：{} {}（{} 分）", ct.code, ct.name_zh, st.table[champ].points)
+                    };
+                    p.text(pos2(rect.right() - 24.0, rect.top() + 44.0), Align2::RIGHT_CENTER, line1, FontId::proportional(16.5), Color32::from_rgb(255, 232, 140));
+                    p.text(
+                        pos2(rect.right() - 24.0, rect.top() + 74.0),
+                        Align2::RIGHT_CENTER,
+                        format!("你的球队：第 {} 名 · {} 胜 {} 平 {} 负 · {} 分", rank, row.won, row.drawn, row.lost, row.points),
+                        FontId::proportional(13.5),
+                        Color32::from_rgb(214, 228, 248),
+                    );
+                    p.text(
+                        pos2(rect.right() - 24.0, rect.top() + 104.0),
+                        Align2::RIGHT_CENTER,
+                        "× / Enter 查看赛季最终积分榜与数据榜",
+                        FontId::proportional(12.0),
+                        Color32::from_rgba_unmultiplied(190, 208, 236, 210),
+                    );
+                } else {
+                    let next_txt = if let Some((opp, is_home)) = st.player_next_opponent() {
+                        let ot = st.club_def(opp);
+                        let date = st.player_fixture_index().map(|k| date_short(st.fixtures[k].date)).unwrap_or("");
+                        format!(
+                            "下一场：{} {}（{}）· {}",
+                            if is_home { "主场 vs" } else { "客场 @" },
+                            ot.name_zh,
+                            ot.code,
+                            date
+                        )
+                    } else {
+                        "本轮轮空（补赛周）".to_string()
+                    };
+                    p.text(
+                        pos2(rect.right() - 24.0, rect.top() + 40.0),
+                        Align2::RIGHT_CENTER,
+                        format!("第 {} / {} 轮 · 第 {} 名 · {} 分", st.round, lg.total_rounds, rank, row.points),
+                        FontId::proportional(16.5),
+                        Color32::from_rgb(255, 232, 140),
+                    );
+                    p.text(pos2(rect.right() - 24.0, rect.top() + 70.0), Align2::RIGHT_CENTER, next_txt, FontId::proportional(13.5), Color32::from_rgb(214, 228, 248));
+                    p.text(
+                        pos2(rect.right() - 24.0, rect.top() + 102.0),
+                        Align2::RIGHT_CENTER,
+                        if armed { "再次按 □ 确认删除该存档（不可撤销）" } else { "× / Enter 继续联赛 · □ 删除该存档" },
+                        FontId::proportional(12.0),
+                        if armed { Color32::from_rgb(255, 160, 150) } else { Color32::from_rgba_unmultiplied(190, 208, 236, 210) },
+                    );
+                }
+            }
+            None => {
+                if armed {
+                    p.text(pos2(rect.center().x, rect.center().y - 10.0), Align2::CENTER_CENTER, "空存档槽", FontId::proportional(22.0), Color32::from_rgb(190, 208, 236));
+                } else {
+                    p.text(pos2(rect.left() + 22.0, rect.top() + 54.0), Align2::LEFT_CENTER, "空存档槽", FontId::proportional(24.0), Color32::from_rgb(200, 216, 240));
+                    p.text(
+                        pos2(rect.left() + 22.0, rect.top() + 88.0),
+                        Align2::LEFT_CENTER,
+                        "尚未保存联赛进度",
+                        FontId::proportional(13.0),
+                        Color32::from_rgba_unmultiplied(180, 200, 230, 200),
+                    );
+                    p.text(
+                        pos2(rect.right() - 24.0, rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        "按 × / Enter 在此槽开始新联赛",
+                        FontId::proportional(16.0),
+                        if sel { Color32::WHITE } else { Color32::from_rgb(214, 228, 248) },
+                    );
+                }
+            }
+        }
     }
-    draw_bottom_pill(ui, full, "↑↓ 选择   ·   × / Enter 确认   ·   ○ / Esc 返回主菜单");
+
+    let note_y = y0 + total_h + 24.0;
+    p.text(
+        pos2(full.center().x, note_y),
+        Align2::CENTER_CENTER,
+        note.unwrap_or("空槽可直接开始新联赛；已有存档的槽位需先删除（□ 二次确认）才能在此槽新建"),
+        FontId::proportional(14.0),
+        if note.is_some() { Color32::from_rgb(255, 232, 140) } else { Color32::from_rgba_unmultiplied(190, 210, 240, 215) },
+    );
+    draw_bottom_pill(ui, full, "↑↓ 选择存档槽   ·   × / Enter 读取/新建   ·   □ 删除存档   ·   ○ / Esc 返回主菜单");
+}
+
+/// 数据榜界面：射手榜（左）与助攻榜（右），赛季结束后顶部展示赛季奖项。
+pub fn draw_league_stats(ui: &mut egui::Ui, full: Rect, st: &LeagueState) {
+    let p = ui.painter();
+    let lg = st.def();
+    let finished = st.is_finished();
+    p.rect_filled(full, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 10, 22, 236));
+    p.text(
+        pos2(full.center().x, full.top() + 46.0),
+        Align2::CENTER_CENTER,
+        format!("{} {} · 数据榜  PLAYER STATS", lg.name_zh, st.season_label()),
+        FontId::proportional(32.0),
+        Color32::from_rgb(255, 220, 74),
+    );
+    let stats_sub = if st.season_no <= 1 {
+        "现实射手榜 / 助攻榜种子（截至 2026-12-23） + 本赛季已进行比赛累加（玩家实踢进球按真实进球者记录）".to_string()
+    } else {
+        format!("第 {} 季射手榜 / 助攻榜：由 CPU 模拟与玩家实踢累加（每粒进球 72% 概率分配助攻）", st.season_no)
+    };
+    p.text(
+        pos2(full.center().x, full.top() + 80.0),
+        Align2::CENTER_CENTER,
+        stats_sub,
+        FontId::proportional(14.0),
+        Color32::from_rgb(190, 210, 240),
+    );
+
+    let mut top_y = full.top() + 104.0;
+    if finished {
+        let (boot, playmaker) = st.season_awards();
+        let champ = st.champion.unwrap_or(0);
+        let ct = st.club_def(champ);
+        let mut award = format!("★ 联赛冠军：{} {}（{} 分）", ct.code, ct.name_zh, st.table[champ].points);
+        if let Some(b) = boot {
+            award.push_str(&format!("   ·   金靴：{}（{} 球）", b.name, b.goals));
+        }
+        if let Some(a) = playmaker {
+            award.push_str(&format!("   ·   助攻王：{}（{} 助）", a.name, a.assists));
+        }
+        let bar = Rect::from_center_size(pos2(full.center().x, top_y + 12.0), vec2(1040.0, 34.0));
+        p.rect_filled(bar, CornerRadius::same(8), Color32::from_rgba_unmultiplied(60, 44, 12, 230));
+        p.rect_stroke(bar, CornerRadius::same(8), Stroke::new(1.6, Color32::from_rgb(255, 220, 74)), StrokeKind::Inside);
+        p.text(bar.center(), Align2::CENTER_CENTER, award, FontId::proportional(15.0), Color32::from_rgb(255, 238, 170));
+        top_y += 44.0;
+    }
+
+    let panel_w = 580.0;
+    let gap = 24.0;
+    let left_x = full.center().x - panel_w - gap * 0.5;
+    let right_x = full.center().x + gap * 0.5;
+    let panel_h = full.bottom() - 58.0 - top_y;
+    let row_h = 27.0;
+
+    // 左：射手榜 top 15
+    let l_rect = Rect::from_min_size(pos2(left_x, top_y), vec2(panel_w, panel_h));
+    p.rect_filled(l_rect, CornerRadius::same(12), Color32::from_rgba_unmultiplied(10, 18, 34, 225));
+    p.rect_stroke(l_rect, CornerRadius::same(12), Stroke::new(1.2, Color32::from_rgba_unmultiplied(150, 180, 225, 70)), StrokeKind::Inside);
+    p.text(pos2(l_rect.left() + 20.0, l_rect.top() + 24.0), Align2::LEFT_CENTER, "射手榜  TOP SCORERS", FontId::proportional(20.0), Color32::from_rgb(255, 224, 120));
+    p.text(pos2(l_rect.right() - 20.0, l_rect.top() + 24.0), Align2::RIGHT_CENTER, "进球 / 助攻", FontId::proportional(12.5), Color32::from_rgb(170, 190, 220));
+    let scorers = st.top_scorers(15);
+    if scorers.is_empty() {
+        p.text(l_rect.center(), Align2::CENTER_CENTER, "暂无进球数据", FontId::proportional(16.0), Color32::from_rgb(160, 178, 205));
+    }
+    for (i, r) in scorers.iter().enumerate() {
+        let y = l_rect.top() + 56.0 + i as f32 * row_h;
+        let team = st.club_def(r.club as usize);
+        let is_mine = r.club as usize == st.player_club;
+        if is_mine {
+            let hl = Rect::from_min_size(pos2(l_rect.left() + 8.0, y - row_h * 0.5 + 1.0), vec2(l_rect.width() - 16.0, row_h - 2.0));
+            p.rect_filled(hl, CornerRadius::same(5), Color32::from_rgba_unmultiplied(30, 96, 190, 140));
+        }
+        let medal = match i {
+            0 => Color32::from_rgb(255, 214, 64),
+            1 => Color32::from_rgb(206, 220, 238),
+            2 => Color32::from_rgb(214, 150, 88),
+            _ => Color32::from_rgb(170, 190, 220),
+        };
+        p.text(pos2(l_rect.left() + 32.0, y), Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(14.5), medal);
+        p.text(pos2(l_rect.left() + 56.0, y), Align2::LEFT_CENTER, r.name.as_str(), FontId::proportional(15.0), if is_mine { Color32::from_rgb(255, 242, 170) } else { Color32::WHITE });
+        p.text(pos2(l_rect.left() + 350.0, y), Align2::LEFT_CENTER, format!("{} {}", team.code, team.name_zh), FontId::proportional(12.5), Color32::from_rgb(188, 208, 238));
+        p.text(pos2(l_rect.right() - 74.0, y), Align2::CENTER_CENTER, format!("{}", r.goals), FontId::proportional(16.5), Color32::from_rgb(255, 226, 120));
+        p.text(pos2(l_rect.right() - 28.0, y), Align2::CENTER_CENTER, format!("{}", r.assists), FontId::proportional(13.0), Color32::from_rgb(170, 210, 245));
+    }
+
+    // 右：助攻榜 top 12
+    let r_rect = Rect::from_min_size(pos2(right_x, top_y), vec2(panel_w, panel_h));
+    p.rect_filled(r_rect, CornerRadius::same(12), Color32::from_rgba_unmultiplied(10, 18, 34, 225));
+    p.rect_stroke(r_rect, CornerRadius::same(12), Stroke::new(1.2, Color32::from_rgba_unmultiplied(150, 180, 225, 70)), StrokeKind::Inside);
+    p.text(pos2(r_rect.left() + 20.0, r_rect.top() + 24.0), Align2::LEFT_CENTER, "助攻榜  TOP ASSISTS", FontId::proportional(20.0), Color32::from_rgb(150, 224, 255));
+    p.text(pos2(r_rect.right() - 20.0, r_rect.top() + 24.0), Align2::RIGHT_CENTER, "助攻 / 进球", FontId::proportional(12.5), Color32::from_rgb(170, 190, 220));
+    let assists = st.top_assists(12);
+    if assists.is_empty() {
+        p.text(r_rect.center(), Align2::CENTER_CENTER, "暂无助攻数据", FontId::proportional(16.0), Color32::from_rgb(160, 178, 205));
+    }
+    for (i, r) in assists.iter().enumerate() {
+        let y = r_rect.top() + 56.0 + i as f32 * row_h;
+        let team = st.club_def(r.club as usize);
+        let is_mine = r.club as usize == st.player_club;
+        if is_mine {
+            let hl = Rect::from_min_size(pos2(r_rect.left() + 8.0, y - row_h * 0.5 + 1.0), vec2(r_rect.width() - 16.0, row_h - 2.0));
+            p.rect_filled(hl, CornerRadius::same(5), Color32::from_rgba_unmultiplied(30, 96, 190, 140));
+        }
+        let medal = match i {
+            0 => Color32::from_rgb(255, 214, 64),
+            1 => Color32::from_rgb(206, 220, 238),
+            2 => Color32::from_rgb(214, 150, 88),
+            _ => Color32::from_rgb(170, 190, 220),
+        };
+        p.text(pos2(r_rect.left() + 32.0, y), Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(14.5), medal);
+        p.text(pos2(r_rect.left() + 56.0, y), Align2::LEFT_CENTER, r.name.as_str(), FontId::proportional(15.0), if is_mine { Color32::from_rgb(255, 242, 170) } else { Color32::WHITE });
+        p.text(pos2(r_rect.left() + 350.0, y), Align2::LEFT_CENTER, format!("{} {}", team.code, team.name_zh), FontId::proportional(12.5), Color32::from_rgb(188, 208, 238));
+        p.text(pos2(r_rect.right() - 74.0, y), Align2::CENTER_CENTER, format!("{}", r.assists), FontId::proportional(16.5), Color32::from_rgb(150, 224, 255));
+        p.text(pos2(r_rect.right() - 28.0, y), Align2::CENTER_CENTER, format!("{}", r.goals), FontId::proportional(13.0), Color32::from_rgb(255, 226, 150));
+    }
+
+    draw_bottom_pill(ui, full, "× / ○ / Esc 返回联赛中心");
 }

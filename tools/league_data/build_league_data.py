@@ -5,7 +5,8 @@
   1. clubs.json：2026-27 赛季五大联赛积分榜快照（截至 2026-12-23）+ 俱乐部中文名、球衣配色、默认阵型、战术流派；
   2. openfootball/football.json 2026-27 真实赛程（en.1 / es.1 / it.1 / de.1 / fr.1），用于生成「接手后剩余轮次」的真实对阵与日期；
   3. EA FC 26 球员数据（ismailoksuz/EAFC26-DataHub players.csv，18,405 名球员）：
-     按俱乐部挑选与现实积分榜排名/阵型匹配的 11 人首发，属性直接映射到 PlayerTemplate。
+     按俱乐部挑选与现实积分榜排名/阵型匹配的 11 人首发，属性直接映射到 PlayerTemplate；
+  4. scorers.json：2026-12-23 现实射手榜/助攻榜种子，按姓名匹配到 11 人首发（未匹配者 slot=255）。
 
 输出：crates/football-core/src/league_data.rs（AUTO-GENERATED，不手改）。
 
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import difflib
 import json
 import math
 import sys
@@ -25,6 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(__file__).resolve().parent / "clubs.json"
+SCORERS = Path(__file__).resolve().parent / "scorers.json"
 OUT = ROOT / "crates" / "football-core" / "src" / "league_data.rs"
 DEFAULT_CACHE = ROOT / "training" / "out" / "league_cache"
 
@@ -297,25 +300,29 @@ def select_xi(rows: list[dict], formation: str) -> list[dict]:
     """按阵型角色挑选 11 人首发。"""
     roles = FORMATION_ROLES[formation]
     need = {r: roles.count(r) for r in set(roles) if r != "GK"}
-    gks = sorted([r for r in rows if primary_category(r) == "GK"], key=lambda r: -num(r.get("overall"), 50))
+    def tie_key(r: dict) -> tuple:
+        # 稳定排序：能力降序 → 潜力降序 → 球员 ID 升序（避免并列时受输入顺序/哈希随机化影响）
+        return (-num(r.get("overall"), 50), -num(r.get("potential"), 50), int(num(r.get("player_id"), 0)))
+
+    gks = sorted([r for r in rows if primary_category(r) == "GK"], key=tie_key)
     if gks:
         gk = gks[0]
     else:
-        gk = max(rows, key=lambda r: num(r.get("goalkeeping_diving"), 0) + num(r.get("goalkeeping_reflexes"), 0))
+        gk = max(rows, key=lambda r: (num(r.get("goalkeeping_diving"), 0) + num(r.get("goalkeeping_reflexes"), 0), -num(r.get("player_id"), 0)))
     used = {id(gk)}
-    pools = {cat: sorted([r for r in rows if id(r) not in used and primary_category(r) == cat],
-                         key=lambda r: -num(r.get("overall"), 50) + 0.001 * num(r.get("potential"), 0))
+    pools = {cat: sorted([r for r in rows if id(r) not in used and primary_category(r) == cat], key=tie_key)
              for cat in ("DEF", "MID", "WING", "FWD")}
     picked: dict[str, list[dict]] = {c: [] for c in ("DEF", "MID", "WING", "FWD")}
 
-    # 1) 各位置先满足数量；缺口按临近位置补齐
+    # 1) 各位置先满足数量（固定位置顺序，保证可复现）；缺口按临近位置补齐
     fill_order = {
         "DEF": ["DEF", "MID"],
         "MID": ["MID", "WING", "DEF", "FWD"],
         "WING": ["WING", "MID", "FWD"],
         "FWD": ["FWD", "WING"],
     }
-    for cat, n in need.items():
+    for cat in ("DEF", "MID", "WING", "FWD"):
+        n = need.get(cat, 0)
         for _ in range(n):
             for src in fill_order[cat]:
                 cand = next((r for r in pools[src] if r not in picked[src] and id(r) not in used), None)
@@ -324,8 +331,7 @@ def select_xi(rows: list[dict], formation: str) -> list[dict]:
                     used.add(id(cand))
                     break
     # 2) 仍不足 10 人（极小球队数据缺失）：用任意未选外场球员补齐
-    all_out = sorted([r for r in rows if id(r) not in used and primary_category(r) != "GK"],
-                     key=lambda r: -num(r.get("overall"), 50))
+    all_out = sorted([r for r in rows if id(r) not in used and primary_category(r) != "GK"], key=tie_key)
     for r in all_out:
         total = sum(len(v) for v in picked.values())
         if total >= 10:
@@ -409,6 +415,31 @@ def player_template(row: dict, slot_role: str) -> dict:
     }
 
 
+def norm_name(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch)).upper()
+    s = s.replace(".", " ").replace("-", " ").replace("'", " ")
+    return " ".join(s.split())
+
+
+def match_slot(seed_name: str, names: list[str]) -> int | None:
+    """把现实榜单球员名匹配到俱乐部 11 人首发（先精确、再唯一姓氏、再模糊 >= 0.82）。"""
+    nn = norm_name(seed_name)
+    for i, n in enumerate(names):
+        if norm_name(n) == nn:
+            return i
+    sur = nn.split()[-1]
+    cands = [i for i, n in enumerate(names) if norm_name(n).split()[-1] == sur]
+    if len(cands) == 1:
+        return cands[0]
+    if len(cands) > 1:
+        return max(cands, key=lambda i: difflib.SequenceMatcher(None, norm_name(names[i]), nn).ratio())
+    best = max(range(len(names)), key=lambda i: difflib.SequenceMatcher(None, norm_name(names[i]), nn).ratio())
+    if difflib.SequenceMatcher(None, norm_name(names[best]), nn).ratio() >= 0.82:
+        return best
+    return None
+
+
 def team_ratings(c: dict) -> tuple[int, int, int, int]:
     """由现实积分榜数据推导 综合/攻/中/防 评分（与真实表现一致，区间 63-95）。"""
     pld = max(1, c["pld"])
@@ -435,11 +466,14 @@ def build(cache: Path) -> str:
     for r in fc_rows:
         fc_by_club.setdefault((r.get("club_name") or "").strip(), []).append(r)
 
+    scorers_meta = json.loads(SCORERS.read_text(encoding="utf-8"))["leagues"]
     league_defs = []
     all_teams = []
     all_seeds = []
     all_fixtures = []
     fixtures_by_league = []
+    code_index: dict[str, tuple[int, int]] = {}
+    club_names_by_code: dict[str, list[str]] = {}
     offset = 0
     global_codes = set()
 
@@ -564,6 +598,8 @@ def build(cache: Path) -> str:
                 f"lost: {c['l']}, gf: {c['gf']}, ga: {c['ga']}, points: {c['pts']}, style: {STYLE_CODE[c['st']]}, "
                 f"rating: {rating} }},"
             )
+            code_index[c["code"]] = (len(league_defs), i)
+            club_names_by_code[c["code"]] = [pl["name"] for pl in players]
 
         league_defs.append({
             "id": lg["id"], "name_zh": lg["name_zh"], "name_en": lg["name_en"], "full_zh": lg["full_zh"],
@@ -580,6 +616,43 @@ def build(cache: Path) -> str:
 
     total_clubs = offset
     assert total_clubs == 96, total_clubs
+
+    # --- 现实射手榜/助攻榜种子：按俱乐部代码与姓名匹配到 11 人首发 ---
+    scorer_seeds_by_league: list[list[tuple[str, int, int, int, int]]] = [[] for _ in range(len(league_defs))]
+    for li, ld in enumerate(league_defs):
+        raw = scorers_meta.get(ld["id"], [])
+        seen_slots: dict[tuple[int, int], int] = {}
+        matched = 0
+        for row in raw:
+            code = row["club"]
+            assert code in code_index, f"射手榜球队代码不存在: {code}"
+            cli, club = code_index[code]
+            assert cli == li, f"射手榜球员 {row['name']} 的球队 {code} 不属于联赛 {ld['id']}"
+            names = club_names_by_code[code]
+            slot = match_slot(row["name"], names)
+            if slot is not None:
+                key = (club, slot)
+                if key in seen_slots:
+                    # 同一首发球员被多条种子命中：合并到已有行
+                    prev = scorer_seeds_by_league[li][seen_slots[key]]
+                    scorer_seeds_by_league[li][seen_slots[key]] = (
+                        prev[0], prev[1], prev[2], prev[3] + row["goals"], prev[4] + row["assists"]
+                    )
+                    continue
+                name = names[slot]
+                slot_u8 = slot
+                matched += 1
+            else:
+                name = ascii_name(row["name"])
+                slot_u8 = 255
+            key = (club, slot_u8)
+            if slot_u8 != 255 and key in seen_slots:
+                prev = scorer_seeds_by_league[li][seen_slots[key]]
+                scorer_seeds_by_league[li][seen_slots[key]] = (prev[0], prev[1], prev[2], prev[3] + row["goals"], prev[4] + row["assists"])
+                continue
+            seen_slots[key] = len(scorer_seeds_by_league[li])
+            scorer_seeds_by_league[li].append((name, club, slot_u8, int(row["goals"]), int(row["assists"])))
+        print(f"[scorers] {ld['name_zh']}: {len(raw)} 条种子，其中 {matched} 条匹配到首发球员（可继续累加）", file=sys.stderr)
 
     out = []
     out.append("//! AUTO-GENERATED by `tools/league_data/build_league_data.py` — 请勿手工修改本文件。")
@@ -631,6 +704,18 @@ def build(cache: Path) -> str:
     out.append("    pub sources: &'static [&'static str],")
     out.append("    /// 接手后剩余的真实赛程（按轮次升序）。")
     out.append("    pub fixtures: &'static [FixtureDef],")
+    out.append("    /// 现实射手榜/助攻榜种子（截至 2026-12-23）。")
+    out.append("    pub scorer_seeds: &'static [ScorerSeedDef],")
+    out.append("}")
+    out.append("")
+    out.append("/// 现实射手榜/助攻榜种子条目。`slot` 为俱乐部 11 人首发下标；`255` 表示现实榜单球员不在本游戏首发 11 人中（只展示种子数据，不参与 CPU 模拟进球归属）。")
+    out.append("#[derive(Clone, Copy, Debug)]")
+    out.append("pub struct ScorerSeedDef {")
+    out.append("    pub name: &'static str,")
+    out.append("    pub club: u8,")
+    out.append("    pub slot: u8,")
+    out.append("    pub goals: u16,")
+    out.append("    pub assists: u16,")
     out.append("}")
     out.append("")
     out.append("/// 俱乐部现实积分榜种子（用于联赛模式开局的真实积分榜）。")
@@ -663,9 +748,16 @@ def build(cache: Path) -> str:
         out.append(f"        club_offset: {ld['club_offset']}, club_count: {ld['club_count']}, total_rounds: {ld['total_rounds']}, first_round: {ld['first_round']}, relegation: {ld['relegation']}, europe: {ld['europe']}, ")
         out.append(f"        sources: &[{src}],")
         out.append(f"        fixtures: LEAGUE_FIXTURES_{li},")
+        out.append(f"        scorer_seeds: SCORER_SEEDS_{li},")
         out.append("    },")
     out.append("];")
     out.append("")
+    for li, seeds in enumerate(scorer_seeds_by_league):
+        out.append(f"static SCORER_SEEDS_{li}: &[ScorerSeedDef] = &[")
+        for name, club, slot, goals, assists in seeds:
+            out.append(f"    ScorerSeedDef {{ name: {rust_str(name)}, club: {club}, slot: {slot}, goals: {goals}, assists: {assists} }},")
+        out.append("];")
+        out.append("")
     for li, fixtures in enumerate(fixtures_by_league):
         out.append(f"static LEAGUE_FIXTURES_{li}: &[FixtureDef] = &[")
         for rd, h, a, date in fixtures:

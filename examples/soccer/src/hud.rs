@@ -24,14 +24,16 @@ pub enum ScreenState {
     CupBracket,
     PenaltySetup,
     ControlsHelp,
-    /// 联赛模式：检测到自动存档，选择继续 / 开始新联赛。
-    LeagueResume,
+    /// 联赛模式：存档槽选择（读取已有联赛 / 在空槽开启新联赛）。
+    LeagueSlots,
     /// 联赛模式：选择五大联赛。
     LeagueSelect,
     /// 联赛模式：选择当前联赛的俱乐部。
     LeagueClubSelect,
     /// 联赛模式：积分榜 / 本轮赛程 / 操作菜单。
     LeagueHub,
+    /// 联赛模式：射手榜 / 助攻榜 / 赛季奖项。
+    LeagueStats,
     InMatch,
     PauseOverlay,
     MatchStatsOverlay,
