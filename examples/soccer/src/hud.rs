@@ -24,6 +24,8 @@ pub enum ScreenState {
     CupBracket,
     PenaltySetup,
     ControlsHelp,
+    /// 联赛模式：检测到自动存档，选择继续 / 开始新联赛。
+    LeagueResume,
     /// 联赛模式：选择五大联赛。
     LeagueSelect,
     /// 联赛模式：选择当前联赛的俱乐部。

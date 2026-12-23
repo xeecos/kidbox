@@ -47,6 +47,21 @@ fn cycle_auto_speed_idx(idx: usize, delta: i32) -> usize {
     (idx as i32 + delta).rem_euclid(n) as usize
 }
 
+/// 默认联赛存档路径：`$KIDBOX_SOCCER_DATA_DIR/league_save.txt` → `$HOME/kidbox_data/soccer/league_save.txt` → `./kidbox_data/soccer/league_save.txt`。
+fn default_league_save_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("KIDBOX_SOCCER_DATA_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir).join("league_save.txt");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join("kidbox_data").join("soccer").join("league_save.txt");
+        }
+    }
+    PathBuf::from("kidbox_data").join("soccer").join("league_save.txt")
+}
+
 /// 联赛键解析：`pl` 英超(0) / `ll` 西甲(1) / `sa` 意甲(2) / `bl` 德甲(3) / `l1` 法甲(4)，也支持数字 `0..4`。
 fn league_index_from_key(key: &str) -> Option<usize> {
     match key.trim().to_ascii_lowercase().as_str() {
@@ -116,6 +131,8 @@ struct Cli {
     league_screen: Option<String>,
     /// 联赛模式演示：进入联赛中心前先用固定种子快进模拟 N 轮
     league_sim: Option<u32>,
+    /// 联赛存档路径覆盖（默认用户数据目录/league_save.txt；用于测试或多存档隔离）
+    league_save: Option<PathBuf>,
     shot: Option<PathBuf>,
     stats: bool,
 }
@@ -303,6 +320,13 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
                 }
                 cli.league_sim = Some(v);
             }
+            "--league-save" => {
+                let raw = args.next().ok_or("--league-save 需要存档文件路径")?;
+                if raw.trim().is_empty() {
+                    return Err("--league-save 路径不能为空".to_string());
+                }
+                cli.league_save = Some(PathBuf::from(raw));
+            }
             "--shot" => cli.shot = Some(PathBuf::from(args.next().ok_or("--shot 需要路径")?)),
             "-h" | "--help" => {
                 println!(
@@ -317,7 +341,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
   --no-self-learn     关闭局间端侧自学习
   --self-learn        在 --headless --auto 下启用局间同步自学习（验证进化落盘）
   --evolved-path <p>  指定 evolved.kbm 读写路径
-  --auto-speed <n>    自动比赛初始倍速：1/2/4/8/16/32（默认 4；比赛中 L1/R1 实时切换）\n  --league <key>      联赛模式直达：pl/ll/sa/bl/l1 或 0..4（默认进入联赛中心；可配合 --league-club <0..19>）\n  --league-screen <s> 联赛模式直达界面：select / clubs / hub（默认 hub）\n  --league-sim <n>    联赛中心进入前先用固定种子快进模拟 n 轮（0..38，用于预览中后期/赛季结束画面）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
+  --auto-speed <n>    自动比赛初始倍速：1/2/4/8/16/32（默认 4；比赛中 L1/R1 实时切换）\n  --league <key>      联赛模式直达：pl/ll/sa/bl/l1 或 0..4（默认进入联赛中心；可配合 --league-club <0..19>）\n  --league-screen <s> 联赛模式直达界面：select / clubs / hub（默认 hub）\n  --league-sim <n>    联赛中心进入前先用固定种子快进模拟 n 轮（0..38，用于预览中后期/赛季结束画面）\n  --league-save <p>   联赛存档文件路径（默认 $KIDBOX_SOCCER_DATA_DIR 或 $HOME/kidbox_data/soccer/league_save.txt）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
                 );
                 std::process::exit(0);
             }
@@ -392,6 +416,10 @@ struct SoccerApp {
     league_cursor: usize,
     /// 联赛中心提示文本（上轮结果 / 模拟结果）
     league_toast: Option<String>,
+    /// 联赛存档文件路径（自动保存 / 读取）
+    league_save_path: PathBuf,
+    /// 最近一次读/写成功的联赛存档（供「继续上次联赛」使用）
+    league_save: Option<LeagueState>,
     penalty_mode: bool,
     accum: f32,
     show_stats: bool,
@@ -451,6 +479,7 @@ struct RunOptions {
     league_club: Option<usize>,
     league_screen: Option<String>,
     league_sim: Option<u32>,
+    league_save: Option<PathBuf>,
 }
 
 impl Default for RunOptions {
@@ -472,6 +501,7 @@ impl Default for RunOptions {
             league_club: None,
             league_screen: None,
             league_sim: None,
+            league_save: None,
         }
     }
 }
@@ -541,6 +571,8 @@ impl SoccerApp {
             league_pick: 0,
             league_cursor: 0,
             league_toast: None,
+            league_save_path: run.league_save.clone().unwrap_or_else(default_league_save_path),
+            league_save: None,
             penalty_mode: false,
             accum: 0.0,
             show_stats: run.show_stats,
@@ -830,6 +862,36 @@ impl SoccerApp {
         self.audio.play(Sfx::MenuConfirm);
     }
 
+    /// 从磁盘重新读取联赛存档；损坏/版本不符时忽略（仅打印日志），不覆盖磁盘文件。
+    fn refresh_league_save(&mut self) {
+        if !self.league_save_path.is_file() {
+            self.league_save = None;
+            return;
+        }
+        match LeagueState::load_from_path(&self.league_save_path) {
+            Ok(st) => self.league_save = Some(st),
+            Err(e) => {
+                eprintln!("[soccer] 联赛存档无效，已忽略 ({}): {e}", self.league_save_path.display());
+                self.league_save = None;
+            }
+        }
+    }
+
+    /// 将当前联赛状态自动写入存档并同步内存存档；失败只记录日志并返回 false。
+    fn persist_league_save(&mut self) -> bool {
+        let Some(st) = &self.league else { return false };
+        match st.save_to_path(&self.league_save_path) {
+            Ok(()) => {
+                self.league_save = Some(st.clone());
+                true
+            }
+            Err(e) => {
+                eprintln!("[soccer] 联赛存档写入失败 ({}): {e}", self.league_save_path.display());
+                false
+            }
+        }
+    }
+
     /// 联赛模式：开始玩家本轮的真实比赛。
     /// 玩家始终作为模拟主队（`cfg.home_team`）操控；录入结果时 `LeagueState::record_player_result` 会按真实主客场自动换算。
     fn start_league_round_match(&mut self) {
@@ -873,6 +935,10 @@ impl SoccerApp {
                 st.round
             )
         };
+        let mut summary = summary;
+        if self.persist_league_save() {
+            summary.push_str(" · 已自动保存");
+        }
         self.league_toast = Some(summary);
         self.league_cursor = 0;
         self.audio.play(Sfx::WhistleShort);
@@ -923,6 +989,13 @@ impl SoccerApp {
         } else {
             "本轮无你的比赛".to_string()
         });
+        if ok {
+            let mut t = self.league_toast.take().unwrap_or_default();
+            if self.persist_league_save() {
+                t.push_str(" · 已自动保存");
+            }
+            self.league_toast = Some(t);
+        }
         self.league_cursor = 0;
         self.screen = ScreenState::LeagueHub;
     }
@@ -948,13 +1021,19 @@ impl SoccerApp {
                             self.cursor = 0;
                         }
                         1 => {
-                            // 联赛模式：先选择五大联赛之一
+                            // 联赛模式：有自动存档时先进入「继续 / 新联赛」选择，否则直接选联赛
                             self.league = None;
                             self.in_league_match = false;
-                            self.league_toast = None;
                             self.league_cursor = 0;
-                            self.screen = ScreenState::LeagueSelect;
-                            self.cursor = 0;
+                            self.refresh_league_save();
+                            if self.league_save.is_some() {
+                                self.screen = ScreenState::LeagueResume;
+                                self.cursor = 0;
+                            } else {
+                                self.league_toast = None;
+                                self.screen = ScreenState::LeagueSelect;
+                                self.cursor = 0;
+                            }
                         }
                         2 => {
                             self.screen = ScreenState::CupSelect;
@@ -1095,6 +1174,49 @@ impl SoccerApp {
                     self.screen = ScreenState::Title;
                 }
             }
+            ScreenState::LeagueResume => {
+                if dy != 0 {
+                    self.cursor = (self.cursor as i32 + dy as i32).rem_euclid(2) as usize;
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if confirm {
+                    if self.cursor == 0 {
+                        if let Some(st) = self.league_save.clone() {
+                            self.audio.play(Sfx::MenuConfirm);
+                            self.league_pick = st.league;
+                            let round_txt = if st.is_finished() {
+                                "赛季已结束".to_string()
+                            } else {
+                                format!("第 {} 轮", st.round)
+                            };
+                            self.league_toast = Some(format!(
+                                "已读取存档：{} · {} · {}",
+                                st.def().name_zh,
+                                st.club_def(st.player_club).name_zh,
+                                round_txt
+                            ));
+                            self.league_cursor = 0;
+                            self.league = Some(st);
+                            self.screen = ScreenState::LeagueHub;
+                            self.cursor = 0;
+                        } else {
+                            self.screen = ScreenState::LeagueSelect;
+                            self.cursor = 0;
+                        }
+                    } else {
+                        // 开始新联赛：旧存档在新联赛正式创建前保持不变
+                        self.audio.play(Sfx::MenuConfirm);
+                        let saved_league = self.league_save.as_ref().map(|s| s.league).unwrap_or(0);
+                        self.screen = ScreenState::LeagueSelect;
+                        self.cursor = saved_league.min(LEAGUES.len() - 1);
+                    }
+                }
+                if back || inp.exit {
+                    self.audio.play(Sfx::MenuBack);
+                    self.screen = ScreenState::Title;
+                    self.cursor = 1;
+                }
+            }
             ScreenState::LeagueSelect => {
                 let n = LEAGUES.len() as i32;
                 if dx != 0 || dy != 0 {
@@ -1144,7 +1266,11 @@ impl SoccerApp {
                     let _ = seed;
                     self.league = Some(LeagueState::new(li, self.cursor));
                     self.league_cursor = 0;
-                    self.league_toast = Some(format!("已接手 {} · 从第 {} 轮开始 2026-27 赛季", LEAGUES[li].name_zh, LEAGUES[li].first_round));
+                    let mut toast = format!("已接手 {} · 从第 {} 轮开始 2026-27 赛季", LEAGUES[li].name_zh, LEAGUES[li].first_round);
+                    if self.persist_league_save() {
+                        toast.push_str(" · 已自动保存");
+                    }
+                    self.league_toast = Some(toast);
                     self.screen = ScreenState::LeagueHub;
                     self.cursor = 0;
                 }
@@ -1670,6 +1796,11 @@ impl eframe::App for SoccerApp {
                     hud::draw_cup_bracket(ui, full, cup);
                 }
             }
+            ScreenState::LeagueResume => {
+                if let Some(saved) = &self.league_save {
+                    league_ui::draw_league_resume(ui, full, self.cursor, saved);
+                }
+            }
             ScreenState::LeagueSelect => league_ui::draw_league_select(ui, full, self.cursor),
             ScreenState::LeagueClubSelect => league_ui::draw_league_club_select(ui, full, self.league_pick.min(LEAGUES.len() - 1), self.cursor),
             ScreenState::LeagueHub => {
@@ -2159,6 +2290,7 @@ fn main() {
         league_club: cli.league_club,
         league_screen: cli.league_screen.clone(),
         league_sim: cli.league_sim,
+        league_save: cli.league_save.clone(),
     };
     if let Err(e) = eframe::run_native(
         "实况足球 3D",
@@ -7032,6 +7164,19 @@ mod tests {
             assert!(sim.ball.pos.x.is_finite() && sim.ball.pos.y.is_finite() && sim.ball.pos.z.is_finite());
         }
         let _ = sim.phase;
+    }
+
+    #[test]
+    fn league_save_cli_and_default_path() {
+        let cli = parse_cli_args(["--league-save", "foo/bar.txt"].map(String::from)).unwrap();
+        assert_eq!(cli.league_save, Some(PathBuf::from("foo/bar.txt")));
+        assert!(parse_cli_args(["--league-save"].map(String::from)).is_err());
+        assert!(parse_cli_args(["--league-save", "   "].map(String::from)).is_err());
+        let p = default_league_save_path();
+        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("league_save.txt"));
+        if std::env::var("KIDBOX_SOCCER_DATA_DIR").map(|v| v.trim().is_empty()).unwrap_or(true) {
+            assert!(p.to_string_lossy().replace('\\', "/").contains("soccer/league_save.txt"));
+        }
     }
 
     #[test]

@@ -100,8 +100,11 @@ impl FixtureState {
     }
 }
 
+/// 联赛存档魔数与版本（文本格式，零外部依赖）。
+pub const LEAGUE_SAVE_MAGIC: &str = "KBSL1";
+
 /// 一次完整赛季的联赛状态（不可变元数据来自 `LEAGUES`，可变状态集中在这里）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeagueState {
     pub league: usize,
     pub player_club: usize,
@@ -299,6 +302,210 @@ impl LeagueState {
         }
         self.advance_round();
         round
+    }
+
+    /// 序列化为紧凑文本存档（`KBSL1`）。
+    ///
+    /// 只保存可变状态：联赛/玩家俱乐部/轮次/冠军、积分榜与已完赛比赛的比分；
+    /// 俱乐部、赛程与种子积分榜属于静态数据，读档时从 `league_data.rs` 重新取。
+    /// 以 `#` 开头的注释行会被解码器忽略（客户端可写入保存时间等元信息）。
+    pub fn encode_save(&self) -> String {
+        let mut out = String::with_capacity(1024 + self.table.len() * 24 + self.fixtures.len() * 8);
+        out.push_str(LEAGUE_SAVE_MAGIC);
+        out.push('\n');
+        let champ = self.champion.map(|c| c as i32).unwrap_or(-1);
+        out.push_str(&format!("{} {} {} {}\n", self.league, self.player_club, self.round, champ));
+        out.push_str(&format!("{}\n", self.table.len()));
+        for r in &self.table {
+            out.push_str(&format!(
+                "{} {} {} {} {} {} {}\n",
+                r.played, r.won, r.drawn, r.lost, r.gf, r.ga, r.points
+            ));
+        }
+        let played: Vec<(usize, u8, u8)> = self
+            .fixtures
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.score.map(|(h, a)| (i, h, a)))
+            .collect();
+        out.push_str(&format!("{}\n", played.len()));
+        for (idx, hg, ag) in played {
+            out.push_str(&format!("{idx} {hg} {ag}\n"));
+        }
+        out
+    }
+
+    /// 从 `KBSL1` 文本存档还原联赛状态，并校验范围、轮次与比分一致性。
+    ///
+    /// 任何损坏/篡改/版本不匹配都返回 `Err`，不会产生半初始化的状态。
+    pub fn decode_save(text: &str) -> Result<Self, String> {
+        let mut lines = text
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        let magic = lines.next().ok_or_else(|| "存档为空".to_string())?;
+        if magic != LEAGUE_SAVE_MAGIC {
+            return Err(format!("存档版本不匹配（期望 {LEAGUE_SAVE_MAGIC}，收到 {magic}）"));
+        }
+        let header: Vec<&str> = lines.next().ok_or_else(|| "存档缺少头部".to_string())?.split_whitespace().collect();
+        if header.len() != 4 {
+            return Err("存档头部字段数量错误".to_string());
+        }
+        let parse_u = |s: &str, what: &str| -> Result<u32, String> {
+            s.parse::<u32>().map_err(|_| format!("存档{what}不是合法非负整数: {s}"))
+        };
+        let league = parse_u(header[0], "联赛编号")? as usize;
+        let def = LEAGUES.get(league).ok_or_else(|| format!("存档联赛编号越界: {league}"))?;
+        let player_club = parse_u(header[1], "俱乐部编号")? as usize;
+        if player_club >= def.club_count {
+            return Err(format!("存档俱乐部编号越界: {player_club}"));
+        }
+        let round = parse_u(header[2], "轮次")?;
+        if round > u16::MAX as u32 {
+            return Err(format!("存档轮次越界: {round}"));
+        }
+        let round = round as u16;
+        let champ_raw = header[3].parse::<i32>().map_err(|_| format!("存档冠军字段无效: {}", header[3]))?;
+        let champion = if champ_raw < 0 {
+            None
+        } else if (champ_raw as usize) < def.club_count {
+            Some(champ_raw as usize)
+        } else {
+            return Err(format!("存档冠军编号越界: {champ_raw}"));
+        };
+
+        // 赛季结束态：round == total_rounds + 1 且 champion 必填；进行中：first_round..=total_rounds 且无冠军
+        let finished = round == def.total_rounds + 1;
+        if finished {
+            if champion.is_none() {
+                return Err("存档已结束但缺少冠军".to_string());
+            }
+        } else {
+            if champion.is_some() {
+                return Err("存档未结束却带有冠军".to_string());
+            }
+            if round < def.first_round || round > def.total_rounds {
+                return Err(format!("存档轮次越界: {round}（合法范围 {}..={}）", def.first_round, def.total_rounds));
+            }
+        }
+
+        let row_count = parse_u(
+            lines.next().ok_or_else(|| "存档缺少积分榜行数".to_string())?,
+            "积分榜行数",
+        )? as usize;
+        if row_count != def.club_count {
+            return Err(format!("存档积分榜行数不符: {row_count} != {}", def.club_count));
+        }
+        let mut table = Vec::with_capacity(row_count);
+        for i in 0..row_count {
+            let line = lines.next().ok_or_else(|| format!("存档积分榜第 {} 行缺失", i + 1))?;
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() != 7 {
+                return Err(format!("存档积分榜第 {} 行列数错误", i + 1));
+            }
+            let mut vals = [0u16; 7];
+            for (k, c) in cols.iter().enumerate() {
+                let v = parse_u(c, "积分榜字段")?;
+                if v > u16::MAX as u32 {
+                    return Err(format!("存档积分榜第 {} 行数值越界", i + 1));
+                }
+                vals[k] = v as u16;
+            }
+            let row = TableRow {
+                played: vals[0],
+                won: vals[1],
+                drawn: vals[2],
+                lost: vals[3],
+                gf: vals[4],
+                ga: vals[5],
+                points: vals[6],
+            };
+            if row.won + row.drawn + row.lost != row.played || row.won * 3 + row.drawn != row.points {
+                return Err(format!("存档积分榜第 {} 行逻辑不一致", i + 1));
+            }
+            table.push(row);
+        }
+
+        let score_count = parse_u(
+            lines.next().ok_or_else(|| "存档缺少比分数量".to_string())?,
+            "比分数量",
+        )? as usize;
+        if score_count > def.fixtures.len() {
+            return Err(format!("存档比分数量越界: {score_count}"));
+        }
+        let mut fixtures: Vec<FixtureState> = def.fixtures.iter().map(fixture_from_def).collect();
+        let mut prev_idx: Option<usize> = None;
+        for k in 0..score_count {
+            let line = lines.next().ok_or_else(|| format!("存档比分第 {} 行缺失", k + 1))?;
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() != 3 {
+                return Err(format!("存档比分第 {} 行列数错误", k + 1));
+            }
+            let idx = parse_u(cols[0], "比赛下标")? as usize;
+            if idx >= fixtures.len() {
+                return Err(format!("存档比赛下标越界: {idx}"));
+            }
+            if let Some(p) = prev_idx {
+                if idx <= p {
+                    return Err("存档比赛下标未严格递增（可能重复）".to_string());
+                }
+            }
+            prev_idx = Some(idx);
+            let hg = parse_u(cols[1], "主队进球")?;
+            let ag = parse_u(cols[2], "客队进球")?;
+            if hg > 9 || ag > 9 {
+                return Err(format!("存档比赛比分越界: {hg}-{ag}"));
+            }
+            if fixtures[idx].round >= round {
+                return Err(format!("存档包含未进行轮次的比分: 第 {} 轮", fixtures[idx].round));
+            }
+            fixtures[idx].score = Some((hg as u8, ag as u8));
+        }
+        // 已进行轮次的全部比赛都必须有比分；未进行轮次不得有比分
+        if let Some(unplayed) = fixtures.iter().find(|f| f.round < round && f.score.is_none()) {
+            return Err(format!("存档缺少已进行轮次的比分: 第 {} 轮", unplayed.round));
+        }
+        if fixtures.iter().any(|f| f.round >= round && f.score.is_some()) {
+            return Err("存档包含未进行轮次的比分".to_string());
+        }
+
+        Ok(Self {
+            league,
+            player_club,
+            round,
+            table,
+            fixtures,
+            champion,
+        })
+    }
+
+    /// 将存档写入指定路径：先写 `<path>.tmp` 再替换目标文件，避免写一半导致存档损坏。
+    pub fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = path.with_extension("tmp");
+        let text = self.encode_save();
+        std::fs::write(&tmp, text.as_bytes())?;
+        if let Err(first) = std::fs::rename(&tmp, path) {
+            // Windows 上 rename 无法覆盖已存在目标：先删旧档再重命名
+            if path.exists() {
+                std::fs::remove_file(path)?;
+                std::fs::rename(&tmp, path)?;
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(first);
+            }
+        }
+        Ok(())
+    }
+
+    /// 从指定路径读取并校验存档。
+    pub fn load_from_path(path: &std::path::Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("读取存档失败: {e}"))?;
+        Self::decode_save(&text)
     }
 }
 
@@ -615,5 +822,156 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn save_roundtrip_rounds_player_result_and_finished_state() {
+        for league in 0..LEAGUES.len() {
+            let def = &LEAGUES[league];
+            // 1) 刚接手（第 0 轮已踢）：往返一致
+            let fresh = LeagueState::new(league, 0);
+            let text = fresh.encode_save();
+            assert!(text.starts_with(LEAGUE_SAVE_MAGIC));
+            let back = LeagueState::decode_save(&text).expect("新联赛存档应可解码");
+            assert_eq!(back, fresh, "{} 初始存档往返不一致", def.name_zh);
+
+            // 2) 实踢一轮（按玩家视角录入）后往返一致
+            let mut st = LeagueState::new(league, 1);
+            assert!(st.record_player_result(2, 1, 777));
+            let text = st.encode_save();
+            let back = LeagueState::decode_save(&text).expect("进行中存档应可解码");
+            assert_eq!(back, st, "{} 进行中存档往返不一致", def.name_zh);
+            assert_eq!(back.round, def.first_round + 1);
+
+            // 3) 模拟到赛季结束：冠军态往返一致，继续读写幂等
+            let mut seed = 99u32;
+            while !st.is_finished() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                st.simulate_round(seed);
+            }
+            let text = st.encode_save();
+            let back = LeagueState::decode_save(&text).expect("赛季结束存档应可解码");
+            assert_eq!(back, st, "{} 赛季结束存档往返不一致", def.name_zh);
+            assert!(back.is_finished());
+            assert_eq!(back.round, def.total_rounds + 1);
+            assert!(back.champion.is_some());
+            assert_eq!(back.encode_save(), text, "解码后再编码应逐字节一致");
+        }
+    }
+
+    #[test]
+    fn save_accepts_comment_lines_and_crlf() {
+        let mut st = LeagueState::new(2, 5);
+        st.record_player_result(0, 3, 42);
+        let text = st.encode_save();
+        // 模拟客户端写入的注释行与 Windows CRLF
+        let with_meta = format!("# saved_unix=1798046400\n# app=soccer\n{}", text.replace('\n', "\r\n"));
+        let back = LeagueState::decode_save(&with_meta).expect("带注释/CRLF 的存档应可解码");
+        assert_eq!(back, st);
+    }
+
+    #[test]
+    fn save_rejects_corrupt_or_inconsistent_data() {
+        let mut st = LeagueState::new(0, 4);
+        st.record_player_result(3, 0, 11);
+        // 再模拟一轮，制造多个已进行轮次
+        st.simulate_round(12);
+        let good = st.encode_save();
+        let lines: Vec<&str> = good.lines().collect();
+        let decode = |s: &str| LeagueState::decode_save(s);
+
+        assert!(decode("").is_err(), "空存档应拒绝");
+        assert!(decode("KBSL2\n0 0 1 -1\n").is_err(), "版本不匹配应拒绝");
+        assert!(decode(&good.replace("KBSL1", "KBSL9")).is_err());
+        assert!(decode(&good[..good.len() / 2]).is_err(), "截断存档应拒绝");
+
+        // 联赛/俱乐部/轮次越界
+        let mut bad = lines.clone();
+        bad[1] = "99 0 17 -1";
+        assert!(decode(&bad.join("\n")).is_err());
+        bad[1] = "0 99 17 -1";
+        assert!(decode(&bad.join("\n")).is_err());
+        bad[1] = "0 4 39 -1";
+        assert!(decode(&bad.join("\n")).is_err());
+        bad[1] = "0 4 16 -1";
+        assert!(decode(&bad.join("\n")).is_err(), "轮次小于接手轮次应拒绝");
+        bad[1] = "0 4 19 3";
+        assert!(decode(&bad.join("\n")).is_err(), "未结束却带冠军应拒绝");
+        bad[1] = "0 4 19 99";
+        assert!(decode(&bad.join("\n")).is_err(), "冠军编号越界应拒绝");
+
+        // 积分榜逻辑不一致（Pts != 3W+D）
+        let mut bad = lines.clone();
+        let mut cols: Vec<String> = bad[4].split_whitespace().map(|s| s.to_string()).collect();
+        cols[6] = (cols[6].parse::<u32>().unwrap() + 1).to_string();
+        let fixed = cols.join(" ");
+        bad[4] = &fixed;
+        assert!(decode(&bad.join("\n")).is_err(), "积分榜逻辑不一致应拒绝");
+
+        // 行数不符
+        let mut bad = lines.clone();
+        bad[2] = "19";
+        assert!(decode(&bad.join("\n")).is_err());
+
+        // 比分指向未进行轮次 / 越界 / 重复
+        let scores_line = 3 + 1 + 20 + 1; // magic, header, count, 20 rows -> score count index? compute robustly
+        let _ = scores_line;
+        let score_count_idx = 3 + 20; // lines[0]=magic, [1]=header, [2]=rowcount, [3..3+20]=rows, [3+20]=score count
+        assert_eq!(lines[score_count_idx - 1].split_whitespace().count(), 7, "偏移应指向最后一行积分榜");
+        assert!(lines[score_count_idx].parse::<usize>().unwrap() > 0, "应有已完赛比分");
+
+        // 修改第一条比分：主队进球 99
+        let mut bad = lines.clone();
+        let parts: Vec<&str> = bad[score_count_idx + 1].split_whitespace().collect();
+        let fixed = format!("{} 99 {}", parts[0], parts[2]);
+        bad[score_count_idx + 1] = &fixed;
+        assert!(decode(&bad.join("\n")).is_err(), "比分越界应拒绝");
+
+        // 重复下标
+        let mut bad = lines.clone();
+        let dup = bad[score_count_idx + 1].to_string();
+        bad[score_count_idx + 2] = &dup;
+        assert!(decode(&bad.join("\n")).is_err(), "重复比赛下标应拒绝");
+
+        // 将一条比分改成属于未来轮次的比赛下标（找下一个未进行轮次的首场比赛）
+        let next_round = st.round;
+        let future_idx = st.fixtures.iter().position(|f| f.round == next_round).unwrap();
+        let mut bad = lines.clone();
+        let parts: Vec<&str> = bad[score_count_idx + 1].split_whitespace().collect();
+        let fixed = format!("{future_idx} {} {}", parts[1], parts[2]);
+        bad[score_count_idx + 1] = &fixed;
+        assert!(decode(&bad.join("\n")).is_err(), "未进行轮次带比分应拒绝");
+
+        // 缺少已进行轮次比分
+        let mut bad = lines.clone();
+        let cnt: usize = bad[score_count_idx].parse().unwrap();
+        let cnt_minus_one = (cnt - 1).to_string();
+        bad[score_count_idx] = &cnt_minus_one;
+        // 删掉最后一行比分行以保持数量一致
+        bad.remove(score_count_idx + cnt);
+        assert!(decode(&bad.join("\n")).is_err(), "缺少已进行轮次比分应拒绝");
+    }
+
+    #[test]
+    fn save_file_roundtrip_and_atomic_overwrite() {
+        let dir = std::env::temp_dir().join(format!("kidbox_league_save_test_{}", std::process::id()));
+        let path = dir.join("nested").join("league_save.txt");
+        let mut st = LeagueState::new(4, 2);
+        st.record_player_result(1, 1, 2026);
+        st.save_to_path(&path).expect("首次写档应成功");
+        assert!(path.is_file());
+        assert!(!path.with_extension("tmp").exists(), "临时文件应已替换");
+        assert_eq!(LeagueState::load_from_path(&path).unwrap(), st);
+
+        // 模拟继续一轮后覆盖旧存档
+        st.simulate_round(2027);
+        st.save_to_path(&path).expect("覆盖写档应成功");
+        let loaded = LeagueState::load_from_path(&path).unwrap();
+        assert_eq!(loaded, st);
+        assert_eq!(loaded.round, LEAGUES[4].first_round + 2);
+
+        // 不存在的存档返回 Err
+        assert!(LeagueState::load_from_path(&dir.join("missing.txt")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

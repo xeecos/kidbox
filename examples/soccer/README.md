@@ -25,6 +25,7 @@ WE2002 风格原生 Rust 3D 11v11 实况足球，针对 RK3528（Mali-450 / Lima
 
 - **流程**：主菜单「联赛模式」→ 选择联赛 → 选择俱乐部（按现实积分榜排列，显示战绩与 ★评分）→ 联赛中心。
 - **联赛中心**：左侧完整积分榜（欧冠区 / 降级区 / 玩家球队高亮），右侧玩家卡片、当前轮次真实对阵（玩家比赛高亮 + 日期）与操作菜单：**开始本轮比赛**（实踢 11v11，平局保留、无加时点球，终场自动回写并模拟同轮其余比赛）/ **模拟本轮**（CPU 完成整轮）/ 返回主菜单。赛季结束后结算冠军并展示最终积分榜与末轮赛果。
+- **联赛存档（自动保存 + 继续上次联赛）**：新建联赛、实踢终场、模拟本轮后自动写入 `league_save.txt`（`KBSL1` 紧凑文本，原子替换；默认 `$KIDBOX_SOCCER_DATA_DIR/league_save.txt` → `$HOME/kidbox_data/soccer/league_save.txt` → `./kidbox_data/soccer/league_save.txt`，可用 `--league-save <path>` 覆盖）。再次进入「联赛模式」时若检测到存档，先显示存档摘要（联赛/俱乐部/轮次/排名/下一场）并可选「继续上次联赛」或「开始新联赛（覆盖当前存档）」；损坏或版本不符的存档会被安全忽略。
 - **真实数据与引擎**：`crates/football-core/src/league_data.rs`（自动生成：96 家俱乐部 `TeamDef`、积分榜种子、真实剩余赛程）；`crates/football-core/src/league.rs`（`LeagueState` 积分榜/赛程/主客场录入/泊松模拟/整季结算）；`team_def(idx)` 统一解析 16 支国家队与 96 家俱乐部。数据更新脚本：`tools/league_data/build_league_data.py`。
 - **直接进入联赛界面（演示 / 冒烟）**：
 
