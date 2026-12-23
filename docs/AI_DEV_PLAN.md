@@ -736,3 +736,10 @@ kidbox/
 - **验证与实机部署**：
   - `cargo test -p football-core -p football-ai-runtime -p kidbox-soccer` = **180 passed, 0 failed, 0 warnings**（`14 + 7 + 67 + 92`）。
   - WSL 交叉编译（含 `aarch64` NEON 新核）：`40.63s`（`9.9M`，零警告）；`boxctl push examples/soccer --host 192.168.31.164:8765 --no-logs`（`97.37 MiB → 91.79 MiB`）**部署成功: 运行中（soccer，pid=2128429）**；OpenGL ES 2.0（Mali450、`pitch_err=0x0`、`1280×720`）正常启动，已恢复 5 份进化权重（累计 **117 场 / 1,798,704 步**）：`amateur_balanced`（G8 / 5 场）、`pro_balanced`（G21 / 10 场）、`pro_high_press`（G59 / 28 场）、`pro_possession_cmd`（G92 / 44 场）、`top_counter`（G65 / 30 场）。
+
+### 16.13 联赛模式（M1–M3）RK3528 电视棒真机部署
+
+- **交叉编译**（WSL Ubuntu-22.04，`CARGO_TARGET_DIR=$HOME/kidbox-target cargo build -p kidbox-soccer --release --target aarch64-unknown-linux-gnu`）：`Finished release profile [optimized] target(s) in 53.11s`（零警告）；产物 [examples/soccer/bin/soccer](file:///d:/Projects/kidbox/examples/soccer/bin/soccer) = **10,652,408 B（10.2 MiB）**，`ELF 64-bit LSB pie executable, ARM aarch64`，BuildID `831481001a82abd3cefbe5068ad4bad205509860`；较上一版（10,302,792 B）增加 **+349,616 B（约 341 KB）**，为 96 家俱乐部 `TeamDef`（每队 11 人首发）+ 1000 场真实赛程 + 154 条射手榜种子 + 联赛引擎/界面代码。
+- **推送**（`boxctl push examples/soccer --host 192.168.31.164:8765 --no-logs`）：`30 个文件 | 原始 97.77 MiB → tar.gz 91.91 MiB`，**部署成功: 实况足球 3D (soccer, native) v1.0.0 | 状态: 运行中（soccer）**。
+- **实机启动日志**（新 `pid=2152096`）：`GL 初始化成功: OpenGL ES 2.0 | VAO=true | 球场静态顶点=324`；`已加载中文字体: /home/indream/kidbox_data/font.ttf`（联赛中文界面标题/队名/球员名显示依赖此字体）；已恢复 5 份进化权重（`amateur_balanced` G8 / `pro_balanced` G63 / `pro_high_press` G134 / `pro_possession_cmd` G182 / `top_counter` G134，累计约 250 场自学习）。
+- **存档位置**：真机 `$HOME=/home/indream`，联赛存档槽默认落 `/home/indream/kidbox_data/soccer/league_save.txt`（及 `_2 / _3`），与已恢复的 `models/evolved_*.kbm` 同目录；`AppManifest` 无启动参数，联赛模式需在主菜单手动进入（标题页空闲 30 秒仍会自动进入自动比赛演示）。
