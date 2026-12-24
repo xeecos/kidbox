@@ -186,6 +186,7 @@ KBSL4
 
 - 交叉编译产物 `examples/soccer/bin/soccer` **10,652,408 B（10.2 MiB，aarch64）**；`boxctl push` 至 `192.168.31.164:8765` 部署成功并运行（`pid=2152096`），日志确认 OpenGL ES 2.0 初始化、中文字体 `/home/indream/kidbox_data/font.ttf` 加载、5 份进化权重恢复。
 - 真机联赛存档槽位于 `/home/indream/kidbox_data/soccer/league_save*.txt`（`$HOME=/home/indream`）；电视棒默认启动无启动参数，需在主菜单进入「联赛模式」。
+- **M4a 复部署（2026-12-24）**：交叉编译 58.92s，产物 **10,762,288 B（10.3 MiB，较上版 +107 KB）**，`boxctl push` 成功运行（`pid=2289552`）；GLES2/中文字体/5 份进化权重恢复正常；旧 KBSL3 存档兼容读入。
 
 ## 4. 后续路线图
 

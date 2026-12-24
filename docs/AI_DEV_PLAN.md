@@ -743,3 +743,10 @@ kidbox/
 - **推送**（`boxctl push examples/soccer --host 192.168.31.164:8765 --no-logs`）：`30 个文件 | 原始 97.77 MiB → tar.gz 91.91 MiB`，**部署成功: 实况足球 3D (soccer, native) v1.0.0 | 状态: 运行中（soccer）**。
 - **实机启动日志**（新 `pid=2152096`）：`GL 初始化成功: OpenGL ES 2.0 | VAO=true | 球场静态顶点=324`；`已加载中文字体: /home/indream/kidbox_data/font.ttf`（联赛中文界面标题/队名/球员名显示依赖此字体）；已恢复 5 份进化权重（`amateur_balanced` G8 / `pro_balanced` G63 / `pro_high_press` G134 / `pro_possession_cmd` G182 / `top_counter` G134，累计约 250 场自学习）。
 - **存档位置**：真机 `$HOME=/home/indream`，联赛存档槽默认落 `/home/indream/kidbox_data/soccer/league_save.txt`（及 `_2 / _3`），与已恢复的 `models/evolved_*.kbm` 同目录；`AppManifest` 无启动参数，联赛模式需在主菜单手动进入（标题页空闲 30 秒仍会自动进入自动比赛演示）。
+
+### 16.14 联赛球队管理（M4a）RK3528 真机部署
+
+- **交叉编译**（WSL Ubuntu-22.04，`CARGO_TARGET_DIR=$HOME/kidbox-target cargo build -p kidbox-soccer --release --target aarch64-unknown-linux-gnu`）：`Finished release profile [optimized] target(s) in 58.92s`（零警告）；产物 [examples/soccer/bin/soccer](file:///d:/Projects/kidbox/examples/soccer/bin/soccer) = **10,762,288 B（10.3 MiB）**，较上一版（10,652,408 B）增加 **+109,880 B（约 107 KB）**：18 人名单替补席（96×7 名球员模板）+ `team_manage` 引擎/球队管理界面代码。
+- **推送**（`boxctl push examples/soccer --host 192.168.31.164:8765 --no-logs`）：`30 个文件 | 原始 97.90 MiB → tar.gz 91.94 MiB`，**部署成功: 实况足球 3D (soccer, native) v1.0.0 | 状态: 运行中（soccer）**。
+- **实机启动日志**（新 `pid=2289552`）：`GL 初始化成功: OpenGL ES 2.0 | VAO=true | 球场静态顶点=324`；`已加载中文字体: /home/indream/kidbox_data/font.ttf`；恢复 5 份进化权重（`amateur_balanced` G10 / `pro_balanced` G261 / `pro_high_press` G462 / `pro_possession_cmd` G558 / `top_counter` G421）。
+- 真机存档仍为 `/home/indream/kidbox_data/soccer/league_save*.txt`（KBSL4 自动兼容读取旧 KBSL3 档并按俱乐部默认阵型/首发/替补/风格初始化）。
