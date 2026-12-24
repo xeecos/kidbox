@@ -5,7 +5,8 @@ use crate::hud::draw_bottom_pill;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Stroke, StrokeKind};
 use football_core::league::{FixtureState, LeagueState};
 use football_core::league_data::{CLUB_SEEDS, CLUB_TEAMS, LEAGUES};
-use football_core::teams::TeamDef;
+use football_core::team_manage::{squad_player, TeamStyle, BENCH_COUNT, SQUAD_SIZE, STARTER_COUNT};
+use football_core::teams::{Formation, PlayerRole, TeamDef};
 
 #[inline]
 fn kit_color(c: [f32; 3]) -> Color32 {
@@ -387,19 +388,26 @@ pub fn draw_league_hub(ui: &mut egui::Ui, full: Rect, st: &LeagueState, cursor: 
 
     // 3) 操作菜单
     let menu_top = fx_top + 244.0;
+    let team_sub = format!(
+        "阵型 {} · {} · 首发/替补/战术",
+        st.setup.formation.label(),
+        st.setup.style.label_zh()
+    );
     let items: Vec<(&str, String)> = if finished {
         let next_start = 2025u32 + st.season_no as u32 + 1;
         let next_label = format!("{next_start}-{:02}", (next_start + 1) % 100);
         vec![
             ("查看数据榜 / 赛季奖项", "射手榜 · 助攻榜 · 金靴 / 助攻王".to_string()),
             ("开启下一赛季", format!("进入 {next_label} · 积分清零，重新生成双循环赛程")),
+            ("球队管理", team_sub),
             ("返回主菜单", "进度已自动保存".to_string()),
         ]
     } else if let Some((opp, is_home)) = st.player_next_opponent() {
         let ot = st.club_def(opp);
         vec![
-            ("开始本轮比赛", format!("{} {} · KICK OFF ▶", if is_home { "主场 vs" } else { "客场 @" }, ot.name_zh)),
+            ("开始本轮比赛", format!("{} {} · KICK OFF →", if is_home { "主场 vs" } else { "客场 @" }, ot.name_zh)),
             ("模拟本轮", format!("CPU 完成第 {} 轮全部 {} 场比赛", st.round, lg.club_count / 2)),
+            ("球队管理", team_sub),
             ("数据榜", "射手榜 · 助攻榜".to_string()),
             ("返回主菜单", "进度已自动保存".to_string()),
         ]
@@ -407,13 +415,14 @@ pub fn draw_league_hub(ui: &mut egui::Ui, full: Rect, st: &LeagueState, cursor: 
         vec![
             ("本轮轮空 · 模拟本轮", "你的球队本轮无比赛，直接模拟".to_string()),
             ("模拟本轮", format!("CPU 完成第 {} 轮全部 {} 场比赛", st.round, lg.club_count / 2)),
+            ("球队管理", team_sub),
             ("数据榜", "射手榜 · 助攻榜".to_string()),
             ("返回主菜单", "进度已自动保存".to_string()),
         ]
     };
     for (i, (label, sub)) in items.iter().enumerate() {
         let sel = i == cursor;
-        let rect = Rect::from_min_size(pos2(rx, menu_top + i as f32 * 46.0), vec2(rw, 42.0));
+        let rect = Rect::from_min_size(pos2(rx, menu_top + i as f32 * 42.0), vec2(rw, 38.0));
         let bg = if sel {
             if i == 0 && !finished {
                 Color32::from_rgba_unmultiplied(26, 146, 68, 240)
@@ -435,7 +444,7 @@ pub fn draw_league_hub(ui: &mut egui::Ui, full: Rect, st: &LeagueState, cursor: 
     }
 
     // 4) 提示 / 上轮结果 toast
-    let tip_y = menu_top + items.len() as f32 * 46.0 + 16.0;
+    let tip_y = menu_top + items.len() as f32 * 42.0 + 12.0;
     let tip = toast.unwrap_or(if finished {
         "联赛已结束 · 查看数据榜，或开启下一赛季"
     } else {
@@ -753,4 +762,402 @@ pub fn draw_league_stats(ui: &mut egui::Ui, full: Rect, st: &LeagueState) {
     }
 
     draw_bottom_pill(ui, full, "× / ○ / Esc 返回联赛中心");
+}
+
+/// 球队管理界面总行数：0=阵型、1=技战术风格、2..13=首发 11 人、13..20=替补 7 人。
+pub const TEAM_ROWS: usize = 2 + STARTER_COUNT + BENCH_COUNT;
+
+/// 行号 → 名单下标（阵型/风格控制行为 None）。
+pub fn team_row_squad_idx(st: &LeagueState, row: usize) -> Option<u8> {
+    if row >= 2 && row < 2 + STARTER_COUNT {
+        Some(st.setup.starters[row - 2])
+    } else if row >= 2 + STARTER_COUNT && row < TEAM_ROWS {
+        Some(st.setup.bench[row - 2 - STARTER_COUNT])
+    } else {
+        None
+    }
+}
+
+/// 由阵型锚点推导中文位置名（用于球队管理首发列表）。
+fn slot_position_label(form: Formation, slot: usize) -> &'static str {
+    let (x, z, role) = form.anchors()[slot];
+    match role {
+        PlayerRole::Gk => "门将",
+        PlayerRole::Def => {
+            if z.abs() < 0.15 {
+                "中后卫"
+            } else if z < 0.0 {
+                if x <= -0.62 { "左后卫" } else { "左翼卫" }
+            } else if x <= -0.62 {
+                "右后卫"
+            } else {
+                "右翼卫"
+            }
+        }
+        PlayerRole::Mid => {
+            if x <= -0.30 && z.abs() <= 0.16 {
+                "后腰"
+            } else if z < -0.15 {
+                "左中场"
+            } else if z > 0.15 {
+                "右中场"
+            } else if x < -0.02 {
+                "中场"
+            } else {
+                "前腰"
+            }
+        }
+        PlayerRole::Wing => {
+            if x >= 0.15 {
+                if z < 0.0 { "左边锋" } else { "右边锋" }
+            } else if z < 0.0 {
+                "左前卫"
+            } else {
+                "右前卫"
+            }
+        }
+        PlayerRole::Fwd => {
+            if z < -0.15 {
+                "左前锋"
+            } else if z > 0.15 {
+                "右前锋"
+            } else {
+                "中锋"
+            }
+        }
+    }
+}
+
+#[inline]
+fn role_color(role: PlayerRole) -> Color32 {
+    match role {
+        PlayerRole::Gk => Color32::from_rgb(255, 196, 88),
+        PlayerRole::Def => Color32::from_rgb(118, 190, 255),
+        PlayerRole::Mid => Color32::from_rgb(128, 226, 170),
+        PlayerRole::Wing => Color32::from_rgb(180, 170, 255),
+        PlayerRole::Fwd => Color32::from_rgb(255, 130, 120),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_team_row(
+    p: &egui::Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    row_h: f32,
+    slot_label: &str,
+    player: &football_core::teams::PlayerTemplate,
+    idx: u8,
+    is_cursor: bool,
+    is_picked: bool,
+) {
+    let rect = Rect::from_min_size(pos2(x, y), vec2(w, row_h - 3.0));
+    let bg = if is_picked {
+        Color32::from_rgba_unmultiplied(22, 108, 70, 245)
+    } else if is_cursor {
+        Color32::from_rgba_unmultiplied(24, 92, 200, 240)
+    } else {
+        Color32::from_rgba_unmultiplied(12, 20, 38, 208)
+    };
+    p.rect_filled(rect, CornerRadius::same(7), bg);
+    let border = if is_picked {
+        Stroke::new(2.4, Color32::from_rgb(120, 255, 170))
+    } else if is_cursor {
+        Stroke::new(2.4, Color32::from_rgb(255, 220, 74))
+    } else {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(160, 190, 235, 52))
+    };
+    p.rect_stroke(rect, CornerRadius::same(7), border, StrokeKind::Inside);
+
+    // 位置名
+    p.text(
+        pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        slot_label,
+        FontId::proportional(12.5),
+        Color32::from_rgb(180, 205, 240),
+    );
+    // 号码
+    p.text(
+        pos2(rect.left() + 82.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        format!("#{}", player.number),
+        FontId::proportional(12.5),
+        Color32::from_rgb(255, 226, 132),
+    );
+    // 姓名
+    p.text(
+        pos2(rect.left() + 96.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        player.name,
+        FontId::proportional(14.5),
+        if is_picked || is_cursor { Color32::WHITE } else { Color32::from_rgb(232, 240, 252) },
+    );
+    // 自然位置标签
+    let rc = role_color(player.role);
+    let role_rect = Rect::from_min_size(pos2(rect.right() - 128.0, rect.center().y - 8.0), vec2(26.0, 16.0));
+    p.rect_filled(role_rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(rc.r() / 3, rc.g() / 3, rc.b() / 3, 220));
+    p.text(role_rect.center(), Align2::CENTER_CENTER, player.role.short_label_zh(), FontId::proportional(11.0), rc);
+    // 综合
+    p.text(
+        pos2(rect.right() - 16.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        format!("★{}", player.overall_rating()),
+        FontId::proportional(14.0),
+        if is_picked { Color32::from_rgb(190, 255, 210) } else { Color32::from_rgb(255, 234, 150) },
+    );
+    if is_picked {
+        p.text(
+            pos2(rect.right() - 140.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            "已选",
+            FontId::proportional(11.5),
+            Color32::from_rgb(150, 255, 190),
+        );
+    }
+    let _ = idx;
+}
+
+/// 球队管理界面：阵型 / 技战术风格切换 + 首发 11 / 替补 7 列表与换人。
+///
+/// `cursor`: 0=阵型，1=风格，2..13=首发槽位 0..11，13..20=替补槽位 0..7；`pick`: 已选中待交换的名单下标。
+pub fn draw_league_team(
+    ui: &mut egui::Ui,
+    full: Rect,
+    st: &LeagueState,
+    cursor: usize,
+    pick: Option<u8>,
+) {
+    let p = ui.painter();
+    let lg = st.def();
+    let def = st.club_def(st.player_club);
+    let setup = &st.setup;
+    p.rect_filled(full, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 10, 22, 238));
+
+    // 顶部标题
+    p.text(
+        pos2(full.left() + 24.0, full.top() + 32.0),
+        Align2::LEFT_CENTER,
+        format!("{} {} · 球队管理  TEAM MANAGEMENT", lg.name_zh, st.season_label()),
+        FontId::proportional(27.0),
+        Color32::from_rgb(255, 220, 74),
+    );
+    p.text(
+        pos2(full.left() + 24.0, full.top() + 58.0),
+        Align2::LEFT_CENTER,
+        format!(
+            "{} {}（{}）· 阵型 / 首发 / 替补 / 技战术风格即时生效并自动保存（实踢与模拟共用）",
+            def.code, def.name_zh, def.name_en
+        ),
+        FontId::proportional(13.0),
+        Color32::from_rgb(190, 210, 238),
+    );
+
+    // 控制区：左阵型 / 右风格
+    let margin = 22.0;
+    let gap = 14.0;
+    let col_w = (full.width() - margin * 2.0 - gap) * 0.5;
+    let ctrl_y = full.top() + 82.0;
+    let ctrl_h = 72.0;
+    let left_ctrl = Rect::from_min_size(pos2(full.left() + margin, ctrl_y), vec2(col_w, ctrl_h));
+    let right_ctrl = Rect::from_min_size(pos2(left_ctrl.right() + gap, ctrl_y), vec2(col_w, ctrl_h));
+    for (i, rect) in [left_ctrl, right_ctrl].into_iter().enumerate() {
+        let sel = cursor == i;
+        p.rect_filled(
+            rect,
+            CornerRadius::same(10),
+            if sel { Color32::from_rgba_unmultiplied(24, 92, 200, 238) } else { Color32::from_rgba_unmultiplied(12, 20, 38, 214) },
+        );
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            if sel { Stroke::new(2.4, Color32::from_rgb(255, 220, 74)) } else { Stroke::new(1.0, Color32::from_rgba_unmultiplied(160, 190, 235, 60)) },
+            StrokeKind::Inside,
+        );
+    }
+    // 阵型卡
+    p.text(pos2(left_ctrl.left() + 18.0, left_ctrl.top() + 17.0), Align2::LEFT_CENTER, "阵型  FORMATION", FontId::proportional(12.0), Color32::from_rgb(170, 194, 228));
+    p.text(
+        pos2(left_ctrl.left() + 18.0, left_ctrl.top() + 42.0),
+        Align2::LEFT_CENTER,
+        setup.formation.label(),
+        FontId::proportional(25.0),
+        Color32::WHITE,
+    );
+    p.text(
+        pos2(left_ctrl.left() + 118.0, left_ctrl.top() + 44.0),
+        Align2::LEFT_CENTER,
+        if setup.formation == def.default_formation {
+            format!("俱乐部默认 {}", def.default_formation.label())
+        } else {
+            format!("默认 {}", def.default_formation.label())
+        },
+        FontId::proportional(12.0),
+        Color32::from_rgb(190, 214, 244),
+    );
+    p.text(
+        pos2(left_ctrl.right() - 18.0, left_ctrl.center().y),
+        Align2::RIGHT_CENTER,
+        "←   →",
+        FontId::proportional(19.0),
+        if cursor == 0 { Color32::from_rgb(255, 232, 140) } else { Color32::from_rgba_unmultiplied(180, 200, 230, 160) },
+    );
+    p.text(
+        pos2(left_ctrl.left() + 18.0, left_ctrl.bottom() - 13.0),
+        Align2::LEFT_CENTER,
+        "换阵型会自动按位置重排首发（门将固定 0 号位），首发集合不变",
+        FontId::proportional(11.0),
+        Color32::from_rgba_unmultiplied(180, 202, 232, 205),
+    );
+
+    // 风格卡
+    p.text(pos2(right_ctrl.left() + 18.0, right_ctrl.top() + 16.0), Align2::LEFT_CENTER, "技战术风格  TACTICS", FontId::proportional(12.0), Color32::from_rgb(170, 194, 228));
+    p.text(
+        pos2(right_ctrl.left() + 18.0, right_ctrl.top() + 40.0),
+        Align2::LEFT_CENTER,
+        setup.style.label_zh(),
+        FontId::proportional(23.0),
+        Color32::WHITE,
+    );
+    let (mentality, sliders) = setup.style.tactics();
+    p.text(
+        pos2(right_ctrl.right() - 74.0, right_ctrl.top() + 17.0),
+        Align2::RIGHT_CENTER,
+        format!("心态 {} · 防线 {:.0} 压迫 {:.0} 宽度 {:.0} 冒险 {:.0}",
+            mentality.label_zh(), sliders.def_line * 100.0, sliders.press_intensity * 100.0,
+            sliders.attack_width * 100.0, sliders.pass_risk * 100.0),
+        FontId::proportional(10.5),
+        Color32::from_rgb(255, 226, 150),
+    );
+    p.text(
+        pos2(right_ctrl.left() + 18.0, right_ctrl.bottom() - 14.0),
+        Align2::LEFT_CENTER,
+        setup.style.desc_zh(),
+        FontId::proportional(11.0),
+        Color32::from_rgba_unmultiplied(180, 202, 232, 205),
+    );
+    p.text(
+        pos2(right_ctrl.right() - 18.0, right_ctrl.center().y),
+        Align2::RIGHT_CENTER,
+        "←   →",
+        FontId::proportional(19.0),
+        if cursor == 1 { Color32::from_rgb(255, 232, 140) } else { Color32::from_rgba_unmultiplied(180, 200, 230, 160) },
+    );
+
+    // 列表区
+    let list_top = ctrl_y + ctrl_h + 14.0;
+    let row_h = 35.0;
+    let header_y = list_top + 10.0;
+    let rows_y = list_top + 26.0;
+
+    // 左：首发 11
+    p.text(pos2(full.left() + margin + 4.0, header_y), Align2::LEFT_CENTER, "首发 11  STARTERS", FontId::proportional(16.0), Color32::from_rgb(255, 224, 120));
+    p.text(pos2(full.left() + margin + col_w - 4.0, header_y), Align2::RIGHT_CENTER, "位置 · 号码 · 姓名 · 自然位置 · ★综合", FontId::proportional(11.0), Color32::from_rgb(168, 190, 222));
+    for slot in 0..STARTER_COUNT {
+        let idx = setup.starters[slot];
+        let player = squad_player(def, idx);
+        let row = 2 + slot;
+        let y = rows_y + slot as f32 * row_h;
+        draw_team_row(
+            p,
+            full.left() + margin,
+            y,
+            col_w,
+            row_h,
+            slot_position_label(setup.formation, slot),
+            player,
+            idx,
+            cursor == row,
+            pick == Some(idx),
+        );
+    }
+
+    // 右：替补 7
+    let rx = full.left() + margin + col_w + gap;
+    p.text(pos2(rx + 4.0, header_y), Align2::LEFT_CENTER, "替补 7  BENCH", FontId::proportional(16.0), Color32::from_rgb(150, 224, 255));
+    p.text(pos2(rx + col_w - 4.0, header_y), Align2::RIGHT_CENTER, "选人后可互换：首发 ↔ 替补 / 同区换位", FontId::proportional(11.0), Color32::from_rgb(168, 190, 222));
+    for slot in 0..BENCH_COUNT {
+        let idx = setup.bench[slot];
+        let player = squad_player(def, idx);
+        let row = 2 + STARTER_COUNT + slot;
+        let y = rows_y + slot as f32 * row_h;
+        draw_team_row(
+            p,
+            rx,
+            y,
+            col_w,
+            row_h,
+            "替补席",
+            player,
+            idx,
+            cursor == row,
+            pick == Some(idx),
+        );
+    }
+
+    // 右下：首发战力摘要卡片
+    let summary_y = rows_y + BENCH_COUNT as f32 * row_h + 12.0;
+    let summary_h = full.bottom() - 56.0 - summary_y;
+    if summary_h > 60.0 {
+        let card = Rect::from_min_size(pos2(rx, summary_y), vec2(col_w, summary_h.min(136.0)));
+        p.rect_filled(card, CornerRadius::same(10), Color32::from_rgba_unmultiplied(10, 18, 34, 222));
+        p.rect_stroke(card, CornerRadius::same(10), Stroke::new(1.0, Color32::from_rgba_unmultiplied(150, 180, 225, 66)), StrokeKind::Inside);
+        let (atk, dfs) = setup.effective_ratings(def);
+        p.text(pos2(card.left() + 16.0, card.top() + 20.0), Align2::LEFT_CENTER, "首发战力（模拟 xG 换算）", FontId::proportional(14.5), Color32::from_rgb(255, 224, 130));
+        p.text(
+            pos2(card.left() + 16.0, card.top() + 52.0),
+            Align2::LEFT_CENTER,
+            format!("进攻 {:.0}", atk),
+            FontId::proportional(22.0),
+            Color32::from_rgb(255, 170, 120),
+        );
+        p.text(
+            pos2(card.left() + 148.0, card.top() + 52.0),
+            Align2::LEFT_CENTER,
+            format!("防守 {:.0}", dfs),
+            FontId::proportional(22.0),
+            Color32::from_rgb(130, 206, 255),
+        );
+        p.text(
+            pos2(card.left() + 284.0, card.top() + 50.0),
+            Align2::LEFT_CENTER,
+            format!("现实种子 攻 {} / 防 {}", def.attack, def.defense),
+            FontId::proportional(12.0),
+            Color32::from_rgb(182, 204, 236),
+        );
+        // 名单信息行
+        let starters_avg: f32 = setup.starters.iter().map(|&i| squad_player(def, i).overall_rating() as f32).sum::<f32>() / 11.0;
+        let bench_avg: f32 = setup.bench.iter().map(|&i| squad_player(def, i).overall_rating() as f32).sum::<f32>() / 7.0;
+        p.text(
+            pos2(card.left() + 16.0, card.top() + 84.0),
+            Align2::LEFT_CENTER,
+            format!("首发平均 ★{starters_avg:.1} · 替补平均 ★{bench_avg:.1} · 18 人名单 {} 人可用", SQUAD_SIZE),
+            FontId::proportional(12.5),
+            Color32::from_rgb(196, 216, 246),
+        );
+        let style_note = match setup.style {
+            TeamStyle::Balanced => "均衡：无模拟修正",
+            TeamStyle::Possession => "传控：模拟进攻 ×1.03 / 防守 ×0.99",
+            TeamStyle::HighPress => "高压逼抢：模拟进攻 ×1.055 / 防守 ×0.955",
+            TeamStyle::Counter => "防守反击：模拟进攻 ×0.975 / 防守 ×1.07",
+        };
+        p.text(
+            pos2(card.left() + 16.0, card.top() + 108.0),
+            Align2::LEFT_CENTER,
+            style_note,
+            FontId::proportional(12.0),
+            Color32::from_rgb(255, 226, 150),
+        );
+    }
+
+    // 底部提示
+    let pill = if let Some(pick_idx) = pick {
+        let name = squad_player(def, pick_idx).name;
+        format!("已选中 {name}（#{num}） · 移动到目标球员按 × / Enter 交换 · ○ / Esc 取消选择",
+            num = squad_player(def, pick_idx).number)
+    } else {
+        "↑↓ 选择行 · ←→ 切换阵型/风格 · × / Enter 选中/交换球员 · ○ / Esc 返回联赛中心".to_string()
+    };
+    draw_bottom_pill(ui, full, &pill);
 }

@@ -11,7 +11,8 @@ use crate::league_data::{
     ClubSeed, FixtureDef, LeagueDef, CLUB_SEEDS, CLUB_TEAMS, CLUB_TEAM_BASE, LEAGUES,
 };
 use crate::math::Rng;
-use crate::teams::{team_def, PlayerRole, TeamDef};
+use crate::team_manage::{squad_player, TeamSetup, SQUAD_SIZE};
+use crate::teams::{team_def, PlayerRole, PlayerTemplate, TeamDef};
 
 /// 联赛内一家俱乐部在全局球队编号中的编号（可直接写入 `MatchConfig::home_team/away_team`）。
 #[inline]
@@ -101,14 +102,16 @@ impl FixtureState {
 }
 
 /// 联赛存档魔数与版本（文本格式，零外部依赖）。
-/// `KBSL3` 在 `KBSL2` 基础上把 `season_no` 写入头部（支持多赛季续玩并自动重建下一季赛程）；
-/// 解码器同时兼容读取旧版 `KBSL2`（含射手榜、无赛季号）与 `KBSL1`（无射手榜）。
-pub const LEAGUE_SAVE_MAGIC: &str = "KBSL3";
+/// `KBSL4` 在 `KBSL3` 基础上追加球队管理段（阵型 / 技战术风格 / 首发 11 / 替补 7）；
+/// 解码器同时兼容读取旧版 `KBSL3`（多赛季无球队管理）、`KBSL2`（含射手榜、无赛季号）与 `KBSL1`（无射手榜）。
+pub const LEAGUE_SAVE_MAGIC: &str = "KBSL4";
+/// 旧版（含赛季号与射手榜，无球队管理）存档魔数。
+pub const LEAGUE_SAVE_MAGIC_V3: &str = "KBSL3";
 /// 旧版（积分榜+比分+射手榜，无赛季号）存档魔数。
 pub const LEAGUE_SAVE_MAGIC_V2: &str = "KBSL2";
 /// 旧版（仅积分榜+比分，无射手榜）存档魔数。
 pub const LEAGUE_SAVE_MAGIC_V1: &str = "KBSL1";
-/// `ScorerRow::slot` 哨兵：现实榜单种子球员不在本游戏 11 人首发中。
+/// `ScorerRow::slot` 哨兵：现实榜单种子球员不在游戏 18 人名单中。
 pub const SCORER_SLOT_EXTERNAL: u8 = 255;
 
 /// 射手榜 / 助攻榜一行（同一个球员一行，同时累计进球与助攻）。
@@ -117,7 +120,8 @@ pub struct ScorerRow {
     pub name: String,
     /// 俱乐部下标（联赛内 0..club_count）。
     pub club: u8,
-    /// 俱乐部首发下标（0..11）；`SCORER_SLOT_EXTERNAL`（255）表示现实榜单种子但不在本游戏首发 11 人中。
+    /// 俱乐部 18 人名单下标（0..18：0..11 默认首发、11..18 替补席；随球队管理换人变化）；
+    /// `SCORER_SLOT_EXTERNAL`（255）表示现实榜单种子但不在本游戏 18 人名单中。
     pub slot: u8,
     pub goals: u16,
     pub assists: u16,
@@ -150,6 +154,8 @@ pub struct LeagueState {
     pub scorers: Vec<ScorerRow>,
     /// 赛季序号：1 = 现实 2026-27 赛季（真实积分榜种子 + 真实剩余赛程），>=2 = 游戏内生成的后续赛季（双循环赛程、积分清零）。
     pub season_no: u16,
+    /// 玩家球队管理：阵型 / 首发 11 人 / 替补 7 人 / 技战术风格（实踢与 CPU 模拟共用）。
+    pub setup: TeamSetup,
 }
 
 impl LeagueState {
@@ -172,6 +178,10 @@ impl LeagueState {
                 assists: s.assists,
             })
             .collect();
+        let setup = TeamSetup::default_for(
+            &CLUB_TEAMS[def.club_offset + player_club],
+            club_seed(league, player_club).style,
+        );
         Self {
             league,
             player_club,
@@ -181,6 +191,7 @@ impl LeagueState {
             champion: None,
             scorers,
             season_no: 1,
+            setup,
         }
     }
 
@@ -233,6 +244,7 @@ impl LeagueState {
             champion: None,
             scorers: Vec::new(),
             season_no,
+            setup: self.setup.clone(),
         })
     }
 
@@ -381,17 +393,32 @@ impl LeagueState {
         weights.len().saturating_sub(1)
     }
 
-    /// 为一次进球模拟分配助攻（72% 概率有助攻），返回 `(助攻者首发下标, 姓名)`。
-    fn pick_simulated_assist(club_def: &'static TeamDef, scorer_slot: usize, rng: &mut Rng) -> Option<(usize, &'static str)> {
+    /// 有效比赛池：`(名单下标, 球员模板)`。
+    /// - 玩家俱乐部：按球队管理当前首发 11 人（阵容下标 0..18 中的首发子集）；
+    /// - CPU 俱乐部：`TeamDef::players` 默认 11 人（下标 0..11）。
+    fn effective_pool(&self, club: usize) -> Vec<(u8, &'static PlayerTemplate)> {
+        let def = self.club_def(club);
+        if club == self.player_club {
+            self.setup
+                .starters
+                .iter()
+                .map(|&idx| (idx, squad_player(def, idx)))
+                .collect()
+        } else {
+            def.players.iter().enumerate().map(|(i, p)| (i as u8, p)).collect()
+        }
+    }
+
+    /// 为一次进球模拟分配助攻（72% 概率有助攻），返回 `(助攻者名单下标, 姓名)`。
+    fn pick_pool_assist(pool: &[(u8, &'static PlayerTemplate)], scorer_pos: usize, rng: &mut Rng) -> Option<(u8, &'static str)> {
         if rng.f32() >= 0.72 {
             return None;
         }
-        let weights: Vec<f32> = club_def
-            .players
+        let weights: Vec<f32> = pool
             .iter()
             .enumerate()
-            .map(|(i, p)| {
-                if i == scorer_slot {
+            .map(|(i, (_, p))| {
+                if i == scorer_pos {
                     0.0
                 } else {
                     let base = match p.role {
@@ -406,14 +433,14 @@ impl LeagueState {
             })
             .collect();
         let a = Self::weighted_pick(rng, &weights);
-        Some((a, club_def.players[a].name))
+        let (idx, p) = pool[a];
+        Some((idx, p.name))
     }
 
-    fn pick_simulated_scorer(club_def: &'static TeamDef, rng: &mut Rng) -> usize {
-        let weights: Vec<f32> = club_def
-            .players
+    fn pick_pool_scorer_pos(pool: &[(u8, &'static PlayerTemplate)], rng: &mut Rng) -> usize {
+        let weights: Vec<f32> = pool
             .iter()
-            .map(|p| {
+            .map(|(_, p)| {
                 let base = match p.role {
                     PlayerRole::Gk => 0.02,
                     PlayerRole::Def => 0.7,
@@ -427,21 +454,36 @@ impl LeagueState {
         Self::weighted_pick(rng, &weights)
     }
 
-    /// CPU 模拟的一粒进球：按位置/射术权重挑选进球者，并按概率分配助攻。
+    /// CPU 模拟的一粒进球：按位置/射术权重从有效首发中挑选进球者，并按概率分配助攻。
     fn credit_simulated_goal(&mut self, club: usize, rng: &mut Rng) {
-        let def = self.club_def(club);
-        let scorer = Self::pick_simulated_scorer(def, rng);
-        let scorer_name = def.players[scorer].name;
-        let assist = Self::pick_simulated_assist(def, scorer, rng);
-        self.add_credit(club, scorer as u8, scorer_name, 1, 0);
-        if let Some((a, name)) = assist {
-            self.add_credit(club, a as u8, name, 0, 1);
+        let pool = self.effective_pool(club);
+        let pos = Self::pick_pool_scorer_pos(&pool, rng);
+        let (squad_idx, p) = pool[pos];
+        let assist = Self::pick_pool_assist(&pool, pos, rng);
+        self.add_credit(club, squad_idx, p.name, 1, 0);
+        if let Some((a_idx, aname)) = assist {
+            self.add_credit(club, a_idx, aname, 0, 1);
         }
     }
 
     fn simulate_and_apply_fixture(&mut self, idx: usize, rng: &mut Rng) {
         let (home, away) = (self.fixtures[idx].home as usize, self.fixtures[idx].away as usize);
-        let (hg, ag) = simulate_fixture(self.club_def(home), self.club_def(away), rng);
+        // 玩家球队按当前首发/阵型/技战术风格换算攻防评分；其余俱乐部沿用现实种子评分
+        let (h_atk, h_def) = if home == self.player_club {
+            self.setup.effective_ratings(self.club_def(home))
+        } else {
+            let d = self.club_def(home);
+            (d.attack as f32, d.defense as f32)
+        };
+        let (a_atk, a_def) = if away == self.player_club {
+            self.setup.effective_ratings(self.club_def(away))
+        } else {
+            let d = self.club_def(away);
+            (d.attack as f32, d.defense as f32)
+        };
+        let (xg_h, xg_a) = expected_goals_rated(h_atk, h_def, a_atk, a_def);
+        let hg = poisson(rng, xg_h);
+        let ag = poisson(rng, xg_a);
         self.apply_fixture(idx, hg, ag);
         for _ in 0..hg {
             self.credit_simulated_goal(home, rng);
@@ -451,28 +493,29 @@ impl LeagueState {
         }
     }
 
-    /// 把进球事件记到真实进球者名下：优先按姓名（其次号码）匹配本队首发；
+    /// 把进球事件记到真实进球者名下：优先按姓名（其次号码）匹配有效首发；
     /// 匹配不到或事件缺失时按权重模拟归属；并为该进球按概率分配游戏内助攻。
+    /// `slot` 记录为 18 人名单下标（玩家球队被换上首发的替补也会归到其名单下标）。
     fn credit_real_goal(&mut self, club: usize, scorer_name: Option<&str>, scorer_num: Option<u8>, rng: &mut Rng) {
-        let def = self.club_def(club);
-        let mut slot: Option<usize> = None;
+        let pool = self.effective_pool(club);
+        let mut pos: Option<usize> = None;
         if let Some(name) = scorer_name {
-            slot = def.players.iter().position(|p| p.name == name);
+            pos = pool.iter().position(|(_, p)| p.name == name);
         }
-        if slot.is_none() {
+        if pos.is_none() {
             if let Some(num) = scorer_num {
-                slot = def.players.iter().position(|p| p.number == num);
+                pos = pool.iter().position(|(_, p)| p.number == num);
             }
         }
-        let s = match slot {
+        let pos = match pos {
             Some(i) => i,
-            None => Self::pick_simulated_scorer(def, rng),
+            None => Self::pick_pool_scorer_pos(&pool, rng),
         };
-        let name = def.players[s].name;
-        let assist = Self::pick_simulated_assist(def, s, rng);
-        self.add_credit(club, s as u8, name, 1, 0);
-        if let Some((a, aname)) = assist {
-            self.add_credit(club, a as u8, aname, 0, 1);
+        let (squad_idx, p) = pool[pos];
+        let assist = Self::pick_pool_assist(&pool, pos, rng);
+        self.add_credit(club, squad_idx, p.name, 1, 0);
+        if let Some((a_idx, aname)) = assist {
+            self.add_credit(club, a_idx, aname, 0, 1);
         }
     }
 
@@ -604,9 +647,10 @@ impl LeagueState {
         (self.top_scorers(1).into_iter().next(), self.top_assists(1).into_iter().next())
     }
 
-    /// 序列化为紧凑文本存档（`KBSL2`）。
+    /// 序列化为紧凑文本存档（`KBSL4`）。
     ///
-    /// 保存可变状态：联赛/玩家俱乐部/轮次/冠军、积分榜、已完赛比赛的比分、射手榜/助攻榜；
+    /// 保存可变状态：联赛/玩家俱乐部/轮次/冠军/赛季号、积分榜、已完赛比赛的比分、射手榜/助攻榜、
+    /// 玩家球队管理（阵型 / 技战术风格 / 首发 11 / 替补 7）；
     /// 俱乐部、赛程与种子积分榜属于静态数据，读档时从 `league_data.rs` 重新取。
     /// 以 `#` 开头的注释行会被解码器忽略（客户端可写入保存时间等元信息）。
     pub fn encode_save(&self) -> String {
@@ -637,10 +681,11 @@ impl LeagueState {
             // 姓名放在最后，按 4 个空格分隔字段 + 行尾剩余文本还原（姓名可含空格）
             out.push_str(&format!("{} {} {} {} {}\n", r.club, r.slot, r.goals, r.assists, r.name));
         }
+        out.push_str(&format!("{}\n", self.setup.encode_line()));
         out
     }
 
-    /// 从 `KBSL1` 文本存档还原联赛状态，并校验范围、轮次与比分一致性。
+    /// 从 `KBSL4` 文本存档还原联赛状态（兼容 `KBSL1`–`KBSL3`），并校验范围、轮次、比分与球队设置一致性。
     ///
     /// 任何损坏/篡改/版本不匹配都返回 `Err`，不会产生半初始化的状态。
     pub fn decode_save(text: &str) -> Result<Self, String> {
@@ -651,9 +696,10 @@ impl LeagueState {
         let magic = lines.next().ok_or_else(|| "存档为空".to_string())?;
         let legacy_v1 = magic == LEAGUE_SAVE_MAGIC_V1;
         let legacy_v2 = magic == LEAGUE_SAVE_MAGIC_V2;
-        if magic != LEAGUE_SAVE_MAGIC && !legacy_v1 && !legacy_v2 {
+        let legacy_v3 = magic == LEAGUE_SAVE_MAGIC_V3;
+        if magic != LEAGUE_SAVE_MAGIC && !legacy_v1 && !legacy_v2 && !legacy_v3 {
             return Err(format!(
-                "存档版本不匹配（期望 {LEAGUE_SAVE_MAGIC} / {LEAGUE_SAVE_MAGIC_V2} / {LEAGUE_SAVE_MAGIC_V1}，收到 {magic}）"
+                "存档版本不匹配（期望 {LEAGUE_SAVE_MAGIC} / {LEAGUE_SAVE_MAGIC_V3} / {LEAGUE_SAVE_MAGIC_V2} / {LEAGUE_SAVE_MAGIC_V1}，收到 {magic}）"
             ));
         }
         let header: Vec<&str> = lines.next().ok_or_else(|| "存档缺少头部".to_string())?.split_whitespace().collect();
@@ -835,8 +881,8 @@ impl LeagueState {
                 let slot = parse_u(sl, "射手榜首发下标")? as u8;
                 // 重新以 u32 校验范围，避免溢出
                 let slot_raw = parse_u(sl, "射手榜首发下标")?;
-                if slot_raw >= 11 && slot != SCORER_SLOT_EXTERNAL {
-                    return Err(format!("存档射手榜首发下标越界: {slot_raw}"));
+                if slot_raw >= SQUAD_SIZE as u32 && slot != SCORER_SLOT_EXTERNAL {
+                    return Err(format!("存档射手榜名单下标越界: {slot_raw}"));
                 }
                 let goals = parse_u(g, "射手榜进球")?;
                 let assists = parse_u(a, "射手榜助攻")?;
@@ -860,6 +906,20 @@ impl LeagueState {
             scorers
         };
 
+        let default_setup = || {
+            TeamSetup::default_for(
+                &CLUB_TEAMS[def.club_offset + player_club],
+                club_seed(league, player_club).style,
+            )
+        };
+        let setup = if magic == LEAGUE_SAVE_MAGIC {
+            let line = lines.next().ok_or_else(|| "存档缺少球队管理设置".to_string())?;
+            TeamSetup::decode_line(line)?
+        } else {
+            // KBSL1–KBSL3 无球队管理段：使用俱乐部默认阵型/首发/替补/现实流派
+            default_setup()
+        };
+
         Ok(Self {
             league,
             player_club,
@@ -869,6 +929,7 @@ impl LeagueState {
             champion,
             scorers,
             season_no,
+            setup,
         })
     }
 
@@ -955,15 +1016,21 @@ fn fixture_from_def(f: &FixtureDef) -> FixtureState {
     }
 }
 
+/// 单场 CPU 模拟的预期进球 `(主队, 客队)`：给定双方 `(进攻, 防守)` 评分 + 主场优势。
+pub fn expected_goals_rated(home_attack: f32, home_defense: f32, away_attack: f32, away_defense: f32) -> (f32, f32) {
+    let xh = (1.28 * (home_attack / away_defense.max(1.0)).powf(1.55) + 0.24).clamp(0.25, 3.8);
+    let xa = (1.15 * (away_attack / home_defense.max(1.0)).powf(1.55)).clamp(0.20, 3.4);
+    (xh, xa)
+}
+
 /// 单场 CPU 模拟的预期进球 `(主队, 客队)`：基于现实积分榜推导的攻防评分 + 主场优势。
 pub fn expected_goals(home: &TeamDef, away: &TeamDef) -> (f32, f32) {
-    let ha = home.attack as f32;
-    let hd = home.defense as f32;
-    let aa = away.attack as f32;
-    let ad = away.defense as f32;
-    let xh = (1.28 * (ha / ad).powf(1.55) + 0.24).clamp(0.25, 3.8);
-    let xa = (1.15 * (aa / hd).powf(1.55)).clamp(0.20, 3.4);
-    (xh, xa)
+    expected_goals_rated(
+        home.attack as f32,
+        home.defense as f32,
+        away.attack as f32,
+        away.defense as f32,
+    )
 }
 
 fn poisson(rng: &mut Rng, lambda: f32) -> u8 {
@@ -1318,7 +1385,7 @@ mod tests {
 
         assert!(decode("").is_err(), "空存档应拒绝");
         assert!(decode("KBSL0\n0 0 1 -1 1\n").is_err(), "版本不匹配应拒绝");
-        assert!(decode(&good.replace("KBSL3", "KBSL9")).is_err());
+        assert!(decode(&good.replace("KBSL4", "KBSL9")).is_err());
         assert!(decode(&good[..good.len() / 2]).is_err(), "截断存档应拒绝");
 
         // 联赛/俱乐部/轮次越界
@@ -1669,7 +1736,7 @@ mod tests {
         st.record_player_result(2, 0, 5);
         let good = st.encode_save();
         let lines: Vec<&str> = good.lines().collect();
-        let idx = lines.len() - 1 - st.scorers.len(); // scorer count line
+        let idx = lines.len() - 2 - st.scorers.len(); // scorer count line（末行为球队管理段）
         let decode = |v: &[String]| LeagueState::decode_save(&v.join("\n"));
         // 基础正向确认
         assert!(decode(&lines.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_ok());
@@ -1681,7 +1748,12 @@ mod tests {
         bad[idx + 1] = format!("99 {} {} {} {}", parts[1], parts[2], parts[3], parts[4]);
         assert!(decode(&bad).is_err());
 
-        // 首发下标越界（不是 255 也 >= 11）
+        // 替补席名单下标 11..18 合法（换人后替补进球会记到 11..17）
+        let mut ok_bench: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        ok_bench[idx + 1] = format!("{} 17 {} {} {}", parts[0], parts[2], parts[3], parts[4]);
+        assert!(decode(&ok_bench).is_ok(), "名单下标 17 应为合法替补槽位");
+
+        // 首发/替补下标越界（不是 255 且 >= 18）
         let mut bad: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
         bad[idx + 1] = format!("{} 25 {} {} {}", parts[0], parts[2], parts[3], parts[4]);
         assert!(decode(&bad).is_err());
@@ -1701,6 +1773,192 @@ mod tests {
         let mut bad: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
         bad[idx] = (st.scorers.len() + 1).to_string();
         assert!(decode(&bad).is_err(), "行数不符应拒绝");
+    }
+
+    #[test]
+    fn team_management_changes_lineup_scorers_and_roundtrips() {
+        use crate::team_manage::TeamStyle;
+        use crate::teams::Formation;
+        let mut st = LeagueState::new(0, 4);
+        assert!(st.setup.is_valid());
+        let club = st.player_club;
+        let t = st.club_def(club);
+        // 找到首发中射术最高的前锋与替补席上的前锋
+        let star_slot = (0..11)
+            .max_by_key(|&i| {
+                let p = squad_player(t, st.setup.starters[i]);
+                (p.role == PlayerRole::Fwd, p.shoot_acc, p.shoot_power)
+            })
+            .unwrap();
+        let star_idx = st.setup.starters[star_slot];
+        let bench_fwd = (11..SQUAD_SIZE as u8)
+            .find(|&i| squad_player(t, i).role == PlayerRole::Fwd)
+            .expect("18 人名单替补席应有前锋");
+        assert!(st.setup.swap_indices(star_idx, bench_fwd));
+        assert_eq!(st.setup.starters[star_slot], bench_fwd);
+        assert!(st.setup.bench.contains(&star_idx));
+        assert!(st.setup.is_valid());
+
+        // 阵型与风格切换
+        st.setup.set_formation(t, Formation::F532);
+        st.setup.style = TeamStyle::HighPress;
+        assert!(st.setup.is_valid());
+        assert!(st.setup.starters.contains(&bench_fwd), "换上的替补应仍在首发集合");
+        assert!(!st.setup.starters.contains(&star_idx));
+        let (atk, def) = st.setup.effective_ratings(t);
+        assert!(atk.is_finite() && def.is_finite() && atk >= 50.0 && def >= 50.0);
+
+        // 玩家实踢：换上首发的替补进球记到其名单下标（11..17）；被撤下者不再得分
+        let bench_name = squad_player(t, bench_fwd).name;
+        let goals_before: u16 = st.scorers.iter().filter(|r| r.club == club as u8 && r.slot == bench_fwd).map(|r| r.goals).sum();
+        let star_before: u16 = st.scorers.iter().filter(|r| r.club == club as u8 && r.slot == star_idx).map(|r| r.goals).sum();
+        let events = [RealGoalEvent { team: 0, scorer_name: bench_name, scorer_num: squad_player(t, bench_fwd).number, own_goal: false }];
+        assert!(st.record_player_result_with_events(1, 0, &events, 20261224));
+        let goals_after: u16 = st.scorers.iter().filter(|r| r.club == club as u8 && r.slot == bench_fwd).map(|r| r.goals).sum();
+        assert_eq!(goals_after, goals_before + 1, "换上首发的替补进球应记入 18 人名单下标 {bench_fwd}");
+        let row = st.scorers.iter().find(|r| r.club == club as u8 && r.slot == bench_fwd).unwrap();
+        assert_eq!(row.name, bench_name);
+        let star_after: u16 = st.scorers.iter().filter(|r| r.club == club as u8 && r.slot == star_idx).map(|r| r.goals).sum();
+        assert_eq!(star_after, star_before, "被换到替补席的球员不应再进球");
+
+        // 后续 CPU 模拟同样只从当前首发记分：被撤下者进球数不再增加
+        for seed in [11u32, 12, 13] {
+            st.simulate_round(seed);
+        }
+        let star_after_sim: u16 = st.scorers.iter().filter(|r| r.club == club as u8 && r.slot == star_idx).map(|r| r.goals).sum();
+        assert_eq!(star_after_sim, star_before, "CPU 模拟不应再给替补席上的原主力记进球");
+        // 当前首发中的任意动态进球者必须是首发名单成员
+        let starters: std::collections::HashSet<u8> = st.setup.starters.iter().copied().collect();
+        for r in st.scorers.iter().filter(|r| r.club == club as u8 && r.slot != SCORER_SLOT_EXTERNAL) {
+            if r.slot >= 11 {
+                assert!(starters.contains(&r.slot), "非首发名单下标不应出现新增进球行: slot={}", r.slot);
+            }
+        }
+
+        // 存档往返保留全部球队管理设置
+        let text = st.encode_save();
+        assert!(text.starts_with("KBSL4\n"));
+        let back = LeagueState::decode_save(&text).expect("KBSL4 应可解码");
+        assert_eq!(back, st);
+        assert_eq!(back.setup.formation, Formation::F532);
+        assert_eq!(back.setup.style, TeamStyle::HighPress);
+        assert_eq!(back.setup.starters[star_slot], bench_fwd);
+    }
+
+    #[test]
+    fn legacy_kbsl3_save_loads_with_default_team_setup() {
+        use crate::team_manage::TeamStyle;
+        use crate::teams::Formation;
+        let mut st = LeagueState::new(2, 5);
+        st.record_player_result(2, 1, 42);
+        let t = st.club_def(st.player_club);
+        st.setup.set_formation(t, Formation::F352);
+        st.setup.style = TeamStyle::Counter;
+        assert!(st.setup.swap_indices(9, 15));
+        let v4 = st.encode_save();
+        let mut lines: Vec<String> = v4.lines().map(|s| s.to_string()).collect();
+        let last = lines.pop().expect("KBSL4 末行应为球队管理段");
+        assert_eq!(last, st.setup.encode_line());
+        lines[0] = LEAGUE_SAVE_MAGIC_V3.to_string();
+        let v3 = lines.join("\n") + "\n";
+        let back = LeagueState::decode_save(&v3).expect("旧版 KBSL3 存档应兼容读取");
+        assert_eq!(back.round, st.round);
+        assert_eq!(back.table, st.table);
+        assert_eq!(back.fixtures, st.fixtures);
+        assert_eq!(back.champion, st.champion);
+        assert_eq!(back.scorers, st.scorers);
+        assert_eq!(back.season_no, st.season_no);
+        assert_eq!(
+            back.setup,
+            TeamSetup::default_for(t, club_seed(st.league, st.player_club).style),
+            "旧档应回落到俱乐部默认阵型/首发/替补/流派"
+        );
+        assert_ne!(back.setup, st.setup);
+        // 旧档读入后可继续修改设置并存成 KBSL4
+        let mut upgraded = back;
+        upgraded.setup.set_formation(t, Formation::F442);
+        let round = LeagueState::decode_save(&upgraded.encode_save()).unwrap();
+        assert_eq!(round.setup.formation, Formation::F442);
+    }
+
+    #[test]
+    fn save_rejects_bad_or_missing_team_setup_section() {
+        let mut st = LeagueState::new(0, 0);
+        st.record_player_result(1, 0, 5);
+        let good = st.encode_save();
+        let lines: Vec<String> = good.lines().map(|s| s.to_string()).collect();
+        let last = lines.len() - 1;
+        let toks: Vec<&str> = lines[last].split_whitespace().collect();
+        assert_eq!(toks.len(), 2 + SQUAD_SIZE);
+        let decode = |v: &[String]| LeagueState::decode_save(&v.join("\n"));
+        assert!(decode(&lines).is_ok());
+
+        // 缺少球队管理段（截断）
+        assert!(decode(&lines[..last]).is_err(), "缺少球队设置行应拒绝");
+        // 段内字段缺失/过多
+        let mut bad = lines.clone();
+        bad[last] = toks[..toks.len() - 1].join(" ");
+        assert!(decode(&bad).is_err());
+        let mut bad = lines.clone();
+        bad[last] = format!("{} 0", bad[last]);
+        assert!(decode(&bad).is_err());
+        // 阵型 / 风格越界
+        let mut bad = lines.clone();
+        let mut t = toks.clone();
+        t[0] = "6";
+        bad[last] = t.join(" ");
+        assert!(decode(&bad).is_err());
+        let mut bad = lines.clone();
+        let mut t = toks.clone();
+        t[1] = "4";
+        bad[last] = t.join(" ");
+        assert!(decode(&bad).is_err());
+        // 名单下标越界 / 重复
+        let mut bad = lines.clone();
+        let mut t = toks.clone();
+        t[2] = "18";
+        bad[last] = t.join(" ");
+        assert!(decode(&bad).is_err());
+        let mut bad = lines.clone();
+        let mut t = toks.clone();
+        let dup_tok = t[3];
+        t[5] = dup_tok;
+        bad[last] = t.join(" ");
+        assert!(decode(&bad).is_err(), "重复名单下标应拒绝");
+    }
+
+    #[test]
+    fn next_season_keeps_custom_team_setup_and_ratings_match_defaults() {
+        use crate::team_manage::TeamStyle;
+        use crate::teams::Formation;
+        // expected_goals_rated 与 expected_goals 对默认球队一致
+        for (h, a) in [(0usize, 1usize), (20, 36), (40, 55), (60, 70), (80, 90)] {
+            let (hd, ad) = (&CLUB_TEAMS[h], &CLUB_TEAMS[a]);
+            assert_eq!(expected_goals(hd, ad), expected_goals_rated(hd.attack as f32, hd.defense as f32, ad.attack as f32, ad.defense as f32));
+        }
+        // 默认设置 + 均衡风格的换算等于原始评分
+        let t = &CLUB_TEAMS[47];
+        let mut setup = TeamSetup::default_for(t, 1);
+        setup.style = TeamStyle::Balanced;
+        let (atk, def) = setup.effective_ratings(t);
+        assert!((atk - t.attack as f32).abs() < 0.01 && (def - t.defense as f32).abs() < 0.01);
+
+        // 自定义设置跨赛季保留
+        let mut st = LeagueState::new(1, 3);
+        let t = st.club_def(st.player_club);
+        st.setup.set_formation(t, Formation::F4231);
+        st.setup.style = TeamStyle::Possession;
+        assert!(st.setup.swap_indices(10, 14));
+        let custom = st.setup.clone();
+        let mut seed = 9001u32;
+        while !st.is_finished() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            st.simulate_round(seed);
+        }
+        let next = st.next_season().expect("赛季结束应可开启下一季");
+        assert_eq!(next.setup, custom, "新赛季应保留球队管理设置");
+        let back = LeagueState::decode_save(&next.encode_save()).expect("新赛季 KBSL4 应可解码");
+        assert_eq!(back.setup, custom);
     }
 
 }

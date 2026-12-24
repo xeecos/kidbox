@@ -34,6 +34,8 @@ pub enum ScreenState {
     LeagueHub,
     /// 联赛模式：射手榜 / 助攻榜 / 赛季奖项。
     LeagueStats,
+    /// 联赛模式：球队管理（阵型 / 首发 / 替补 / 技战术风格）。
+    LeagueTeam,
     InMatch,
     PauseOverlay,
     MatchStatsOverlay,

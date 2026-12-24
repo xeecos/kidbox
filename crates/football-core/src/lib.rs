@@ -13,4 +13,5 @@ pub mod reward;
 pub mod rng;
 pub mod scenario;
 pub mod sim;
+pub mod team_manage;
 pub mod teams;

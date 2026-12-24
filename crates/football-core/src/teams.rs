@@ -101,6 +101,103 @@ pub struct PlayerTemplate {
     pub hair: [f32; 3],
 }
 
+impl PlayerTemplate {
+    /// 国家队 / 未配置替补席的占位条目（仅保证 `[PlayerTemplate; 7]` 固定布局）。
+    pub const PLACEHOLDER: Self = Self {
+        name: "SUB",
+        number: 0,
+        role: PlayerRole::Mid,
+        speed: 40,
+        accel: 40,
+        shoot_power: 40,
+        shoot_acc: 40,
+        pass: 40,
+        dribble: 40,
+        defense: 40,
+        header: 40,
+        gk: 40,
+        stamina: 40,
+        skin: [0.8, 0.6, 0.44],
+        hair: [0.09, 0.08, 0.08],
+    };
+
+    /// 占位替补（用于区分国家队未配置的替补席）。
+    #[inline]
+    pub fn is_placeholder(&self) -> bool {
+        self.number == 0 && self.name == "SUB"
+    }
+
+    /// 由属性估算的综合能力（0..100，用于界面星级与名单强度提示）。
+    pub fn overall_rating(&self) -> u8 {
+        let a = |v: u8| v as f32;
+        let score = match self.role {
+            PlayerRole::Gk => 0.72 * a(self.gk) + 0.10 * a(self.pass) + 0.09 * a(self.speed) + 0.09 * a(self.header),
+            PlayerRole::Def => {
+                0.32 * a(self.defense)
+                    + 0.22 * a(self.header)
+                    + 0.16 * a(self.speed)
+                    + 0.12 * a(self.pass)
+                    + 0.06 * a(self.dribble)
+                    + 0.04 * a(self.shoot_acc)
+                    + 0.03 * a(self.shoot_power)
+                    + 0.05 * a(self.stamina)
+            }
+            PlayerRole::Mid => {
+                0.26 * a(self.pass)
+                    + 0.20 * a(self.dribble)
+                    + 0.14 * a(self.defense)
+                    + 0.12 * a(self.speed)
+                    + 0.10 * a(self.shoot_acc)
+                    + 0.06 * a(self.shoot_power)
+                    + 0.06 * a(self.header)
+                    + 0.06 * a(self.stamina)
+            }
+            PlayerRole::Wing => {
+                0.22 * a(self.speed)
+                    + 0.22 * a(self.dribble)
+                    + 0.16 * a(self.pass)
+                    + 0.14 * a(self.shoot_acc)
+                    + 0.10 * a(self.shoot_power)
+                    + 0.10 * a(self.accel)
+                    + 0.03 * a(self.defense)
+                    + 0.03 * a(self.header)
+            }
+            PlayerRole::Fwd => {
+                0.30 * a(self.shoot_acc)
+                    + 0.18 * a(self.shoot_power)
+                    + 0.16 * a(self.speed)
+                    + 0.12 * a(self.dribble)
+                    + 0.12 * a(self.header)
+                    + 0.06 * a(self.pass)
+                    + 0.06 * a(self.accel)
+            }
+        };
+        score.round().clamp(1.0, 99.0) as u8
+    }
+}
+
+impl PlayerRole {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            PlayerRole::Gk => "门将",
+            PlayerRole::Def => "后卫",
+            PlayerRole::Mid => "中场",
+            PlayerRole::Wing => "边翼",
+            PlayerRole::Fwd => "前锋",
+        }
+    }
+
+    pub fn short_label_zh(self) -> &'static str {
+        match self {
+            PlayerRole::Gk => "门",
+            PlayerRole::Def => "后",
+            PlayerRole::Mid => "中",
+            PlayerRole::Wing => "翼",
+            PlayerRole::Fwd => "锋",
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct TeamDef {
@@ -117,6 +214,8 @@ pub struct TeamDef {
     pub gk_kit: Kit,
     pub flag_colors: [[u8; 3]; 3],
     pub players: [PlayerTemplate; 11],
+    /// 7 人替补席（与 `players` 合并为 18 人比赛名单；国家队为占位条目）。
+    pub bench: [PlayerTemplate; 7],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +258,41 @@ impl Formation {
             Formation::F451 => Formation::F4231,
             Formation::F4231 => Formation::F532,
             Formation::F532 => Formation::F442,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Formation::F442 => Formation::F532,
+            Formation::F433 => Formation::F442,
+            Formation::F352 => Formation::F433,
+            Formation::F451 => Formation::F352,
+            Formation::F4231 => Formation::F451,
+            Formation::F532 => Formation::F4231,
+        }
+    }
+
+    /// 存档/命令行使用的稳定编号（0..6）。
+    pub fn code(self) -> u8 {
+        match self {
+            Formation::F442 => 0,
+            Formation::F433 => 1,
+            Formation::F352 => 2,
+            Formation::F451 => 3,
+            Formation::F4231 => 4,
+            Formation::F532 => 5,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Formation::F442),
+            1 => Some(Formation::F433),
+            2 => Some(Formation::F352),
+            3 => Some(Formation::F451),
+            4 => Some(Formation::F4231),
+            5 => Some(Formation::F532),
+            _ => None,
         }
     }
 
@@ -375,6 +509,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("RIVALDO", 10, PlayerRole::Fwd, 84, 85, 94, 93, 90, 94, 55, 84, 50, 84, SKIN_TAN, HAIR_BLACK),
             p("RONALDO", 9, PlayerRole::Fwd, 96, 97, 94, 96, 82, 96, 48, 84, 50, 82, SKIN_BROWN, HAIR_BALD),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 1: 法国 FRA
     TeamDef {
@@ -421,6 +556,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("WILTORD", 11, PlayerRole::Wing, 90, 90, 82, 82, 80, 86, 60, 74, 50, 88, SKIN_DARK, HAIR_BLACK),
             p("HENRY", 12, PlayerRole::Fwd, 96, 96, 89, 94, 84, 93, 52, 78, 50, 89, SKIN_DARK, HAIR_BLACK),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 2: 阿根廷 ARG
     TeamDef {
@@ -467,6 +603,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("C.LOPEZ", 7, PlayerRole::Fwd, 94, 93, 88, 86, 78, 87, 48, 74, 50, 85, SKIN_LIGHT, HAIR_BROWN),
             p("BATISTUTA", 9, PlayerRole::Fwd, 84, 82, 98, 95, 76, 84, 52, 93, 50, 84, SKIN_LIGHT, HAIR_BROWN),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 3: 意大利 ITA
     TeamDef {
@@ -513,6 +650,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("DEL PIERO", 7, PlayerRole::Fwd, 85, 86, 86, 93, 90, 93, 50, 74, 50, 82, SKIN_LIGHT, HAIR_BLACK),
             p("VIERI", 21, PlayerRole::Fwd, 84, 82, 94, 90, 76, 82, 55, 96, 50, 84, SKIN_LIGHT, HAIR_BLACK),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 4: 英格兰 ENG
     TeamDef {
@@ -559,6 +697,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("HESKEY", 11, PlayerRole::Fwd, 84, 82, 88, 76, 74, 76, 58, 90, 50, 88, SKIN_DARK, HAIR_BLACK),
             p("OWEN", 10, PlayerRole::Fwd, 96, 96, 85, 93, 78, 90, 48, 76, 50, 86, SKIN_LIGHT, HAIR_BROWN),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 5: 德国 GER
     TeamDef {
@@ -605,6 +744,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("NEUVILLE", 7, PlayerRole::Fwd, 88, 88, 84, 83, 78, 84, 52, 72, 50, 85, SKIN_LIGHT, HAIR_BROWN),
             p("KLOSE", 11, PlayerRole::Fwd, 85, 84, 86, 88, 78, 82, 58, 95, 50, 89, SKIN_LIGHT, HAIR_BLOND),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 6: 西班牙 ESP
     TeamDef {
@@ -651,6 +791,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("MORIENTES", 9, PlayerRole::Fwd, 80, 78, 88, 87, 76, 80, 54, 94, 50, 84, SKIN_LIGHT, HAIR_BLACK),
             p("RAUL", 7, PlayerRole::Fwd, 86, 86, 86, 94, 88, 92, 56, 85, 50, 90, SKIN_LIGHT, HAIR_BROWN),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 7: 荷兰 NED
     TeamDef {
@@ -697,6 +838,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("V.NISTELROOY", 9, PlayerRole::Fwd, 84, 84, 90, 95, 76, 85, 48, 92, 50, 85, SKIN_LIGHT, HAIR_BROWN),
             p("KLUIVERT", 19, PlayerRole::Wing, 85, 84, 88, 89, 84, 86, 52, 93, 50, 85, SKIN_DARK, HAIR_BLACK),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 8: 葡萄牙 POR
     TeamDef {
@@ -743,6 +885,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("FIGO", 7, PlayerRole::Wing, 86, 86, 86, 86, 95, 96, 58, 78, 50, 89, SKIN_LIGHT, HAIR_BROWN),
             p("PAULETA", 9, PlayerRole::Fwd, 84, 84, 86, 90, 78, 84, 50, 88, 50, 84, SKIN_LIGHT, HAIR_BROWN),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 9: 日本 JPN
     TeamDef {
@@ -789,6 +932,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("SUZUKI", 11, PlayerRole::Fwd, 84, 84, 82, 79, 76, 80, 58, 82, 50, 90, SKIN_ASIA, HAIR_BLACK),
             p("YANAGISAWA", 13, PlayerRole::Fwd, 86, 86, 79, 82, 80, 84, 52, 76, 50, 86, SKIN_ASIA, HAIR_BROWN),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 10: 韩国 KOR
     TeamDef {
@@ -835,6 +979,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("AHN J.H", 19, PlayerRole::Fwd, 84, 84, 84, 84, 82, 86, 52, 82, 50, 86, SKIN_ASIA, HAIR_BROWN),
             p("SEOL K.H", 9, PlayerRole::Fwd, 85, 84, 84, 80, 78, 80, 56, 85, 50, 90, SKIN_ASIA, HAIR_BLACK),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 11: 中国 CHN (2002 经典阵容)
     TeamDef {
@@ -881,6 +1026,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("HAO HAIDONG", 10, PlayerRole::Fwd, 88, 89, 84, 86, 78, 86, 50, 76, 50, 82, SKIN_ASIA, HAIR_BLACK),
             p("YANG CHEN", 20, PlayerRole::Fwd, 86, 85, 86, 82, 76, 82, 54, 84, 50, 86, SKIN_ASIA, HAIR_BLACK),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 12: 捷克 CZE
     TeamDef {
@@ -927,6 +1073,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("BAROS", 15, PlayerRole::Fwd, 92, 91, 84, 86, 76, 85, 48, 78, 50, 86, SKIN_LIGHT, HAIR_BLACK),
             p("KOLLER", 9, PlayerRole::Fwd, 74, 70, 92, 84, 74, 74, 56, 98, 50, 82, SKIN_LIGHT, HAIR_BALD),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 13: 瑞典 SWE
     TeamDef {
@@ -973,6 +1120,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("LARSSON", 11, PlayerRole::Fwd, 88, 88, 86, 92, 84, 89, 54, 88, 50, 88, SKIN_TAN, HAIR_BLACK),
             p("IBRAHIMOVIC", 21, PlayerRole::Fwd, 84, 82, 92, 86, 80, 92, 48, 88, 50, 84, SKIN_LIGHT, HAIR_BROWN),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 14: 世界明星队 WXI
     TeamDef {
@@ -1019,6 +1167,7 @@ pub const TEAMS: [TeamDef; 16] = [
             p("BATISTUTA", 7, PlayerRole::Fwd, 86, 84, 99, 96, 78, 86, 54, 94, 50, 86, SKIN_LIGHT, HAIR_BROWN),
             p("RONALDO", 9, PlayerRole::Fwd, 97, 98, 95, 97, 84, 97, 50, 86, 50, 86, SKIN_BROWN, HAIR_BALD),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
     // 15: 欧洲明星队 EXI
     TeamDef {
@@ -1065,5 +1214,6 @@ pub const TEAMS: [TeamDef; 16] = [
             p("HENRY", 12, PlayerRole::Fwd, 97, 97, 91, 96, 86, 95, 54, 80, 50, 91, SKIN_DARK, HAIR_BLACK),
             p("FIGO", 8, PlayerRole::Wing, 88, 88, 88, 88, 96, 97, 60, 80, 50, 91, SKIN_LIGHT, HAIR_BROWN),
         ],
+        bench: [PlayerTemplate::PLACEHOLDER; 7],
     },
 ];

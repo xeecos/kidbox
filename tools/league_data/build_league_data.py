@@ -6,7 +6,8 @@
   2. openfootball/football.json 2026-27 真实赛程（en.1 / es.1 / it.1 / de.1 / fr.1），用于生成「接手后剩余轮次」的真实对阵与日期；
   3. EA FC 26 球员数据（ismailoksuz/EAFC26-DataHub players.csv，18,405 名球员）：
      按俱乐部挑选与现实积分榜排名/阵型匹配的 11 人首发，属性直接映射到 PlayerTemplate；
-  4. scorers.json：2026-12-23 现实射手榜/助攻榜种子，按姓名匹配到 11 人首发（未匹配者 slot=255）。
+  4. scorers.json：2026-12-23 现实射手榜/助攻榜种子，按姓名匹配到 11 人首发（未匹配者 slot=255）；
+  5. 每队另从 FC26 剩余球员按「1 门将 + 2 后卫 + 2 中场 + 1 边翼 + 1 前锋」生成 7 人替补席（共 18 人比赛名单）。
 
 输出：crates/football-core/src/league_data.rs（AUTO-GENERATED，不手改）。
 
@@ -363,6 +364,46 @@ def select_xi(rows: list[dict], formation: str) -> list[dict]:
     return out
 
 
+BENCH_ROLES = ["GK", "DEF", "DEF", "MID", "MID", "WING", "FWD"]
+
+
+def select_bench(rows: list[dict], xi: list[dict]) -> list[dict]:
+    """按 1 门将 + 2 后卫 + 2 中场 + 1 边翼 + 1 前锋 从剩余球员中挑选 7 人替补席。"""
+    used = {id(r) for r in xi}
+
+    def tie_key(r: dict) -> tuple:
+        return (-num(r.get("overall"), 50), -num(r.get("potential"), 50), int(num(r.get("player_id"), 0)))
+
+    pools = {
+        cat: sorted([r for r in rows if id(r) not in used and primary_category(r) == cat], key=tie_key)
+        for cat in ("GK", "DEF", "MID", "WING", "FWD")
+    }
+    fill_order = {
+        "GK": ["GK"],
+        "DEF": ["DEF", "MID"],
+        "MID": ["MID", "WING", "DEF"],
+        "WING": ["WING", "MID", "FWD"],
+        "FWD": ["FWD", "WING"],
+    }
+    out: list[dict] = []
+    for role in BENCH_ROLES:
+        for src in fill_order[role]:
+            if pools[src]:
+                out.append(pools[src].pop(0))
+                break
+    # 极端数据缺失：从任意未选外场球员补齐
+    if len(out) < 7:
+        out_ids = {id(r) for r in out}
+        rest = sorted([r for r in rows if id(r) not in used and id(r) not in out_ids], key=tie_key)
+        for r in rest:
+            if len(out) >= 7:
+                break
+            out.append(r)
+    assert len(out) == 7, f"替补不足 7 人: {len(out)}"
+    assert len({id(r) for r in xi} | {id(r) for r in out}) == 18, "首发与替补出现重复球员"
+    return out
+
+
 def player_template(row: dict, slot_role: str) -> dict:
     overall = num(row.get("overall"), 62)
 
@@ -538,16 +579,20 @@ def build(cache: Path) -> str:
             formation = c["fm"]
             assert formation in FORMATION_ROLES, formation
             xi = select_xi(fc_by_club[c["fc"]], formation)
+            bench_rows = select_bench(fc_by_club[c["fc"]], xi)
             roles = FORMATION_ROLES[formation]
             players = [player_template(r, roles[slot]) for slot, r in enumerate(xi)]
-            # 球衣号码补全：缺失/重复时按位置给常用号
-            fallback = [1, 2, 4, 5, 3, 7, 8, 6, 11, 10, 9]
+            bench_players = [player_template(r, primary_category(r)) for r in bench_rows]
+            # 球衣号码补全：18 人名单内唯一（缺失/重复时按位置给常用号）
+            fallback = [1, 2, 4, 5, 3, 7, 8, 6, 11, 10, 9, 12, 13, 14, 15, 16, 17, 18]
             used_nums = set()
-            for slot, pl in enumerate(players):
+            for slot, pl in enumerate(players + bench_players):
                 if pl["number"] == 0 or pl["number"] in used_nums:
                     cand = fallback[slot]
-                    while cand in used_nums:
+                    while cand in used_nums and cand < 99:
                         cand += 1
+                    if cand in used_nums:
+                        cand = next(n for n in range(1, 100) if n not in used_nums)
                     pl["number"] = cand
                 used_nums.add(pl["number"])
 
@@ -584,6 +629,15 @@ def build(cache: Path) -> str:
             for pl in players:
                 pat_code = pl["name"] == "PLAYER"
                 _ = pat_code
+                lines.append(
+                    f"            p({rust_str(pl['name'])}, {pl['number']}, PlayerRole::{ {'GK': 'Gk', 'DEF': 'Def', 'MID': 'Mid', 'WING': 'Wing', 'FWD': 'Fwd'}[pl['role']] }, "
+                    f"{pl['speed']}, {pl['accel']}, {pl['shoot_power']}, {pl['shoot_acc']}, {pl['pass']}, {pl['dribble']}, "
+                    f"{pl['defense']}, {pl['header']}, {pl['gk']}, {pl['stamina']}, "
+                    f"[{pl['skin'][0]:.2f}, {pl['skin'][1]:.2f}, {pl['skin'][2]:.2f}], [{pl['hair'][0]:.2f}, {pl['hair'][1]:.2f}, {pl['hair'][2]:.2f}]),"
+                )
+            lines.append("        ],")
+            lines.append("        bench: [")
+            for pl in bench_players:
                 lines.append(
                     f"            p({rust_str(pl['name'])}, {pl['number']}, PlayerRole::{ {'GK': 'Gk', 'DEF': 'Def', 'MID': 'Mid', 'WING': 'Wing', 'FWD': 'Fwd'}[pl['role']] }, "
                     f"{pl['speed']}, {pl['accel']}, {pl['shoot_power']}, {pl['shoot_acc']}, {pl['pass']}, {pl['dribble']}, "

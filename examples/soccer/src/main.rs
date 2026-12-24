@@ -313,10 +313,10 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
                 cli.league_club = Some(v);
             }
             "--league-screen" => {
-                let raw = args.next().ok_or("--league-screen 需要界面名（select/clubs/hub/stats）")?;
+                let raw = args.next().ok_or("--league-screen 需要界面名（select/clubs/hub/stats/team/slots）")?;
                 match raw.as_str() {
-                    "select" | "clubs" | "hub" | "stats" | "slots" => cli.league_screen = Some(raw),
-                    other => return Err(format!("未知界面 '{other}'（可选 select/clubs/hub/stats/slots）")),
+                    "select" | "clubs" | "hub" | "stats" | "team" | "slots" => cli.league_screen = Some(raw),
+                    other => return Err(format!("未知界面 '{other}'（可选 select/clubs/hub/stats/team/slots）")),
                 }
             }
             "--league-sim" => {
@@ -351,7 +351,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
   --no-self-learn     关闭局间端侧自学习
   --self-learn        在 --headless --auto 下启用局间同步自学习（验证进化落盘）
   --evolved-path <p>  指定 evolved.kbm 读写路径
-  --auto-speed <n>    自动比赛初始倍速：1/2/4/8/16/32（默认 4；比赛中 L1/R1 实时切换）\n  --league <key>      联赛模式直达：pl/ll/sa/bl/l1 或 0..4（默认进入联赛中心；可配合 --league-club <0..19>）\n  --league-screen <s> 联赛模式直达界面：select / clubs / hub / stats / slots（slots 不需要 --league）\n  --league-sim <n>    联赛中心进入前先用固定种子快进模拟 n 轮（0..38，用于预览中后期/赛季结束画面）\n  --league-save <p>   覆盖联赛存档路径（单存档槽模式；默认 3 槽：league_save.txt / league_save_2.txt / league_save_3.txt，位于 $KIDBOX_SOCCER_DATA_DIR 或 $HOME/kidbox_data/soccer/）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
+  --auto-speed <n>    自动比赛初始倍速：1/2/4/8/16/32（默认 4；比赛中 L1/R1 实时切换）\n  --league <key>      联赛模式直达：pl/ll/sa/bl/l1 或 0..4（默认进入联赛中心；可配合 --league-club <0..19>）\n  --league-screen <s> 联赛模式直达界面：select / clubs / hub / stats / team / slots（slots 不需要 --league）\n  --league-sim <n>    联赛中心进入前先用固定种子快进模拟 n 轮（0..38，用于预览中后期/赛季结束画面）\n  --league-save <p>   覆盖联赛存档路径（单存档槽模式；默认 3 槽：league_save.txt / league_save_2.txt / league_save_3.txt，位于 $KIDBOX_SOCCER_DATA_DIR 或 $HOME/kidbox_data/soccer/）\n  --headless          无窗口模拟验证（不可与 --record 同用）"
                 );
                 std::process::exit(0);
             }
@@ -426,6 +426,10 @@ struct SoccerApp {
     league_cursor: usize,
     /// 联赛中心提示文本（上轮结果 / 模拟结果）
     league_toast: Option<String>,
+    /// 球队管理界面光标行（0=阵型 1=风格 2..=12 首发 13..=19 替补）
+    league_manage_cursor: usize,
+    /// 球队管理界面已选中待交换的名单下标
+    league_manage_pick: Option<u8>,
     /// 联赛存档槽文件路径（默认 3 个；`--league-save` 覆盖时为单槽）
     league_save_paths: Vec<PathBuf>,
     /// 各存档槽最近一次读取/写入的联赛状态（None = 空槽或损坏存档）
@@ -587,6 +591,8 @@ impl SoccerApp {
             league_pick: 0,
             league_cursor: 0,
             league_toast: None,
+            league_manage_cursor: 0,
+            league_manage_pick: None,
             league_save_paths: save_paths,
             league_slots: vec![None; slot_count],
             league_slot: 0,
@@ -660,9 +666,15 @@ impl SoccerApp {
                                 LEAGUES[li].name_zh, LEAGUES[li].first_round
                             ));
                         }
-                        app.screen = if screen_name == "stats" { ScreenState::LeagueStats } else { ScreenState::LeagueHub };
+                        app.screen = match screen_name {
+                            "stats" => ScreenState::LeagueStats,
+                            "team" => ScreenState::LeagueTeam,
+                            _ => ScreenState::LeagueHub,
+                        };
                         app.cursor = 0;
                         app.league_cursor = 0;
+                        app.league_manage_cursor = 0;
+                        app.league_manage_pick = None;
                     }
                 }
             }
@@ -836,6 +848,8 @@ impl SoccerApp {
         self.league = None;
         self.league_toast = None;
         self.league_cursor = 0;
+        self.league_manage_cursor = 0;
+        self.league_manage_pick = None;
         self.auto_mode = false;
         self.auto_restart_timer = 0.0;
         self.fulltime_elapsed = 0.0;
@@ -952,16 +966,39 @@ impl SoccerApp {
         self.audio.play(Sfx::WhistleShort);
     }
 
+    /// 联赛模式：进入球队管理界面（阵型 / 首发 / 替补 / 技战术风格）。
+    fn open_league_team_manage(&mut self) {
+        self.league_manage_cursor = 0;
+        self.league_manage_pick = None;
+        self.league_toast = None;
+        self.screen = ScreenState::LeagueTeam;
+    }
+
     /// 联赛模式：开始玩家本轮的真实比赛。
     /// 玩家始终作为模拟主队（`cfg.home_team`）操控；录入结果时 `LeagueState::record_player_result` 会按真实主客场自动换算。
     fn start_league_round_match(&mut self) {
-        let Some(st) = &self.league else { return; };
-        let Some((opp, _is_home)) = st.player_next_opponent() else { return; };
+        let (setup, away_style, away_formation, home_team, away_team, def) = {
+            let Some(st) = &self.league else { return; };
+            let Some((opp, _is_home)) = st.player_next_opponent() else { return; };
+            (
+                st.setup.clone(),
+                football_core::team_manage::TeamStyle::from_seed(
+                    football_core::league::club_seed(st.league, opp).style,
+                ),
+                st.club_def(opp).default_formation,
+                st.player_team_id(),
+                st.club_team_id(opp),
+                st.club_def(st.player_club),
+            )
+        };
         let mut cfg = self.setup_cfg;
-        cfg.home_team = st.player_team_id();
-        cfg.away_team = st.club_team_id(opp);
-        cfg.home_formation = st.club_def(st.player_club).default_formation;
-        cfg.away_formation = st.club_def(opp).default_formation;
+        cfg.home_team = home_team;
+        cfg.away_team = away_team;
+        // 球队管理：玩家阵型 + 首发 11 人覆盖（客队沿用俱乐部默认阵型/名单）
+        cfg.home_formation = setup.formation;
+        cfg.away_formation = away_formation;
+        cfg.home_lineup = Some(setup.starter_templates(def));
+        cfg.away_lineup = None;
         // 联赛允许平局：关闭加时与点球
         cfg.extra_time_enabled = false;
         cfg.penalties_enabled = false;
@@ -970,6 +1007,11 @@ impl SoccerApp {
         cfg.auto_play = false;
         self.league_toast = None;
         self.launch_match(cfg);
+        // 赛前战术：玩家按球队管理风格预设心态/四滑块，客队按其现实流派预设
+        let (ment, sliders) = setup.style.tactics();
+        self.sim.apply_pre_match_tactics(0, ment, sliders);
+        let (m2, s2) = away_style.tactics();
+        self.sim.apply_pre_match_tactics(1, m2, s2);
         self.in_league_match = true;
     }
 
@@ -1397,8 +1439,9 @@ impl SoccerApp {
                 }
             }
             ScreenState::LeagueHub => {
-                // 进行中：[开始本轮比赛, 模拟本轮, 数据榜, 返回主菜单]；赛季结束：[数据榜/赛季奖项, 开启下一赛季, 返回主菜单]
-                let menu_len = self.league.as_ref().map(|st| if st.is_finished() { 3 } else { 4 }).unwrap_or(3);
+                // 进行中 5 项：[开始本轮比赛, 模拟本轮, 球队管理, 数据榜, 返回主菜单]
+                // 赛季结束 4 项：[查看数据榜/赛季奖项, 开启下一赛季, 球队管理, 返回主菜单]
+                let menu_len = self.league.as_ref().map(|st| if st.is_finished() { 4 } else { 5 }).unwrap_or(4);
                 if dy != 0 {
                     self.league_cursor = (self.league_cursor as i32 + dy as i32).rem_euclid(menu_len as i32) as usize;
                     self.audio.play(Sfx::MenuMove);
@@ -1415,6 +1458,10 @@ impl SoccerApp {
                             1 => {
                                 self.audio.play(Sfx::MenuConfirm);
                                 self.start_next_league_season();
+                            }
+                            2 => {
+                                self.audio.play(Sfx::MenuConfirm);
+                                self.open_league_team_manage();
                             }
                             _ => {
                                 self.audio.play(Sfx::MenuBack);
@@ -1440,6 +1487,10 @@ impl SoccerApp {
                             }
                             2 => {
                                 self.audio.play(Sfx::MenuConfirm);
+                                self.open_league_team_manage();
+                            }
+                            3 => {
+                                self.audio.play(Sfx::MenuConfirm);
                                 self.screen = ScreenState::LeagueStats;
                             }
                             _ => {
@@ -1460,8 +1511,117 @@ impl SoccerApp {
                 if confirm || back || inp.exit {
                     self.audio.play(Sfx::MenuBack);
                     let finished = self.league.as_ref().map(|st| st.is_finished()).unwrap_or(false);
-                    self.league_cursor = if finished { 0 } else { 2 };
+                    self.league_cursor = if finished { 0 } else { 3 };
                     self.screen = ScreenState::LeagueHub;
+                }
+            }
+            ScreenState::LeagueTeam => {
+                let rows = league_ui::TEAM_ROWS as i32;
+                if dy != 0 {
+                    self.league_manage_cursor =
+                        (self.league_manage_cursor as i32 + dy as i32).rem_euclid(rows) as usize;
+                    self.audio.play(Sfx::MenuMove);
+                }
+                if dx != 0 {
+                    let dir = dx;
+                    let cur = self.league_manage_cursor;
+                    let mut changed = false;
+                    if let Some(st) = self.league.as_mut() {
+                        let def = st.club_def(st.player_club);
+                        match cur {
+                            0 => {
+                                let f = if dir > 0 { st.setup.formation.next() } else { st.setup.formation.prev() };
+                                st.setup.set_formation(def, f);
+                                changed = true;
+                            }
+                            1 => {
+                                st.setup.style = if dir > 0 { st.setup.style.next() } else { st.setup.style.prev() };
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if changed {
+                        self.audio.play(Sfx::MenuMove);
+                        self.league_manage_pick = None;
+                        self.persist_league_save();
+                    }
+                }
+                if confirm {
+                    let cur = self.league_manage_cursor;
+                    let mut sfx = None;
+                    let mut save = false;
+                    match cur {
+                        0 => {
+                            if let Some(st) = self.league.as_mut() {
+                                let def = st.club_def(st.player_club);
+                                let f = st.setup.formation.next();
+                                st.setup.set_formation(def, f);
+                                sfx = Some(Sfx::MenuMove);
+                                save = true;
+                            }
+                            self.league_manage_pick = None;
+                        }
+                        1 => {
+                            if let Some(st) = self.league.as_mut() {
+                                st.setup.style = st.setup.style.next();
+                                sfx = Some(Sfx::MenuMove);
+                                save = true;
+                            }
+                            self.league_manage_pick = None;
+                        }
+                        _ => {
+                            if let Some(st) = self.league.as_mut() {
+                                if let Some(target) = league_ui::team_row_squad_idx(st, cur) {
+                                    if let Some(p) = self.league_manage_pick {
+                                        if p == target {
+                                            self.league_manage_pick = None;
+                                            sfx = Some(Sfx::MenuBack);
+                                        } else if st.setup.swap_indices(p, target) {
+                                            self.league_manage_pick = None;
+                                            sfx = Some(Sfx::MenuConfirm);
+                                            save = true;
+                                        } else {
+                                            self.league_manage_pick = None;
+                                            sfx = Some(Sfx::MenuBack);
+                                        }
+                                    } else {
+                                        self.league_manage_pick = Some(target);
+                                        sfx = Some(Sfx::MenuMove);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(snd) = sfx {
+                        self.audio.play(snd);
+                    }
+                    if save {
+                        self.persist_league_save();
+                    }
+                }
+                if back || inp.exit {
+                    if self.league_manage_pick.is_some() {
+                        self.league_manage_pick = None;
+                        self.audio.play(Sfx::MenuBack);
+                    } else {
+                        self.audio.play(Sfx::MenuBack);
+                        let finished = self.league.as_ref().map(|st| st.is_finished()).unwrap_or(false);
+                        if let Some(st) = &self.league {
+                            let def = st.club_def(st.player_club);
+                            let (atk, dfs) = st.setup.effective_ratings(def);
+                            self.league_toast = Some(format!(
+                                "球队管理已保存：阵型 {} · {} · 首发战力 攻 {:.0} / 防 {:.0}",
+                                st.setup.formation.label(),
+                                st.setup.style.label_zh(),
+                                atk,
+                                dfs
+                            ));
+                        }
+                        self.league_cursor = 2;
+                        let _ = finished;
+                        self.screen = ScreenState::LeagueHub;
+                    }
                 }
             }
             ScreenState::ControlsHelp => {
@@ -1958,6 +2118,11 @@ impl eframe::App for SoccerApp {
             ScreenState::LeagueStats => {
                 if let Some(st) = &self.league {
                     league_ui::draw_league_stats(ui, full, st);
+                }
+            }
+            ScreenState::LeagueTeam => {
+                if let Some(st) = &self.league {
+                    league_ui::draw_league_team(ui, full, st, self.league_manage_cursor, self.league_manage_pick);
                 }
             }
             ScreenState::ControlsHelp => hud::draw_controls_help(ui, full),
@@ -7296,6 +7461,8 @@ mod tests {
         let cli = parse_cli_args(["--league-screen", "slots"].map(String::from)).unwrap();
         assert_eq!(cli.league_screen.as_deref(), Some("slots"));
         assert!(cli.league.is_none());
+        let cli = parse_cli_args(["--league", "pl", "--league-screen", "team"].map(String::from)).unwrap();
+        assert_eq!(cli.league_screen.as_deref(), Some("team"));
         assert!(parse_cli_args(["--league", "xx"].map(String::from)).is_err());
         assert!(parse_cli_args(["--league-club", "20"].map(String::from)).is_err());
         assert!(parse_cli_args(["--league-screen", "foo"].map(String::from)).is_err());
@@ -7337,6 +7504,56 @@ mod tests {
         if std::env::var("KIDBOX_SOCCER_DATA_DIR").map(|v| v.trim().is_empty()).unwrap_or(true) {
             assert!(ps[0].to_string_lossy().replace('\\', "/").contains("soccer/league_save.txt"));
         }
+    }
+
+    #[test]
+    fn league_team_setup_drives_real_match_lineup_formation_and_tactics() {
+        use football_core::team_manage::{squad_player, TeamStyle, SQUAD_SIZE};
+        use football_core::teams::Formation;
+        let mut st = LeagueState::new(0, 4);
+        let def = st.club_def(st.player_club);
+        // 换人：首发 9 号位（前锋）与替补席前锋对换；改阵型 5-3-2 与高压逼抢风格
+        let bench_fwd = (11..SQUAD_SIZE as u8)
+            .find(|&i| squad_player(def, i).role == football_core::teams::PlayerRole::Fwd)
+            .expect("替补席应有前锋");
+        let swapped_out = st.setup.starters[9];
+        assert!(st.setup.swap_indices(swapped_out, bench_fwd));
+        st.setup.style = TeamStyle::HighPress;
+        st.setup.set_formation(def, Formation::F532);
+        let setup = st.setup.clone();
+        let lineup = setup.starter_templates(def);
+
+        let mut cfg = MatchConfig::default();
+        cfg.home_team = st.player_team_id();
+        cfg.away_team = st.club_team_id(1);
+        cfg.home_formation = setup.formation;
+        cfg.away_formation = st.club_def(1).default_formation;
+        cfg.home_lineup = Some(lineup);
+        cfg.extra_time_enabled = false;
+        cfg.penalties_enabled = false;
+        let mut sim = MatchSim::new(cfg, 20261224);
+        // 实踢名单：9 号位应是换上的替补，且位置角色跟随 5-3-2 锚点
+        let anchors = Formation::F532.anchors();
+        assert_eq!(sim.players[9].name, squad_player(def, bench_fwd).name);
+        assert_eq!(sim.players[9].role, anchors[9].2);
+        assert_eq!(sim.players[0].role, football_core::teams::PlayerRole::Gk);
+        // 被撤下的原首发不在 22 人比赛名单中
+        let benched_name = squad_player(def, swapped_out).name;
+        assert!(sim.players[..11].iter().all(|p| p.name != benched_name));
+        // 赛前战术：玩家高压逼抢 → 进攻心态 + 高压迫滑块；客队按其流派
+        let (ment, sliders) = setup.style.tactics();
+        sim.apply_pre_match_tactics(0, ment, sliders);
+        assert_eq!(sim.home_mentality, football_core::sim::Mentality::Attacking);
+        assert!(sim.cmd_state.sliders[0].press_intensity > 0.75);
+        assert_eq!(sim.cmd_state.sliders[1], football_core::command::TacticalSliders::default());
+        // 开球后球与球员坐标有限且名单保持
+        sim.title_demo = false;
+        let empty = FrameInput::default();
+        for _ in 0..180 {
+            sim.step(FIXED_DT, &empty);
+            assert!(sim.ball.pos.x.is_finite() && sim.ball.pos.y.is_finite() && sim.ball.pos.z.is_finite());
+        }
+        assert_eq!(sim.players[9].name, squad_player(def, bench_fwd).name);
     }
 
     #[test]

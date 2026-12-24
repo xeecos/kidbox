@@ -7,7 +7,7 @@ use crate::events::Sfx;
 use crate::input::FrameInput;
 use crate::math::{angle_diff, lerp, lerp_angle, look_at, mat4_mul, perspective, wrap_angle, Mat4, Quat, Rng, Vec2, Vec3};
 use crate::physics::{self, BallTuning};
-use crate::teams::{resolve_away_kit, team_def, Condition, Formation, Kit, PlayerRole, TeamDef, TEAMS};
+use crate::teams::{resolve_away_kit, team_def, Condition, Formation, Kit, PlayerRole, PlayerTemplate, TeamDef, TEAMS};
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -232,6 +232,11 @@ pub struct MatchConfig {
     pub decision_interval: u32,
     /// 某队外场球员是否由外部控制器接管（仍保留门将逻辑与门将抱球退区规则）。
     pub external_outfield_ai: [bool; 2],
+    /// 主队首发 11 人覆盖（按 `home_formation` 锚点顺序；`None` 使用 `TeamDef::players`）。
+    /// 联赛球队管理用：首发名单与阵型来自玩家设置。
+    pub home_lineup: Option<[PlayerTemplate; 11]>,
+    /// 客队首发 11 人覆盖（同上；联赛对手默认 `None`）。
+    pub away_lineup: Option<[PlayerTemplate; 11]>,
 }
 
 impl Default for MatchConfig {
@@ -258,6 +263,8 @@ impl Default for MatchConfig {
             skip_replays: false,
             decision_interval: DEFAULT_DECISION_INTERVAL,
             external_outfield_ai: [false, false],
+            home_lineup: None,
+            away_lineup: None,
         }
     }
 }
@@ -965,6 +972,18 @@ pub struct StepSummary {
 }
 
 impl MatchSim {
+    /// 应用赛前球队战术设置（心态 + 四个战术滑块），应在 `MatchSim::new*` 之后、开球前调用。
+    /// 联赛模式：玩家球队来自球队管理的技战术风格，客队按其现实流派预设；`team` 0=主队 / 1=客队。
+    pub fn apply_pre_match_tactics(&mut self, team: usize, mentality: Mentality, sliders: TacticalSliders) {
+        let t = team.min(1);
+        if t == 0 {
+            self.home_mentality = mentality;
+        } else {
+            self.away_mentality = mentality;
+        }
+        self.cmd_state.sliders[t] = sliders.clamped();
+    }
+
     pub fn new(cfg: MatchConfig, seed: u32) -> Self {
         Self::new_seeded(cfg, seed as u64, 0)
     }
@@ -1006,8 +1025,12 @@ impl MatchSim {
                 cfg.away_formation
             };
             let anchors = form.anchors();
+            let lineup_override = if team_idx == 0 { cfg.home_lineup } else { cfg.away_lineup };
             for slot in 0..11 {
-                let tpl = tdef.players[slot];
+                let tpl = match lineup_override {
+                    Some(ref lineup) => lineup[slot],
+                    None => tdef.players[slot],
+                };
                 let cond = Condition::random(&mut rng);
                 let m = cond.stat_mult();
                 let sc = |v: u8| ((v as f32 / 100.0) * m).clamp(0.42, 1.14);
